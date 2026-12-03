@@ -343,16 +343,52 @@ class _LoopPlanner:
             region = self.workflow.loop(region_id)
             if self._scope_has_active_work(loop_scope):
                 continue
-            edge_ids = (region.back_edge_id, *region.exit_edge_ids)
-            values = [
-                self.boundaries.get((region.id, loop_scope, edge_id))
-                for edge_id in edge_ids
-            ]
-            if any(value is None for value in values):
+            dormant = (
+                loop_scope not in self.state.activated_scopes
+                and not self.planned_active[loop_scope]
+            )
+            if dormant and self._has_open_sibling(region, loop_scope):
                 continue
-            self._finalize_boundary(region, loop_scope, tuple(values))  # type: ignore[arg-type]
-            progressed = True
+            edge_ids = (region.back_edge_id, *region.exit_edge_ids)
+            values = []
+            for edge_id in edge_ids:
+                item = self.boundaries.get((region.id, loop_scope, edge_id))
+                if item is not None:
+                    values.append(item)
+                elif not (
+                    dormant
+                    and edge_id != region.back_edge_id
+                    and self.workflow.edge(edge_id).source == region.header_node_id
+                ):
+                    break
+                # This Header never ran in the dormant scope. The occurrence
+                # that selected its sibling already owns routing this edge.
+            else:
+                self._finalize_boundary(region, loop_scope, tuple(values))
+                progressed = True
+                if self.targets:
+                    # A sibling switch can activate a dormant scope. Process
+                    # that target before publishing any other skipped exits.
+                    return True
         return progressed
+
+    def _has_open_sibling(self, region: LoopRegionIR, scope: ExecutionScope) -> bool:
+        siblings = {other.id for other in self._siblings(region)}
+        return bool(siblings) and any(
+            candidate[:-1] == scope[:-1]
+            and candidate[-1].loop_region_id in siblings
+            and candidate not in self.closed_boundaries
+            for candidate in (*self.state.activated_scopes, *self.planned_active)
+        )
+
+    def _siblings(self, region: LoopRegionIR) -> tuple[LoopRegionIR, ...]:
+        return tuple(
+            other
+            for other in self.workflow.header_loops(region.header_node_id)
+            if other.id != region.id
+            and other.parent_loop_region_id == region.parent_loop_region_id
+            and region.node_ids & other.node_ids == {region.header_node_id}
+        )
 
     def _finalize_boundary(
         self,
@@ -398,8 +434,19 @@ class _LoopPlanner:
                 f"Loop {region.id!r} stabilized without Back or Exit.",
             )
 
+        siblings = self._siblings(region) if selected_exits else ()
+        sibling_bodies = frozenset().union(*(sibling.node_ids for sibling in siblings))
+        family = region.node_ids | sibling_bodies
+        switching = any(
+            self.workflow.edge(item.edge_id).target in sibling_bodies
+            for item in selected_exits
+        )
         for item in values[1:]:
             edge = self.workflow.edge(item.edge_id)
+            if switching and not item.selected and edge.target not in family:
+                # The shared Header can still return to this body. An outside
+                # Join cannot use a skipped exit until the family leaves.
+                continue
             if any(
                 region.node_ids < owner.node_ids
                 for owner in self._active_boundary_regions(edge, item.source_scope)
@@ -409,6 +456,16 @@ class _LoopPlanner:
                 continue
             target_scope = _target_scope(self.workflow, edge, item.source_scope)
             self._add_resolution(edge, target_scope, item.activation)
+
+        if siblings and not switching:
+            for sibling in siblings:
+                for edge_id in sibling.exit_edge_ids:
+                    edge = self.workflow.edge(edge_id)
+                    if (
+                        edge.source != region.header_node_id
+                        and edge.target not in family
+                    ):
+                        self._resolve_edge(edge, loop_scope[:-1], False, None)
 
     def _scope_has_active_work(self, loop_scope: ExecutionScope) -> bool:
         count = self.state.active_by_scope[loop_scope] + self.planned_active[loop_scope]

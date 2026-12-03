@@ -14,6 +14,7 @@ from .errors import (
 )
 from .operator import Operator
 from .runtime import InvocationResult, Runtime
+from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
     AggregationContext,
@@ -50,6 +51,7 @@ __all__ = [
     "InputMappingContext",
     "InvocationContext",
     "InvocationResult",
+    "JsonValue",
     "LoopControlError",
     "Map",
     "Node",
@@ -72,4 +74,6 @@ __all__ = [
     "WorkflowNoOutput",
     "WorkflowStalled",
     "__version__",
+    "deserialize_value",
+    "serialize_value",
 ]

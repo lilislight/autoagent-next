@@ -255,3 +255,27 @@ def test_compile_rejects_incompatible_connection_and_async_hooks() -> None:
                 "wrong-hook", nodes, (Edge("go", "entry", "end", async_condition),)
             )
         )
+
+
+async def test_zero_argument_control_node_joins_multiple_predecessors() -> None:
+    def finish() -> int:
+        return 42
+
+    op = Operator("id", identity)
+    workflow = Workflow(
+        "control-join",
+        (
+            Node("entry", op),
+            Node("left", op),
+            Node("right", op),
+            Node("end", Operator("finish", finish)),
+        ),
+        (
+            Edge("a", "entry", "left"),
+            Edge("b", "entry", "right"),
+            Edge("l", "left", "end"),
+            Edge("r", "right", "end"),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.output == 42

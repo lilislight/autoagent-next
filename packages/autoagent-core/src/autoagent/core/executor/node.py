@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
 
 from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
-from ..values import freeze
+from ..values import _FrozenList, freeze
 from ..workflow import AggregationContext, InputMappingContext, Map
 from .hooks import call_hook
 from .unit import (
@@ -19,7 +19,6 @@ from .unit import (
     cancel_tasks,
     execute_attempt,
     execute_unit,
-    raise_user_cancelled,
     retry_delay,
 )
 
@@ -47,8 +46,6 @@ def prepare_input(
             value = next(iter(incoming.values()))
         else:
             value = input_value
-    except asyncio.CancelledError as exc:
-        raise_user_cancelled("input_mapping", exc)
     except Exception as exc:
         raise ExecutionFailure("input_mapping", exc) from exc
 
@@ -65,12 +62,9 @@ def prepare_input(
 
 
 def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
-    if not isinstance(value, Sequence) or isinstance(
-        value, (str, bytes, bytearray, memoryview)
-    ):
-        raise ContractError("Map input must be a finite sequence.")
-    # Index exactly len(value) times, including custom Sequence implementations.
-    return [contract.capture_hook_value(value[index]) for index in range(len(value))]
+    if not isinstance(value, (list, _FrozenList)):
+        raise ContractError("Map input must be a list.")
+    return [contract.capture_hook_value(item) for item in value]
 
 
 async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) -> Any:
@@ -79,14 +73,12 @@ async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) 
         return await execute_unit(node, prepared, context)
     outputs = await _map_units(node, prepared, context, options)
     if options.aggregate is None:
-        return freeze(outputs)
+        return freeze(outputs, typed=True)
     try:
         result = call_hook(
             options.aggregate,
             AggregationContext(context, tuple(prepared), tuple(outputs)),
         )
-    except asyncio.CancelledError as exc:
-        raise_user_cancelled("aggregation", exc)
     except Exception as exc:
         raise ExecutionFailure("aggregation", exc) from exc
     try:
@@ -152,11 +144,6 @@ async def _map_units(
                         outcome.set_exception(failure)
                     return
                 schedule_retry(index, attempt, delay)
-            except asyncio.CancelledError:
-                if not outcome.done():
-                    cause = RuntimeError("Map unit task cancelled itself.")
-                    outcome.set_exception(ExecutionFailure("operator", cause, index))
-                raise
             except Exception as exc:  # noqa: BLE001 - propagate worker failure to its owner
                 if not outcome.done():
                     outcome.set_exception(exc)

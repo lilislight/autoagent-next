@@ -15,6 +15,8 @@ from autoagent.core import (
     WorkflowCompileError,
     WorkflowCompiler,
 )
+from autoagent.core.runtime.state import InvocationState
+from autoagent.core.scheduler import loop
 
 
 def identity(value: int) -> int:
@@ -142,6 +144,52 @@ async def test_shared_header_switches_sibling_regions_and_revives_exit() -> None
     result = await Runtime().run(workflow, input=0)
     assert result.status == "completed", result.error
     assert result.output == 2
+
+
+async def test_join_waits_across_switch_away_from_a_sibling_and_back() -> None:
+    def to_right(ctx: ConditionContext) -> bool:
+        return ctx.output in (0, 2)
+
+    def to_left(ctx: ConditionContext) -> bool:
+        return ctx.output == 1
+
+    def right_back(ctx: ConditionContext) -> bool:
+        return ctx.output == 1
+
+    def right_exit(ctx: ConditionContext) -> bool:
+        return ctx.output == 3
+
+    seen = []
+
+    def combine(ctx: InputMappingContext) -> int:
+        seen.append(dict(ctx.incoming))
+        return sum(ctx.incoming.values())
+
+    op = Operator("identity", identity)
+    inc = Operator("increment", increment)
+    workflow = Workflow(
+        "switch-back-join",
+        (
+            Node("start", op),
+            Node("head", op),
+            Node("right", inc),
+            Node("left", inc),
+            Node("join", op, input_mapping=combine),
+        ),
+        (
+            Edge("enter", "start", "head"),
+            Edge("initial-input", "start", "join"),
+            Edge("to-right", "head", "right", to_right),
+            Edge("to-left", "head", "left", to_left),
+            Edge("right-back", "right", "head", right_back),
+            Edge("left-back", "left", "head"),
+            Edge("right-exit", "right", "join", right_exit),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 3
+    assert seen == [{"initial-input": 0, "right-exit": 3}]
 
 
 async def test_loop_rejects_selecting_both_continue_and_exit() -> None:
@@ -356,9 +404,7 @@ async def test_inner_exit_selected_as_outer_back_starts_only_one_iteration() -> 
 
 
 @pytest.mark.parametrize("selected", [False, True])
-async def test_exit_does_not_hide_a_join_with_pending_selected_input(
-    selected: bool,
-) -> None:
+async def test_dormant_sibling_publishes_skipped_join_input(selected: bool) -> None:
     def combine(ctx: InputMappingContext) -> int:
         return max(ctx.incoming.values())
 
@@ -384,8 +430,68 @@ async def test_exit_does_not_hide_a_join_with_pending_selected_input(
         ),
     )
     result = await Runtime().run(workflow, input=5)
-    if selected:
-        assert result.status == "failed"
-        assert result.error.code == "WORKFLOW_STALLED"
-    else:
-        assert result.output == {"early": 5}
+    assert result.status == "completed", result.error
+    assert result.output == ({"early": 5, "join": 5} if selected else {"early": 5})
+
+
+def test_closed_loop_iterations_release_scheduling_state() -> None:
+    ir = WorkflowCompiler().compile(self_loop(10_000))
+    state = InvocationState(ir, "start", 0, {})
+    state.apply(loop.initialize(ir, state))
+    value = 0
+    while state.ready:
+        key = state.ready.popleft()
+        occurrence = state.occurrences[key]
+        occurrence.status = "running"
+        state.consume_inputs(occurrence)
+        choices = set()
+        if occurrence.node_id == "start":
+            choices = {"start"}
+        elif occurrence.node_id == "step":
+            value += 1
+            choices = {"repeat" if value < 10_000 else "exit"}
+        state.complete(occurrence, value, loop.complete(ir, state, key, choices))
+        assert len(state.occurrences) <= 2
+        assert len(state.resolutions) <= 1
+        assert len(state.boundaries) <= 1
+        assert len(state.by_scope) <= 1
+        assert len(state.outputs) <= 1
+    assert state.exit_outputs == {"end": 10_000}
+
+
+async def test_sibling_switch_delays_a_join_until_the_selected_body_runs() -> None:
+    def start_right(ctx: ConditionContext) -> bool:
+        return ctx.output == 0
+
+    def start_left(ctx: ConditionContext) -> bool:
+        return ctx.output == 1
+
+    def combine(ctx: InputMappingContext) -> int:
+        return sum(ctx.incoming.values())
+
+    op = Operator("identity", identity)
+    inc = Operator("increment", increment)
+    workflow = Workflow(
+        "sibling-switch-join",
+        (
+            Node("start", op),
+            Node("head", op),
+            Node("right", inc),
+            Node("left", op),
+            Node("latch", inc),
+            Node("join", op, input_mapping=combine),
+        ),
+        (
+            Edge("enter", "start", "head"),
+            Edge("initial-input", "start", "join"),
+            Edge("to-right", "head", "right", start_right),
+            Edge("to-left", "head", "left", start_left),
+            Edge("right-back", "right", "head"),
+            Edge("latch", "left", "latch"),
+            Edge("left-back", "latch", "head", reject),
+            Edge("join", "latch", "join"),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 2

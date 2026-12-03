@@ -1,6 +1,6 @@
 # AutoAgent Core
 
-AutoAgent Core compiles and runs Python workflows in memory. A compiled workflow can be shared by concurrent invocations. Each invocation owns its input, context, and execution state.
+AutoAgent Core compiles and runs Python workflows in memory. Concurrent invocations can share a compiled workflow and own their input, Context and execution state independently.
 
 ```python
 from autoagent.core import Edge, Node, Operator, OutputBindingContext, Runtime, Workflow
@@ -24,18 +24,45 @@ result = await Runtime().run(workflow, input=40)
 assert result.output == 42
 ```
 
-- `WorkflowCompiler().compile(workflow)` validates the graph, prepares contracts, and returns a reusable `WorkflowIR`. `Runtime.run` accepts a definition or compiled IR.
-- Single-input nodes can take their upstream output directly. A Join that consumes data from multiple non-back incoming edges needs an `InputMapping`, which receives selected outputs by edge ID. A zero-argument control node can join those edges without receiving a payload. Multiple structural entries require an explicit `entry`.
-- `OutputBinding` edits `ctx.context` directly and returns `None`. Successful writes are visible to the node's edge conditions. Other hooks read immutable snapshots. The mapping passed to `Runtime.run` stays owned by the caller.
-- `Map` runs a finite sequence with a per-node concurrency limit and returns results in input order. `Stream` reduces iterator chunks to one output. `RetryPolicy.max_attempts` includes the first attempt.
-- A synchronous operator runs inline. Its timeout can reject an expired result once execution returns or yields a chunk. Async operators can await external services or queues and are cancelled when the invocation stops.
-- Invalid submissions raise an exception. Execution failures return an `InvocationResult` with lightweight `ErrorInfo`. Unresolved selected edges or activated loop scopes at shutdown produce `WORKFLOW_STALLED`. External cancellation propagates after cleanup. A workflow with multiple structural exits returns reached outputs keyed by exit ID in declaration order.
+## Execution
 
-Operator arguments and return values require type annotations or an explicit `OperatorContract`. Generator contracts also specify a chunk type. The runtime supports Python scalars, enums, native container values, and Pydantic models as workflow values. Shared values are immutable inside the graph. Operators receive independent business objects.
+- `WorkflowCompiler().compile(workflow)` validates definitions and returns a reusable `WorkflowIR`. `Runtime.run` accepts a definition or compiled IR. Workflows support DAGs, joins, conditionally routed edges and reducible nested loops.
+- A single-input node can take the upstream output directly. A data-consuming Join with multiple forward predecessors uses `InputMapping` to read selected outputs by edge ID. A zero-argument control node can join paths without retaining their payloads. Multiple structural entries require an explicit `entry`.
+- Hooks are synchronous. `OutputBinding` edits `ctx.context` directly and returns `None`. Successful writes are visible to subsequent edge conditions. Failed bindings discard their edits, and other hooks receive read-only snapshots.
+- Runtime schedules ready nodes with asyncio tasks. Synchronous operators run in the node's task and can block the event loop until they return. Async operators are awaited, and streams use native sync or async iteration. Timeout checks reject expired results at operator completion and stream chunk boundaries. External cancellation propagates after task and iterator cleanup.
+- `Map` takes a list, runs bounded units and returns results in input order. `Aggregation` can consume the prepared inputs and outputs. `RetryPolicy.max_attempts` includes the first attempt. Each attempt receives an independent business value.
+- A single structural exit returns its output directly. Multiple structural exits return a dictionary of reached outputs in declaration order. Invalid submissions raise an exception. Runtime failures return lightweight error information, and genuine scheduler stalls report `WORKFLOW_STALLED`.
 
-Typed Pydantic contract boundaries revalidate existing model instances, including nested instances. Raw model dictionaries accept Pydantic aliases. Snapshots keep canonical field names and separate extras, and validation requires extras to have distinct names from fields. Read-only model views support equality and `model_dump()`. Materialization rebuilds fields and extras and initializes fresh private defaults through Pydantic's post-init hook. User-owned private state and resource objects fall outside the value contract. Validators can run again at contract boundaries.
+## Business values and records
 
-Runtime state is process-local.
+Core supports `None`, booleans, integers, finite floats, strings, lists and string-keyed dictionaries. Contracts also support `TypedDict` (from `typing_extensions` on Python 3.12), data-only Pydantic models, nested types and unions with unambiguous JSON container shapes. Enums, tuples, sets, binary data, date/time objects, arbitrary Python instances and cyclic values are outside this value model. Explicit `Any` represents a JSON-compatible value. Use `JsonValue` in fields of typed contracts that also contain DTOs.
+
+`serialize_value` and `deserialize_value` validate and detach plain JSON records. Context, reducer state and raw input to an entry with `InputMapping` use this format. To store a DTO in Context, encode it with its `ValueContract` and restore it with that same contract. Plain records contain field data and carry no Python class identity.
+
+```python
+import json
+
+from pydantic import BaseModel, Field
+
+from autoagent.core import ValueContract
+
+
+class Payload(BaseModel):
+    name: str = Field(alias="displayName")
+
+
+contract = ValueContract(list[Payload])
+record = contract.serialize([Payload(displayName="demo")])
+assert record == [{"name": "demo"}]
+restored = contract.deserialize(json.loads(json.dumps(record)))
+assert restored == [Payload(displayName="demo")]
+```
+
+Operator annotations or explicit `OperatorContract` declarations determine validation. A typed record uses canonical field names, and the caller supplies the original contract to restore model types. Alias keys are accepted on raw business input. Extra values allowed by a DTO must be JSON values with names distinct from its fields and aliases. For compiled output, use `ir.node(exit_id).output_contract` for each reached exit.
+
+Core revalidates existing Pydantic instances and uses public Pydantic construction to materialize captured fields without rerunning validation. DTOs support distinct string aliases, field constraints and validated defaults. Custom validators and serializers, custom initialization and post-init behavior, private attributes, computed fields, excluded fields and root models are outside the DTO contract. Records preserve field values rather than mutable alias identity or Pydantic's set of explicitly supplied fields. [Pydantic model construction](https://pydantic.dev/docs/validation/latest/concepts/models/#creating-models-without-validation)
+
+In-memory execution shares immutable snapshots and materializes independent operator values. Record conversion is explicit. Core has no durable execution state.
 
 ## Development
 
@@ -46,7 +73,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run python packages/autoagent-core/examples/queue_workflow.py
 uv run python packages/autoagent-core/benchmarks/run_phase1.py
-uv run python packages/autoagent-core/benchmarks/run_phase11.py --revision LOCAL --output /tmp/phase11.json
+uv run python packages/autoagent-core/benchmarks/run_phase11.py --revision LOCAL --output /tmp/core-benchmark.json
 ```
 
-The compiler builds the immutable graph and imports only definitions and contracts. The scheduler plans graph transitions. The executor runs operators, streams, and node-local policies. The runtime coordinates them and owns live invocation state.
+The compiler builds the immutable graph. The scheduler plans transitions, the executor runs operators and execution policies, and the runtime coordinates both over one invocation state.

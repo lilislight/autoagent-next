@@ -1,145 +1,287 @@
-"""Compile-time callable contracts and runtime Python-value validation."""
+"""Validate typed business values and restore them from JSON records."""
 
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, get_type_hints
+from types import UnionType
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    NotRequired,
+    Required,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from pydantic import BaseModel, RootModel, TypeAdapter, ValidationError
 from pydantic.errors import PydanticSchemaGenerationError
+from typing_extensions import is_typeddict
 
 from .errors import ContractError
-from .values import freeze, materialize
+from .values import (
+    JsonValue,
+    _FrozenList,
+    _FrozenModel,
+    deserialize_value,
+    freeze,
+    materialize,
+    model_values,
+    typed_record,
+)
 
 UNSET = object()
+_SCALAR_TYPES = {type(None), bool, int, float, str}
+_JSON_TYPES = _SCALAR_TYPES | {list, dict}
 
 
 @dataclass(frozen=True, slots=True)
 class ValueContract:
+    """A trusted annotation that validates and restores one business value."""
+
     annotation: Any
     _adapter: TypeAdapter[Any] | None = field(init=False, repr=False, compare=False)
-    _contains_model: bool = field(init=False, repr=False, compare=False)
+    _models: frozenset[type[BaseModel]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        annotation = self.annotation
-        if annotation is inspect.Signature.empty:
-            raise ContractError("A workflow value contract requires a type annotation.")
-        elif annotation is None:
-            annotation = type(None)
+        annotation = type(None) if self.annotation is None else self.annotation
         object.__setattr__(self, "annotation", annotation)
+        models = _check_annotation(annotation)
         try:
-            adapter = None if annotation is Any else TypeAdapter(annotation)
+            adapter = (
+                None
+                if annotation is Any or annotation is JsonValue
+                else TypeAdapter(annotation)
+            )
         except (PydanticSchemaGenerationError, TypeError) as exc:
             raise ContractError(
                 f"Unsupported workflow value annotation {annotation!r}."
             ) from exc
+        if adapter is not None:
+            _check_schema(adapter.core_schema)
         object.__setattr__(self, "_adapter", adapter)
-        object.__setattr__(
-            self,
-            "_contains_model",
-            adapter is not None and _contains_model(adapter.core_schema),
-        )
+        object.__setattr__(self, "_models", models)
 
     def validate(self, value: Any) -> Any:
-        """Validate a Python value using the effective annotation."""
-        if self._adapter is None:
-            return value
-        try:
-            if self._contains_model:
-                if type(value) is self.annotation:
-                    return _validate_model(value, set())
-                value = _revalidate_models(value, set())
-            return self._adapter.validate_python(value, strict=True)
-        except ValidationError as exc:
-            details = exc.errors(
-                include_url=False, include_context=False, include_input=False
-            )
-            raise ContractError(
-                f"Value does not satisfy {self.annotation!r}: {details}"
-            ) from None
+        """Validate and return a detached Python business value."""
+        return materialize(self.capture_hook_value(value))
 
     def capture(self, value: Any) -> Any:
-        """Validate and take an immutable snapshot."""
-        return freeze(self.validate(value))
+        """Validate and take an immutable snapshot of an operator value."""
+        return self._capture(value, expand=bool(self._models))
 
     def capture_hook_value(self, value: Any) -> Any:
-        """Capture a hook result that can contain existing read-only views."""
-        captured = freeze(value)
+        """Capture a hook result that may contain nested read-only views."""
+        return self._capture(value, expand=True)
+
+    def _capture(self, value: Any, *, expand: bool) -> Any:
         if self._adapter is None:
-            return captured
-        return self.capture(materialize(captured))
+            return freeze(value)
+        try:
+            if expand and type(value) not in _SCALAR_TYPES:
+                value = _validation_input(value, self._models, set())
+            if self._models and type(value) is self.annotation:
+                # A concrete DTO instance was checked against this same
+                # annotation while preparing its Python fields.
+                validated = value
+            else:
+                validated = self._adapter.validate_python(
+                    value, strict=True, by_alias=True, by_name=True
+                )
+            return freeze(validated, typed=bool(self._models))
+        except ValidationError as exc:
+            raise _validation_error(self.annotation, exc) from None
 
     def materialize(self, value: Any) -> Any:
         """Return a fresh business value from its snapshot."""
         return materialize(value)
 
+    def serialize(self, value: Any) -> JsonValue:
+        """Encode a value as detached JSON data with canonical field names."""
+        return typed_record(self.capture_hook_value(value))
 
-def _contains_model(schema: Any) -> bool:
+    def deserialize(self, record: JsonValue) -> Any:
+        """Validate a JSON record and restore business types from this contract."""
+        data = deserialize_value(record)
+        if self._adapter is None:
+            return data
+        try:
+            decoded = self._adapter.validate_python(
+                data, strict=True, by_alias=False, by_name=True
+            )
+        except ValidationError as exc:
+            raise _validation_error(self.annotation, exc) from None
+        return materialize(freeze(decoded, typed=bool(self._models)))
+
+
+def _validation_error(annotation: Any, exc: ValidationError) -> ContractError:
+    details = exc.errors(include_url=False, include_context=False, include_input=False)
+    return ContractError(f"Value does not satisfy {annotation!r}: {details}")
+
+
+def _check_annotation(annotation: Any) -> frozenset[type[BaseModel]]:
+    models: set[type[BaseModel]] = set()
+    visited: set[type] = set()
+    untyped = False
+
+    def shapes(value: Any) -> set[type]:
+        nonlocal untyped
+        origin = get_origin(value)
+        args = get_args(value)
+        if value is Any or value is JsonValue:
+            untyped = untyped or value is Any
+            return _JSON_TYPES
+        if value is None or value is type(None):
+            return {type(None)}
+        if isinstance(value, type) and value in _SCALAR_TYPES:
+            return {value}
+        if origin in (Annotated, Required, NotRequired):
+            return shapes(args[0])
+        if origin is Literal:
+            kinds = {type(item) for item in args}
+            if kinds <= _SCALAR_TYPES and all(
+                type(item) is not float or freeze(item) == item for item in args
+            ):
+                return kinds
+        if origin in (Union, UnionType):
+            result: set[type] = set()
+            for member in args:
+                member_shapes = shapes(member)
+                if result & member_shapes & {list, dict}:
+                    raise ContractError(
+                        "Union alternatives must have distinct JSON container shapes."
+                    )
+                result.update(member_shapes)
+            return result
+        if (origin or value) in (list, dict):
+            kind = origin or value
+            if kind is dict and args and args[0] is not str:
+                raise ContractError(
+                    "Workflow dictionary contracts require string keys."
+                )
+            if not args:
+                untyped = True
+            else:
+                shapes(args[-1])
+            return {kind}
+        if isinstance(value, type) and issubclass(value, BaseModel):
+            if value not in visited:
+                visited.add(value)
+                models.add(value)
+                _check_model(value)
+                for info in value.model_fields.values():
+                    shapes(info.annotation)
+            return {dict}
+        if is_typeddict(value):
+            if value not in visited:
+                visited.add(value)
+                for item in get_type_hints(value, include_extras=True).values():
+                    shapes(item)
+            return {dict}
+        raise ContractError(f"Unsupported workflow value annotation {value!r}.")
+
+    shapes(annotation)
+    if models and untyped:
+        raise ContractError(
+            "Use JsonValue instead of Any in a contract that contains DTO models."
+        )
+    return frozenset(models)
+
+
+def _check_model(model: type[BaseModel]) -> None:
+    if (
+        model is BaseModel
+        or issubclass(model, RootModel)
+        or model.model_post_init is not BaseModel.model_post_init
+        or model.__init__ is not BaseModel.__init__
+        or model.model_computed_fields
+        or model.model_config.get("from_attributes")
+    ):
+        raise ContractError(f"{model.__name__} must be a data-only Pydantic model.")
+    names = model.model_fields
+    aliases: dict[str, str] = {}
+    for name, info in names.items():
+        if info.exclude or getattr(info, "exclude_if", None) is not None:
+            raise ContractError(
+                f"{model.__name__}.{name} must participate in the DTO record."
+            )
+        if not info.is_required() and not (
+            info.validate_default
+            if info.validate_default is not None
+            else model.model_config.get("validate_default")
+        ):
+            raise ContractError(
+                f"{model.__name__}.{name} requires validate_default=True."
+            )
+        for alias in (info.alias, info.validation_alias):
+            if alias is None or alias == name:
+                continue
+            if (
+                not isinstance(alias, str)
+                or alias in names
+                or aliases.get(alias, name) != name
+            ):
+                raise ContractError(
+                    f"{model.__name__} requires distinct string field aliases."
+                )
+            aliases[alias] = name
+
+
+def _check_schema(schema: Any) -> None:
     if isinstance(schema, dict):
-        return schema.get("type") == "model" or any(
-            _contains_model(item) for item in schema.values()
-        )
-    if isinstance(schema, (list, tuple)):
-        return any(_contains_model(item) for item in schema)
-    return False
+        kind = schema.get("type")
+        if isinstance(kind, str) and (
+            kind.startswith("function-") or "serialization" in schema
+        ):
+            raise ContractError(
+                "Custom validators and serializers are outside workflow DTO contracts."
+            )
+        for key, child in schema.items():
+            if key not in ("metadata", "default"):
+                _check_schema(child)
+    elif isinstance(schema, (tuple, list)):
+        for child in schema:
+            _check_schema(child)
 
 
-def _validate_model(value: BaseModel, active: set[int]) -> BaseModel:
+def _validation_input(
+    value: Any, models: frozenset[type[BaseModel]], active: set[int]
+) -> Any:
+    # Keep model identity while revalidating their canonical data. The outer
+    # adapter still chooses the correct declared type for each position.
+    if isinstance(value, _FrozenModel):
+        value = materialize(value)
     identity = id(value)
-    if identity in active:
-        raise ContractError("Workflow values cannot contain reference cycles.")
-    active.add(identity)
-    try:
-        model_type = type(value)
-        if isinstance(value, RootModel):
-            data = _revalidate_models(value.root, active)
-        else:
-            # Use canonical field names. Aliases can match other fields' names.
-            fields = {
-                name: _revalidate_models(value.__dict__[name], active)
-                for name in model_type.model_fields
-                if name in value.__dict__
-            }
-            extra = value.model_extra or {}
-            if extra.keys() & model_type.model_fields.keys():
-                raise ContractError("Model extras cannot shadow field names.")
-            data = {
-                **fields,
-                **{
-                    key: _revalidate_models(item, active) for key, item in extra.items()
-                },
-            }
-        validated = model_type.model_validate(
-            data, strict=True, by_alias=False, by_name=True
-        )
-        object.__setattr__(
-            validated, "__pydantic_fields_set__", set(value.model_fields_set)
-        )
-        return validated
-    finally:
-        active.remove(identity)
-
-
-def _revalidate_models(value: Any, active: set[int]) -> Any:
-    if isinstance(value, BaseModel):
-        return _validate_model(value, active)
-    kind = type(value)
-    if kind not in (dict, list, tuple, set, frozenset):
-        return value
-    identity = id(value)
-    if identity in active:
-        raise ContractError("Workflow values cannot contain reference cycles.")
-    active.add(identity)
-    try:
-        if kind is dict:
-            return {
-                key: _revalidate_models(item, active) for key, item in value.items()
-            }
-        return kind(_revalidate_models(item, active) for item in value)
-    finally:
-        active.remove(identity)
+    if isinstance(value, (BaseModel, Mapping, list, _FrozenList)):
+        if identity in active:
+            raise ContractError("Workflow values cannot contain reference cycles.")
+        active.add(identity)
+        try:
+            if isinstance(value, BaseModel):
+                model = type(value)
+                if model not in models:
+                    raise ContractError(
+                        f"{model.__name__} has no model type in this contract."
+                    )
+                fields = _validation_input(model_values(value), models, active)
+                checked = BaseModel.model_validate.__func__(
+                    model, fields, strict=True, by_alias=False, by_name=True
+                )
+                checked.model_fields_set.intersection_update(value.model_fields_set)
+                return checked
+            if isinstance(value, Mapping):
+                return {
+                    key: _validation_input(item, models, active)
+                    for key, item in value.items()
+                }
+            return [_validation_input(item, models, active) for item in value]
+        finally:
+            active.remove(identity)
+    return value
 
 
 @dataclass(frozen=True, slots=True)

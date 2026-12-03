@@ -2,20 +2,23 @@
 
 import asyncio
 import weakref
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
 
 from autoagent.core import (
+    AggregationContext,
     Edge,
     InputMappingContext,
+    Map,
     Node,
     Operator,
     Runtime,
+    Stream,
+    StreamContext,
     Workflow,
-    WorkflowCompiler,
 )
-from autoagent.core.runtime.state import InvocationState
-from autoagent.core.scheduler import loop
-
-from .test_loops import self_loop
 
 
 async def test_output_is_retained_through_join_and_released_after_mapping() -> None:
@@ -28,8 +31,8 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
     def identity(value: int) -> int:
         return value
 
-    def produce(value: int) -> dict[str, bytes]:
-        return {"bytes": b"x" * 2_000_000}
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 2_000_000}
 
     def remember(ctx: InputMappingContext) -> int:
         references.append(weakref.ref(ctx.incoming["produce-watch"]))
@@ -43,7 +46,7 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
 
     def reduce_payload(ctx: InputMappingContext) -> int:
         assert ctx.incoming["produce-join"] is references[0]()
-        return len(ctx.incoming["produce-join"]["bytes"])
+        return len(ctx.incoming["produce-join"]["payload"])
 
     async def slow(value: int) -> int:
         mapped.set()
@@ -80,26 +83,54 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_closed_loop_iterations_release_scheduling_state() -> None:
-    ir = WorkflowCompiler().compile(self_loop(10_000))
-    state = InvocationState(ir, "start", 0, {})
-    state.apply(loop.initialize(ir, state))
-    value = 0
-    while state.ready:
-        key = state.ready.popleft()
-        occurrence = state.occurrences[key]
-        occurrence.status = "running"
-        state.consume_inputs(occurrence)
-        choices = set()
-        if occurrence.node_id == "start":
-            choices = {"start"}
-        elif occurrence.node_id == "step":
-            value += 1
-            choices = {"repeat" if value < 10_000 else "exit"}
-        state.complete(occurrence, value, loop.complete(ir, state, key, choices))
-        assert len(state.occurrences) <= 2
-        assert len(state.resolutions) <= 1
-        assert len(state.boundaries) <= 1
-        assert len(state.by_scope) <= 1
-        assert len(state.outputs) <= 1
-    assert state.exit_outputs == {"end": 10_000}
+def single(operator: Operator, **options: Any) -> Workflow:
+    return Workflow("single", (Node("work", operator, **options),), ())
+
+
+class Last:
+    def initial(self, ctx: StreamContext) -> int:
+        return 0
+
+    def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+        return chunk
+
+    def finish(self, ctx: StreamContext, state: int) -> int:
+        return state
+
+
+@pytest.mark.parametrize("aggregate_inputs", [False, True])
+async def test_map_releases_each_input_at_its_last_consumer(
+    aggregate_inputs: bool,
+) -> None:
+    refs = []
+
+    def map_input(ctx: InputMappingContext) -> list[dict[str, str]]:
+        return [{"large": "x" * 1_000_000}, {"last": "small"}]
+
+    def generate(data: dict[str, str]) -> Iterator[int]:
+        if "last" in data:
+            assert (refs[0]() is not None) is aggregate_inputs
+        yield len(data)
+
+    class Remember(Last):
+        def initial(self, ctx: StreamContext) -> int:
+            if "large" in ctx.input:
+                refs.append(weakref.ref(ctx.input))
+            return 0
+
+    def aggregate(ctx: AggregationContext) -> list[int]:
+        assert ctx.inputs[0] is refs[0]()
+        return list(ctx.outputs)
+
+    result = await Runtime().run(
+        single(
+            Operator("stream", generate),
+            input_mapping=map_input,
+            stream=Stream(Remember()),
+            map=Map(1, aggregate if aggregate_inputs else None),
+        ),
+        input=0,
+    )
+    assert result.status == "completed", result.error
+    assert result.output == [1, 1]
+    assert refs[0]() is None

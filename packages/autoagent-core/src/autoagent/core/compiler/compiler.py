@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import operator as operators
 from collections import defaultdict
 from collections.abc import (
     AsyncGenerator,
@@ -13,9 +12,7 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
-    Sequence,
 )
-from functools import reduce
 from types import UnionType
 from typing import Annotated, Any, Literal, Union, get_args, get_origin
 
@@ -24,7 +21,7 @@ from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..workflow import Workflow
 from .graph import analyze_loops
-from .ir import ExecutionMode, NodeIR, WorkflowIR
+from .ir import NodeIR, StreamKind, WorkflowIR
 
 _MISSING = inspect.Signature.empty
 
@@ -102,14 +99,14 @@ class WorkflowCompiler:
 
         loops = analyze_loops(tuple(node_ids), edges, entries)
         back_edges = {loop.back_edge_id for loop in loops}
-        contracts: dict[int, tuple[OperatorContract, ExecutionMode]] = {}
+        contracts: dict[int, tuple[OperatorContract, bool, StreamKind | None]] = {}
         compiled = {}
         for node in nodes:
             try:
                 key = id(node.operator)
                 if key not in contracts:
                     contracts[key] = _operator(node.operator)
-                contract, mode = contracts[key]
+                contract, is_async, stream_kind = contracts[key]
                 final = contract.output
                 if node.input_mapping is not None:
                     if not contract.accepts_input:
@@ -124,7 +121,7 @@ class WorkflowCompiler:
                     returned = _hook(node.output_binding, 1, "OutputBinding")
                     if returned not in (Any, None, type(None)):
                         raise ContractError("OutputBinding must return None.")
-                if mode in ("sync_stream", "async_stream"):
+                if stream_kind is not None:
                     if node.stream is None:
                         raise ContractError(
                             "A streaming operator requires a Stream reducer."
@@ -162,7 +159,9 @@ class WorkflowCompiler:
                 raise WorkflowCompileError(
                     f"Node {node.id!r}: {exc}", code="NODE_CONTRACT_INVALID"
                 ) from exc
-            compiled[node.id] = NodeIR(node, contract, unit_output, final, mode)
+            compiled[node.id] = NodeIR(
+                node, contract, unit_output, final, is_async, stream_kind
+            )
 
         for target_id, predecessors in incoming.items():
             target = compiled[target_id]
@@ -216,7 +215,7 @@ def _hook(
     return hints.get("return", default)
 
 
-def _operator(operator: Operator) -> tuple[OperatorContract, ExecutionMode]:
+def _operator(operator: Operator) -> tuple[OperatorContract, bool, StreamKind | None]:
     if not isinstance(operator.id, str) or not operator.id.strip():
         raise ContractError("Operator ID must be a non-empty string.")
     signature, hints, target = callable_signature(operator.handler)
@@ -239,27 +238,26 @@ def _operator(operator: Operator) -> tuple[OperatorContract, ExecutionMode]:
 
     annotation = _strip(returned)
     origin = get_origin(annotation) or annotation
-    mode: ExecutionMode = "sync"
+    is_async = inspect.iscoroutinefunction(target)
+    stream_kind: StreamKind | None = None
     if inspect.isasyncgenfunction(target):
-        mode = "async_stream"
+        stream_kind = "async"
         if annotation not in (_MISSING, Any) and origin not in _ASYNC_STREAMS:
             raise ContractError(
                 "Async generator annotation must describe an async stream."
             )
     elif inspect.isgeneratorfunction(target):
-        mode = "sync_stream"
+        stream_kind = "sync"
         if annotation not in (_MISSING, Any) and origin not in _SYNC_STREAMS:
             raise ContractError("Generator annotation must describe a sync stream.")
     elif origin in _ASYNC_STREAMS:
-        mode = "async_stream"
+        stream_kind = "async"
     elif origin in _SYNC_STREAMS:
-        mode = "sync_stream"
-    elif inspect.iscoroutinefunction(target):
-        mode = "async"
+        stream_kind = "sync"
 
     chunk_type = None
     result_type = returned
-    if mode in ("sync_stream", "async_stream"):
+    if stream_kind is not None:
         arguments = get_args(annotation)
         chunk_type = arguments[0] if arguments else _MISSING
         result_type = Any
@@ -280,7 +278,7 @@ def _operator(operator: Operator) -> tuple[OperatorContract, ExecutionMode]:
             explicit = OperatorContract(
                 explicit.input, explicit.output, ValueContract(chunk_type)
             )
-        return explicit, mode
+        return explicit, is_async, stream_kind
 
     if result_type is _MISSING:
         raise ContractError(
@@ -290,11 +288,15 @@ def _operator(operator: Operator) -> tuple[OperatorContract, ExecutionMode]:
         raise ContractError(
             "Stream chunks require an item annotation or explicit contract."
         )
-    return OperatorContract(
-        ValueContract(input_type) if parameter is not None else None,
-        ValueContract(result_type),
-        ValueContract(chunk_type) if chunk_type is not None else None,
-    ), mode
+    return (
+        OperatorContract(
+            ValueContract(input_type) if parameter is not None else None,
+            ValueContract(result_type),
+            ValueContract(chunk_type) if chunk_type is not None else None,
+        ),
+        is_async,
+        stream_kind,
+    )
 
 
 def _match_annotation(annotation: Any, contract: ValueContract) -> None:
@@ -317,14 +319,10 @@ def _sequence_items(annotation: Any) -> Any:
     if annotation is Any:
         return Any
     origin = get_origin(annotation) or annotation
-    if origin not in (list, tuple, Sequence):
-        raise ContractError("Map input must be a finite sequence.")
+    if origin is not list:
+        raise ContractError("Map input must be a list.")
     arguments = get_args(annotation)
-    if not arguments:
-        return Any
-    if origin is tuple and not (len(arguments) == 2 and arguments[1] is Ellipsis):
-        return reduce(operators.or_, arguments)
-    return arguments[0]
+    return arguments[0] if arguments else Any
 
 
 def _require_compatible(source: Any, target: Any) -> None:
@@ -347,23 +345,7 @@ def _compatible(source: Any, target: Any) -> bool:
             choices = {(type(value), value) for value in target_args}
             return all((type(value), value) in choices for value in source_args)
         return all(_compatible(type(item), target) for item in source_args)
-    if target_origin is Sequence and source_origin in (list, tuple, Sequence):
-        return all(
-            _compatible(item, target_args[0])
-            for item in source_args
-            if item is not Ellipsis
-        )
     if source_origin is not None and source_origin == target_origin:
-        if (
-            target_origin is tuple
-            and len(target_args) == 2
-            and target_args[1] is Ellipsis
-        ):
-            return all(
-                _compatible(item, target_args[0])
-                for item in source_args
-                if item is not Ellipsis
-            )
         return len(source_args) == len(target_args) and all(
             _compatible(left, right)
             for left, right in zip(source_args, target_args, strict=True)

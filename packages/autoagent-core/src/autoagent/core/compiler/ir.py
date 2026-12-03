@@ -11,7 +11,7 @@ from typing import Literal
 from ..contract import OperatorContract, ValueContract
 from ..workflow import Edge, Node
 
-ExecutionMode = Literal["sync", "async", "sync_stream", "async_stream"]
+StreamKind = Literal["sync", "async"]
 EdgeIR = Edge
 
 
@@ -21,7 +21,8 @@ class NodeIR:
     contract: OperatorContract
     unit_output_contract: ValueContract
     output_contract: ValueContract
-    mode: ExecutionMode
+    is_async: bool
+    stream_kind: StreamKind | None
 
     @property
     def id(self) -> str:

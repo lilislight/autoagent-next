@@ -24,8 +24,6 @@ from ..executor.node import execute_node, prepare_input, prepare_map
 from ..executor.unit import (
     ExecutionFailure,
     cancel_tasks,
-    execute_attempt,
-    raise_user_cancelled,
 )
 from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
@@ -41,7 +39,6 @@ from ..workflow import ConditionContext, OutputBindingContext, Workflow
 from .state import InvocationState, Occurrence
 
 _logger = logging.getLogger(__name__)
-_INLINE_BATCH = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,34 +83,8 @@ class Runtime:
         completions: asyncio.Queue[asyncio.Task[Any]] = asyncio.Queue()
         running: dict[asyncio.Task[Any], OccurrenceKey] = {}
         node_id = None
-        inline_steps = 0
         try:
             while state.ready or running:
-                if len(state.ready) == 1 and not running:
-                    key = state.ready[0]
-                    node = ir.node(key[0])
-                    retry = node.definition.retry
-                    if (
-                        node.mode == "sync"
-                        and node.definition.map is None
-                        and (retry is None or retry.max_attempts == 1)
-                    ):
-                        state.ready.popleft()
-                        node_id = node.id
-                        output = await execute_attempt(
-                            node,
-                            *_prepare_node(ir, node, state.occurrences[key], state),
-                            inline=True,
-                        )
-                        _complete(ir, state, key, node, output)
-                        del output
-                        inline_steps += 1
-                        if inline_steps == _INLINE_BATCH and state.ready:
-                            inline_steps = 0
-                            await asyncio.sleep(0)
-                        continue
-
-                inline_steps = 0
                 while state.ready:
                     key = state.ready.popleft()
                     node_id = key[0]
@@ -135,10 +106,15 @@ class Runtime:
                     node_id = key[0]
                     node = ir.node(node_id)
                     try:
-                        output = _task_output(task)
+                        output = task.result()
                     finally:
                         del task
-                    _complete(ir, state, key, node, output)
+                    selected = _finalize(node, output, ir, state)
+                    state.complete(
+                        state.occurrences[key],
+                        output,
+                        scheduler.complete(ir, state, key, selected),
+                    )
                     del output
                     if completions.empty():
                         break
@@ -232,22 +208,6 @@ def _prepare_node(
     return prepared, execution_context
 
 
-def _complete(
-    workflow: WorkflowIR,
-    state: InvocationState,
-    key: OccurrenceKey,
-    node: NodeIR,
-    output: Any,
-) -> None:
-    selected = _finalize(node, output, workflow, state)
-    scheduler = loop if state.uses_loops else dag
-    state.complete(
-        state.occurrences[key],
-        output,
-        scheduler.complete(workflow, state, key, selected),
-    )
-
-
 def _check_quiescence(state: InvocationState) -> None:
     # Skipped occurrences and unselected edge records may remain after loop
     # revival. An activation still owns a consumer and has work to deliver.
@@ -261,14 +221,6 @@ def _check_quiescence(state: InvocationState) -> None:
         )
 
 
-def _task_output(task: asyncio.Task[Any]) -> Any:
-    if task.cancelled():
-        raise ExecutionFailure(
-            "operator", RuntimeError("Operator task cancelled itself.")
-        )
-    return task.result()
-
-
 def _finalize(
     node: NodeIR, output: Any, workflow: WorkflowIR, state: InvocationState
 ) -> set[str]:
@@ -279,8 +231,6 @@ def _finalize(
             if result is not None:
                 raise ContractError("OutputBinding must return None.")
             state.context = commit_context(edit)
-        except asyncio.CancelledError as exc:
-            raise_user_cancelled("output_binding", exc)
         except Exception as exc:
             raise ExecutionFailure("output_binding", exc) from exc
 
@@ -294,8 +244,6 @@ def _finalize(
             decision = call_hook(edge.condition, ctx)
             if type(decision) is not bool:
                 raise ContractError("Condition must return bool.")
-        except asyncio.CancelledError as exc:
-            raise_user_cancelled("condition", exc)
         except Exception as exc:
             raise ExecutionFailure("condition", exc) from exc
         if decision:

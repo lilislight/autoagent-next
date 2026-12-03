@@ -18,6 +18,7 @@ from autoagent.core import (
     Stream,
     StreamContext,
     TimeoutPolicy,
+    UnitTimeoutError,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -163,14 +164,14 @@ async def test_empty_map_runs_aggregation_on_empty_results() -> None:
     def work(value: int) -> int:
         raise AssertionError("Empty Map may not call operators.")
 
-    def aggregate(ctx: AggregationContext) -> tuple[int, int]:
-        return (len(ctx.inputs), len(ctx.outputs))
+    def aggregate(ctx: AggregationContext) -> list[int]:
+        return [len(ctx.inputs), len(ctx.outputs)]
 
     runtime = Runtime()
     plain = Node("plain", Operator("work", work), map=Map(2))
     reduced = Node("aggregate", Operator("work", work), map=Map(2, aggregate))
     assert (await runtime.run(single(plain), input=[])).output == []
-    assert (await runtime.run(single(reduced), input=[])).output == (0, 0)
+    assert (await runtime.run(single(reduced), input=[])).output == [0, 0]
 
 
 class Sum:
@@ -297,3 +298,33 @@ def test_unresolved_operator_types_fail_during_compilation() -> None:
 
     with pytest.raises(WorkflowCompileError, match="Cannot resolve callable signature"):
         WorkflowCompiler().compile(single(Node("work", Operator("work", work))))
+
+
+@pytest.mark.parametrize("change_error", [False, True])
+async def test_swallowed_timeout_is_retried_as_timeout(change_error: bool) -> None:
+    attempts = 0
+
+    async def process(value: int) -> int:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if change_error:
+                    raise ValueError("hidden deadline") from None
+                return -1
+        return value
+
+    result = await Runtime().run(
+        single(
+            Node(
+                "work",
+                Operator("process", process),
+                timeout=TimeoutPolicy(0.01),
+                retry=RetryPolicy(2, retry_on=(UnitTimeoutError,)),
+            )
+        ),
+        input=7,
+    )
+    assert (result.output, attempts) == (7, 2)

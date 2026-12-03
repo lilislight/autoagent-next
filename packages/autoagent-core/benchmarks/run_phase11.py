@@ -311,8 +311,14 @@ async def main() -> None:
         contract = factory(annotation)
 
         async def convert(contract: Any = contract, value: Any = value) -> None:
+            capture = getattr(contract, "capture", None)
             for _ in range(1000):
-                contract.materialize(freeze(contract.validate(value)))
+                snapshot = (
+                    capture(value)
+                    if capture is not None
+                    else freeze(contract.validate(value))
+                )
+                contract.materialize(snapshot)
 
         # The reference exposes its Python validation and materialization methods too.
         await measure(f"payload_conversion/{kind}", convert)

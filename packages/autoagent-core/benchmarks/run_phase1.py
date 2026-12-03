@@ -138,16 +138,16 @@ async def retained_output(size: int) -> dict[str, int | bool]:
     observed = {}
     reference = None
 
-    def produce(value: int) -> dict[str, bytes]:
-        return {"payload": b"x" * size}
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * size}
 
-    def project(ctx: InputMappingContext) -> bytes:
+    def project(ctx: InputMappingContext) -> str:
         nonlocal reference
         output = ctx.incoming["transfer"]
         reference = weakref.ref(output)
         return output["payload"][:1024]
 
-    async def check(value: bytes) -> int:
+    async def check(value: str) -> int:
         observed["collected_before_downstream_return"] = reference() is None
         live, peak = tracemalloc.get_traced_memory()
         observed.update(live_bytes=live, peak_bytes=peak)
