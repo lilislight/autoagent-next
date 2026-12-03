@@ -1,0 +1,300 @@
+"""Loop routing and workflow lifetime scenarios."""
+
+import asyncio
+
+import pytest
+
+from autoagent.core import (
+    ConditionContext,
+    Edge,
+    InputMappingContext,
+    Node,
+    Operator,
+    Runtime,
+    Workflow,
+    WorkflowCompileError,
+    WorkflowCompiler,
+)
+
+
+def identity(value: int) -> int:
+    return value
+
+
+def increment(value: int) -> int:
+    return value + 1
+
+
+def route(ctx: ConditionContext) -> bool:
+    return True
+
+
+def reject(ctx: ConditionContext) -> bool:
+    return False
+
+
+def self_loop(limit: int) -> Workflow:
+    def continue_loop(ctx: ConditionContext) -> bool:
+        return ctx.output < limit
+
+    def exit_loop(ctx: ConditionContext) -> bool:
+        return ctx.output >= limit
+
+    return Workflow(
+        "self-loop",
+        (
+            Node("start", Operator("identity", identity)),
+            Node("step", Operator("increment", increment)),
+            Node("end", Operator("identity", identity)),
+        ),
+        (
+            Edge("start", "start", "step"),
+            Edge("repeat", "step", "step", continue_loop),
+            Edge("exit", "step", "end", exit_loop),
+        ),
+    )
+
+
+async def test_self_loop_repeated_invocations_share_ir() -> None:
+    ir = WorkflowCompiler().compile(self_loop(81))
+    assert ir.loop_regions[0].node_ids == {"step"}
+    first, second = await asyncio.gather(
+        Runtime().run(ir, input=0), Runtime().run(ir, input=100)
+    )
+    assert (first.output, second.output) == (81, 101)
+    assert first.invocation_id != second.invocation_id
+
+
+async def test_nested_loops_return_to_outer_round_after_inner_exit() -> None:
+    def advance(value: int) -> int:
+        return value + 1
+
+    def inner_back(ctx: ConditionContext) -> bool:
+        return ctx.output % 3 != 0
+
+    def inner_exit(ctx: ConditionContext) -> bool:
+        return ctx.output % 3 == 0
+
+    def outer_back(ctx: ConditionContext) -> bool:
+        return ctx.output < 9
+
+    def outer_exit(ctx: ConditionContext) -> bool:
+        return ctx.output >= 9
+
+    noop = Operator("identity", identity)
+    workflow = Workflow(
+        "nested",
+        (
+            Node("start", noop),
+            Node("outer", noop),
+            Node("inner", noop),
+            Node("work", Operator("advance", advance)),
+            Node("latch", noop),
+            Node("exit", noop),
+        ),
+        (
+            Edge("start", "start", "outer"),
+            Edge("open", "outer", "inner"),
+            Edge("work", "inner", "work"),
+            Edge("inner-back", "work", "inner", inner_back),
+            Edge("inner-exit", "work", "latch", inner_exit),
+            Edge("outer-back", "latch", "outer", outer_back),
+            Edge("outer-exit", "latch", "exit", outer_exit),
+        ),
+    )
+    ir = WorkflowCompiler().compile(workflow)
+    child, parent = ir.loop_regions
+    assert child.parent_loop_region_id == parent.id
+    result = await Runtime().run(ir, input=0)
+    assert result.output == 9
+
+
+async def test_shared_header_switches_sibling_regions_and_revives_exit() -> None:
+    def first(ctx: ConditionContext) -> bool:
+        return ctx.output == 0
+
+    def second(ctx: ConditionContext) -> bool:
+        return ctx.output == 1
+
+    def finish(ctx: ConditionContext) -> bool:
+        return ctx.output >= 2
+
+    noop = Operator("identity", identity)
+    up = Operator("increment", increment)
+    workflow = Workflow(
+        "shared-header",
+        (
+            Node("start", noop),
+            Node("header", noop),
+            Node("first", up),
+            Node("second", up),
+            Node("end", noop),
+        ),
+        (
+            Edge("start-header", "start", "header"),
+            Edge("first", "header", "first", first),
+            Edge("first-back", "first", "header"),
+            Edge("second", "header", "second", second),
+            Edge("second-back", "second", "header"),
+            Edge("finish", "header", "end", finish),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 2
+
+
+async def test_loop_rejects_selecting_both_continue_and_exit() -> None:
+    noop = Operator("identity", identity)
+    workflow = Workflow(
+        "conflict",
+        tuple(Node(name, noop) for name in ("start", "header", "end")),
+        (
+            Edge("enter", "start", "header"),
+            Edge("back", "header", "header", route),
+            Edge("exit", "header", "end", route),
+        ),
+    )
+    result = await Runtime().run(workflow, input=1)
+    assert result.status == "failed"
+    assert result.error.code == "LOOP_BACK_EXIT_CONFLICT"
+
+
+def test_compile_rejects_irreducible_multi_entry_cycle() -> None:
+    def input_map(ctx: InputMappingContext) -> int:
+        return next(iter(ctx.incoming.values()))
+
+    operator = Operator("identity", identity)
+    workflow = Workflow(
+        "irreducible",
+        (
+            Node("start", operator),
+            Node("left", operator, input_mapping=input_map),
+            Node("right", operator, input_mapping=input_map),
+            Node("exit", operator),
+        ),
+        (
+            Edge("start-left", "start", "left"),
+            Edge("start-right", "start", "right"),
+            Edge("left-right", "left", "right", route),
+            Edge("right-left", "right", "left", route),
+            Edge("leave", "right", "exit", reject),
+        ),
+    )
+    with pytest.raises(WorkflowCompileError) as caught:
+        WorkflowCompiler().compile(workflow)
+    assert caught.value.code in {"LOOP_IRREDUCIBLE", "LOOP_NON_HEADER_ENTRY"}
+
+
+async def test_operator_can_wait_for_external_queue_and_terminate_on_message() -> None:
+    queue: asyncio.Queue[int] = asyncio.Queue()
+    waiting = asyncio.Event()
+
+    async def receive(value: int) -> int:
+        waiting.set()
+        return await queue.get()
+
+    def more(ctx: ConditionContext) -> bool:
+        return ctx.output >= 0
+
+    def stop(ctx: ConditionContext) -> bool:
+        return ctx.output < 0
+
+    noop = Operator("identity", identity)
+    workflow = Workflow(
+        "queue",
+        (
+            Node("start", noop),
+            Node("receive", Operator("receive", receive)),
+            Node("end", noop),
+        ),
+        (
+            Edge("start", "start", "receive"),
+            Edge("next", "receive", "receive", more),
+            Edge("stop", "receive", "end", stop),
+        ),
+    )
+    task = asyncio.create_task(Runtime().run(workflow, input=0))
+    async with asyncio.timeout(2):
+        await waiting.wait()
+        queue.put_nowait(1)
+        queue.put_nowait(2)
+        queue.put_nowait(-1)
+        result = await task
+    assert result.output == -1
+
+
+async def test_nested_regions_can_share_a_header() -> None:
+    def inner_back(ctx: ConditionContext) -> bool:
+        return ctx.output % 2 == 1
+
+    def inner_exit(ctx: ConditionContext) -> bool:
+        return ctx.output % 2 == 0
+
+    def outer_back(ctx: ConditionContext) -> bool:
+        return ctx.output < 8
+
+    def outer_exit(ctx: ConditionContext) -> bool:
+        return ctx.output >= 8
+
+    noop = Operator("identity", identity)
+    up = Operator("increment", increment)
+    workflow = Workflow(
+        "same-header-nesting",
+        (
+            Node("start", noop),
+            Node("header", noop),
+            Node("inner", up),
+            Node("outer", noop),
+            Node("end", noop),
+        ),
+        (
+            Edge("enter", "start", "header"),
+            Edge("step", "header", "inner"),
+            Edge("inner-back", "inner", "header", inner_back),
+            Edge("inner-exit", "inner", "outer", inner_exit),
+            Edge("outer-back", "outer", "header", outer_back),
+            Edge("outer-exit", "outer", "end", outer_exit),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 8
+
+
+async def test_skipped_inner_loop_leaves_outer_exit_to_outer_scope() -> None:
+    def choose_input(ctx: InputMappingContext) -> int:
+        return next(iter(ctx.incoming.values()))
+
+    def again(ctx: ConditionContext) -> bool:
+        return ctx.output < 3
+
+    def done(ctx: ConditionContext) -> bool:
+        return ctx.output >= 3
+
+    noop = Operator("identity", identity)
+    workflow = Workflow(
+        "skip-inner",
+        (
+            Node("start", noop),
+            Node("outer", noop),
+            Node("inner", noop),
+            Node("work", noop),
+            Node("latch", Operator("increment", increment), input_mapping=choose_input),
+            Node("end", noop, input_mapping=choose_input),
+        ),
+        (
+            Edge("enter", "start", "outer"),
+            Edge("inner-enter", "outer", "inner", reject),
+            Edge("direct", "outer", "latch", route),
+            Edge("inner-work", "inner", "work"),
+            Edge("inner-back", "work", "inner", route),
+            Edge("inner-latch", "work", "latch", reject),
+            Edge("inner-exit", "work", "end", reject),
+            Edge("outer-back", "latch", "outer", again),
+            Edge("outer-exit", "latch", "end", done),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 3
