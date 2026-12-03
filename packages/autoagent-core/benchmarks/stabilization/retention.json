@@ -1,0 +1,162 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "architecture": "x86_64",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "typing_extensions": "4.16.0",
+    "command": [
+      "run_phase1.py",
+      "--output",
+      "packages/autoagent-core/benchmarks/stabilization/retention.json"
+    ],
+    "warmups": 1,
+    "repeats": 3,
+    "logging": "WARNING",
+    "execution_includes_compile": false
+  },
+  "chain": [
+    {
+      "nodes": 1000,
+      "compile": {
+        "samples_ms": [
+          5.076,
+          5.028,
+          11.992
+        ],
+        "median_ms": 5.076
+      },
+      "execute": {
+        "samples_ms": [
+          28.612,
+          28.351,
+          28.439
+        ],
+        "median_ms": 28.439
+      }
+    },
+    {
+      "nodes": 10000,
+      "compile": {
+        "samples_ms": [
+          77.728,
+          95.136,
+          75.018
+        ],
+        "median_ms": 77.728
+      },
+      "execute": {
+        "samples_ms": [
+          287.003,
+          285.228,
+          284.719
+        ],
+        "median_ms": 285.228
+      }
+    }
+  ],
+  "loop": [
+    {
+      "iterations": 1000,
+      "samples_ms": [
+        83.237,
+        83.255,
+        83.373
+      ],
+      "median_ms": 83.255,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    },
+    {
+      "iterations": 10000,
+      "samples_ms": [
+        829.761,
+        833.399,
+        832.14
+      ],
+      "median_ms": 832.14,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    },
+    {
+      "iterations": 100000,
+      "samples_ms": [
+        8317.832,
+        8399.796,
+        8359.257
+      ],
+      "median_ms": 8359.257,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    }
+  ],
+  "map": [
+    {
+      "units": 1000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        4.824,
+        4.797,
+        4.788
+      ],
+      "median_ms": 4.797,
+      "peak_active_operators": 32
+    },
+    {
+      "units": 10000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        39.869,
+        39.848,
+        39.618
+      ],
+      "median_ms": 39.848,
+      "peak_active_operators": 32
+    },
+    {
+      "units": 100000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        403.396,
+        399.176,
+        402.32
+      ],
+      "median_ms": 402.32,
+      "peak_active_operators": 32
+    }
+  ],
+  "large_context": {
+    "nested_keys": 20000,
+    "small_updates": 500,
+    "includes_initial_context_capture": true,
+    "unchanged_subtree_shared": true,
+    "samples_ms": [
+      85.471,
+      85.334,
+      94.675
+    ],
+    "median_ms": 85.471
+  },
+  "payload_release": {
+    "input_payload_bytes": 100000000,
+    "collected_before_downstream_return": true,
+    "live_bytes": 13968,
+    "peak_bytes": 100011479
+  }
+}

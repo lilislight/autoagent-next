@@ -408,13 +408,17 @@ async def test_dormant_sibling_publishes_skipped_join_input(selected: bool) -> N
     def combine(ctx: InputMappingContext) -> int:
         return max(ctx.incoming.values())
 
+    def join_input(ctx: InputMappingContext) -> int:
+        assert dict(ctx.incoming) == {"external-join": 5}
+        return ctx.incoming["external-join"]
+
     op = Operator("identity", identity)
     workflow = Workflow(
         "pending-sibling-join",
         (
             *(Node(name, op) for name in ("start", "head", "left", "latch", "right")),
             Node("early", op, input_mapping=combine),
-            Node("join", op, input_mapping=combine),
+            Node("join", op, input_mapping=join_input),
         ),
         (
             Edge("enter", "start", "head"),
