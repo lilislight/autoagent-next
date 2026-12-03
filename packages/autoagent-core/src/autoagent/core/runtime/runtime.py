@@ -12,10 +12,21 @@ from uuid import uuid4
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
 from ..contract import UNSET
-from ..errors import ContractError, ErrorInfo, LoopControlError, WorkflowNoOutput
+from ..errors import (
+    ContractError,
+    ErrorInfo,
+    LoopControlError,
+    WorkflowNoOutput,
+    WorkflowStalled,
+)
 from ..executor.hooks import call_hook
 from ..executor.node import execute_node, prepare_input, prepare_map
-from ..executor.unit import ExecutionFailure, raise_user_cancelled
+from ..executor.unit import (
+    ExecutionFailure,
+    cancel_tasks,
+    execute_attempt,
+    raise_user_cancelled,
+)
 from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..values import (
@@ -30,6 +41,7 @@ from ..workflow import ConditionContext, OutputBindingContext, Workflow
 from .state import InvocationState, Occurrence
 
 _logger = logging.getLogger(__name__)
+_INLINE_BATCH = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,12 +86,44 @@ class Runtime:
         completions: asyncio.Queue[asyncio.Task[Any]] = asyncio.Queue()
         running: dict[asyncio.Task[Any], OccurrenceKey] = {}
         node_id = None
+        inline_steps = 0
         try:
             while state.ready or running:
+                if len(state.ready) == 1 and not running:
+                    key = state.ready[0]
+                    node = ir.node(key[0])
+                    retry = node.definition.retry
+                    if (
+                        node.mode == "sync"
+                        and node.definition.map is None
+                        and (retry is None or retry.max_attempts == 1)
+                    ):
+                        state.ready.popleft()
+                        node_id = node.id
+                        output = await execute_attempt(
+                            node,
+                            *_prepare_node(ir, node, state.occurrences[key], state),
+                            inline=True,
+                        )
+                        _complete(ir, state, key, node, output)
+                        del output
+                        inline_steps += 1
+                        if inline_steps == _INLINE_BATCH and state.ready:
+                            inline_steps = 0
+                            await asyncio.sleep(0)
+                        continue
+
+                inline_steps = 0
                 while state.ready:
                     key = state.ready.popleft()
                     node_id = key[0]
-                    task = _start_node(ir.node(node_id), state.occurrences[key], state)
+                    node = ir.node(node_id)
+                    task = asyncio.create_task(
+                        execute_node(
+                            node,
+                            *_prepare_node(ir, node, state.occurrences[key], state),
+                        )
+                    )
                     running[task] = key
                     task.add_done_callback(completions.put_nowait)
                 if not running:
@@ -90,15 +134,17 @@ class Runtime:
                     key = running.pop(task)
                     node_id = key[0]
                     node = ir.node(node_id)
-                    output = _task_output(task)
-                    selected = _finalize(node, output, ir, state)
-                    delta = scheduler.complete(ir, state, key, selected)
-                    state.complete(state.occurrences[key], output, delta)
-                    del output, task, delta
+                    try:
+                        output = _task_output(task)
+                    finally:
+                        del task
+                    _complete(ir, state, key, node, output)
+                    del output
                     if completions.empty():
                         break
                     task = completions.get_nowait()
 
+            _check_quiescence(state)
             if not state.exit_outputs:
                 raise WorkflowNoOutput("No structural exit completed.")
             if len(ir.exit_node_ids) == 1:
@@ -110,7 +156,12 @@ class Runtime:
                     if key in state.exit_outputs
                 }
             return InvocationResult(invocation_id, "completed", result)
-        except (ExecutionFailure, LoopControlError, WorkflowNoOutput) as exc:
+        except (
+            ExecutionFailure,
+            LoopControlError,
+            WorkflowNoOutput,
+            WorkflowStalled,
+        ) as exc:
             info = _failure_info(exc, node_id)
             _logger.debug(
                 "Workflow %s invocation %s failed in %s: %s",
@@ -121,7 +172,8 @@ class Runtime:
             )
             return InvocationResult(invocation_id, "failed", error=info)
         finally:
-            await _stop_tasks(running)
+            del state
+            await cancel_tasks(running)
 
 
 def _entry(workflow: WorkflowIR, entry: str | None) -> str:
@@ -153,24 +205,60 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
     return contract.capture(value)
 
 
-def _start_node(
-    node: NodeIR, occurrence: Occurrence, state: InvocationState
-) -> asyncio.Task[Any]:
+def _prepare_node(
+    workflow: WorkflowIR, node: NodeIR, occurrence: Occurrence, state: InvocationState
+) -> tuple[Any, Mapping[str, Any]]:
     occurrence.status = "running"
     context = state.context
-    prepared = prepare_input(
-        node,
-        context,
-        state.incoming(occurrence),
-        state.input if occurrence.node_id == state.entry else UNSET,
-    )
+    if node.contract.input is None:
+        prepared = UNSET
+    elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
+        occurrence.activations[0].edge_id
+    ):
+        prepared = state.outputs[occurrence.activations[0].source_occurrence_id]
+    else:
+        prepared = prepare_input(
+            node,
+            context,
+            state.incoming(occurrence),
+            state.input if occurrence.node_id == state.entry else UNSET,
+        )
     state.consume_inputs(occurrence)
     definition = node.definition
     needs_snapshot = definition.stream is not None or (
         definition.map is not None and definition.map.aggregate is not None
     )
     execution_context = context if needs_snapshot else EMPTY_CONTEXT
-    return asyncio.create_task(execute_node(node, prepared, execution_context))
+    return prepared, execution_context
+
+
+def _complete(
+    workflow: WorkflowIR,
+    state: InvocationState,
+    key: OccurrenceKey,
+    node: NodeIR,
+    output: Any,
+) -> None:
+    selected = _finalize(node, output, workflow, state)
+    scheduler = loop if state.uses_loops else dag
+    state.complete(
+        state.occurrences[key],
+        output,
+        scheduler.complete(workflow, state, key, selected),
+    )
+
+
+def _check_quiescence(state: InvocationState) -> None:
+    # Skipped occurrences and unselected edge records may remain after loop
+    # revival. An activation still owns a consumer and has work to deliver.
+    if any(item.selected for item in state.resolutions.values()):
+        raise WorkflowStalled("A selected edge is still waiting for other inputs.")
+    if state.activated_scopes or any(
+        item.selected for item in state.boundaries.values()
+    ):
+        raise WorkflowStalled(
+            "A loop scope settled with unresolved boundary dependencies."
+        )
 
 
 def _task_output(task: asyncio.Task[Any]) -> Any:
@@ -217,21 +305,16 @@ def _finalize(
 
 def _failure_info(exc: Exception, node_id: str | None) -> ErrorInfo:
     phase = "scheduler"
-    index = None
     if isinstance(exc, ExecutionFailure):
-        phase = exc.phase
-        index = exc.unit_index
-        exc = exc.cause
+        exc.detach()
+        return ErrorInfo(
+            exc.error_type, str(exc), node_id, exc.phase, exc.unit_index, exc.error_code
+        )
     if isinstance(exc, WorkflowNoOutput):
         node_id = None
         phase = "invocation"
+    elif isinstance(exc, WorkflowStalled):
+        node_id = None
     return ErrorInfo(
-        type(exc).__name__, str(exc), node_id, phase, index, getattr(exc, "code", None)
+        type(exc).__name__, str(exc), node_id, phase, code=getattr(exc, "code", None)
     )
-
-
-async def _stop_tasks(running: dict[asyncio.Task[Any], OccurrenceKey]) -> None:
-    for task in running:
-        task.cancel()
-    if running:
-        await asyncio.gather(*running, return_exceptions=True)

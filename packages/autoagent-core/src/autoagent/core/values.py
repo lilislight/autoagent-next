@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping, MutableMapping, MutableSequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum
+from operator import index as index_value
 from types import MappingProxyType
 from typing import Any
 from uuid import UUID
@@ -47,24 +48,46 @@ class _FrozenByteArray(bytes):
 
 
 class _FrozenModel:
-    __slots__ = ("_fields", "_fields_set", "_model_type")
+    __slots__ = ("__weakref__", "_extra", "_fields", "_fields_set", "_model_type")
 
-    def __init__(self, model: BaseModel, fields: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        model: BaseModel,
+        fields: Mapping[str, Any],
+        extra: Mapping[str, Any] | None,
+    ) -> None:
         object.__setattr__(self, "_model_type", type(model))
         object.__setattr__(self, "_fields", fields)
+        object.__setattr__(self, "_extra", extra)
         object.__setattr__(self, "_fields_set", frozenset(model.model_fields_set))
 
     def __getattr__(self, name: str) -> Any:
-        try:
+        if name in self._fields:
             return self._fields[name]
-        except KeyError:
-            raise AttributeError(name) from None
+        if self._extra is not None and name in self._extra:
+            return self._extra[name]
+        raise AttributeError(name)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("Workflow model snapshots are read-only.")
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError("Workflow model snapshots are read-only.")
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, BaseModel):
+            other = freeze(other)
+        if not isinstance(other, _FrozenModel):
+            return NotImplemented
+        return (
+            self._model_type is other._model_type
+            and self._fields == other._fields
+            and self._extra == other._extra
+        )
+
+    def model_dump(self, **options: Any) -> Any:
+        """Export a separate Python value with Pydantic's dump options."""
+        return materialize(self).model_dump(**options)
 
 
 def freeze(value: Any) -> Any:
@@ -114,12 +137,12 @@ def _freeze(value: Any, active: set[int], memo: dict[int, Any]) -> Any:
             result = frozenset(map(item, value))
         elif isinstance(value, BaseModel):
             fields = {
-                name: item(getattr(value, name)) for name in type(value).model_fields
+                name: item(value.__dict__[name])
+                for name in type(value).model_fields
+                if name in value.__dict__
             }
-            fields.update(
-                (name, item(child)) for name, child in (value.model_extra or {}).items()
-            )
-            result = _FrozenModel(value, _OwnedMap(fields))
+            extra = None if value.model_extra is None else item(value.model_extra)
+            result = _FrozenModel(value, _OwnedMap(fields), extra)
         elif isinstance(value, bytearray):
             result = _FrozenByteArray(value)
         else:
@@ -150,10 +173,22 @@ def _materialize(value: Any, memo: dict[int, Any]) -> Any:
     if isinstance(value, _OwnedMap):
         result = {key: item(child) for key, child in value.items()}
     elif isinstance(value, _FrozenModel):
-        fields = {name: item(child) for name, child in value._fields.items()}
-        result = value._model_type.model_construct(
-            _fields_set=set(value._fields_set), **fields
+        # The snapshot already stores canonical field names. Passing those
+        # names to model_construct would resolve aliases a second time.
+        result = object.__new__(value._model_type)
+        BaseModel.__setstate__(
+            result,
+            {
+                "__dict__": {
+                    name: item(child) for name, child in value._fields.items()
+                },
+                "__pydantic_extra__": item(value._extra),
+                "__pydantic_fields_set__": set(value._fields_set),
+                "__pydantic_private__": None,
+            },
         )
+        if value._model_type.__pydantic_post_init__ is not None:
+            result.model_post_init(None)
     elif isinstance(value, _FrozenList):
         result = list(map(item, value))
     elif isinstance(value, tuple):
@@ -232,7 +267,10 @@ class _MappingEdit(MutableMapping[Any, Any]):
             value = self._changes[key]
             if value is _DELETED:
                 raise KeyError(key)
-            return value
+            editable = _editable(value)
+            if editable is not value:
+                self._changes[key] = editable
+            return editable
         if key in self._children:
             return self._children[key]
         value = self._base[key]
@@ -278,7 +316,11 @@ class _MappingEdit(MutableMapping[Any, Any]):
                 updates[key] = frozen
         if not updates and not self._changes:
             return self._base
-        result = dict(self._base)
+        result = (
+            self._base._items.copy()
+            if isinstance(self._base, _OwnedMap)
+            else dict(self._base)
+        )
         result.update(updates)
         for key, value in self._changes.items():
             if value is _DELETED:
@@ -291,27 +333,62 @@ class _MappingEdit(MutableMapping[Any, Any]):
 class _ListEdit(MutableSequence[Any]):
     def __init__(self, base: _FrozenList) -> None:
         self._base = base
-        self._items = list(map(_editable, base))
+        self._items: list[Any] | None = None
+        self._children: dict[int, Any] = {}
 
     def __getitem__(self, index: int | slice) -> Any:
-        return self._items[index]
+        if isinstance(index, slice):
+            return [self[position] for position in range(*index.indices(len(self)))]
+        index = index_value(index)
+        if self._items is not None:
+            value = self._items[index]
+            editable = _editable(value)
+            if editable is not value:
+                self._items[index] = editable
+            return editable
+        value = self._base[index]
+        position = index if index >= 0 else index + len(self._base)
+        if position in self._children:
+            value = self._children[position]
+        editable = _editable(value)
+        if editable is not value:
+            self._children[position] = editable
+        return editable
 
     def __setitem__(self, index: int | slice, value: Any) -> None:
-        self._items[index] = value
+        if isinstance(index, slice) or self._items is not None:
+            self._mutable_items()[index] = value
+            return
+        index = index_value(index)
+        self._base[index]
+        position = index if index >= 0 else index + len(self._base)
+        self._children[position] = value
 
     def __delitem__(self, index: int | slice) -> None:
-        del self._items[index]
+        del self._mutable_items()[index]
 
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._base) if self._items is None else len(self._items)
 
     def insert(self, index: int, value: Any) -> None:
-        self._items.insert(index, value)
+        self._mutable_items().insert(index, value)
+
+    def _mutable_items(self) -> list[Any]:
+        if self._items is None:
+            self._items = list(self._base)
+            for index, item in self._children.items():
+                self._items[index] = item
+            self._children.clear()
+        return self._items
 
     def snapshot(self, freeze_child: Any) -> _FrozenList:
-        values = _FrozenList(map(freeze_child, self._items))
-        if len(values) == len(self._base) and all(
-            left is right for left, right in zip(values, self._base, strict=True)
-        ):
-            return self._base
-        return values
+        if self._items is not None:
+            return _FrozenList(map(freeze_child, self._items))
+        updated = None
+        for index, item in self._children.items():
+            frozen = freeze_child(item)
+            if frozen is not self._base[index]:
+                if updated is None:
+                    updated = list(self._base)
+                updated[index] = frozen
+        return self._base if updated is None else _FrozenList(updated)

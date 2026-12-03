@@ -24,7 +24,9 @@ from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..workflow import Workflow
 from .graph import analyze_loops
-from .ir import NodeIR, WorkflowIR
+from .ir import ExecutionMode, NodeIR, WorkflowIR
+
+_MISSING = inspect.Signature.empty
 
 _SYNC_STREAMS = {Generator, Iterator, Iterable}
 _ASYNC_STREAMS = {AsyncGenerator, AsyncIterator, AsyncIterable}
@@ -100,7 +102,7 @@ class WorkflowCompiler:
 
         loops = analyze_loops(tuple(node_ids), edges, entries)
         back_edges = {loop.back_edge_id for loop in loops}
-        contracts: dict[int, tuple[OperatorContract, str]] = {}
+        contracts: dict[int, tuple[OperatorContract, ExecutionMode]] = {}
         compiled = {}
         for node in nodes:
             try:
@@ -130,10 +132,18 @@ class WorkflowCompiler:
                     reducer = node.stream.reducer
                     _hook(reducer.initial, 1, "StreamReducer.initial")
                     _hook(reducer.add, 3, "StreamReducer.add")
-                    returned = _hook(reducer.finish, 2, "StreamReducer.finish")
-                    if returned is not Any:
-                        _require_compatible(returned, final.annotation)
+                    returned = _hook(
+                        reducer.finish, 2, "StreamReducer.finish", default=_MISSING
+                    )
+                    if returned is _MISSING:
+                        if node.operator.contract is None:
+                            raise ContractError(
+                                "StreamReducer.finish requires a return annotation."
+                            )
+                    elif node.operator.contract is None:
                         final = ValueContract(returned)
+                    elif returned is not Any:
+                        _require_compatible(returned, final.annotation)
                 elif node.stream is not None:
                     raise ContractError("Stream requires a streaming operator.")
                 unit_output = final
@@ -144,7 +154,9 @@ class WorkflowCompiler:
                     final = (
                         ValueContract(list[final.annotation])
                         if aggregate is None
-                        else ValueContract(_hook(aggregate, 1, "Aggregation"))
+                        else ValueContract(
+                            _hook(aggregate, 1, "Aggregation", default=_MISSING)
+                        )
                     )
             except ContractError as exc:
                 raise WorkflowCompileError(
@@ -154,17 +166,16 @@ class WorkflowCompiler:
 
         for target_id, predecessors in incoming.items():
             target = compiled[target_id]
-            if target.definition.input_mapping is not None:
+            if (
+                target.definition.input_mapping is not None
+                or not target.contract.accepts_input
+            ):
                 continue
             if sum(edge.id not in back_edges for edge in predecessors) > 1:
                 raise WorkflowCompileError(
                     f"Join node {target_id!r} requires InputMapping.",
                     code="INPUT_MAPPING_REQUIRED",
                 )
-            # A zero-argument control node can be activated by an edge without
-            # receiving the producer's business value.
-            if target.contract.input is None:
-                continue
             for edge in predecessors:
                 annotation = compiled[edge.source].output_contract.annotation
                 try:
@@ -186,7 +197,9 @@ def _identifier(value: str, label: str) -> None:
         raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
 
 
-def _hook(handler: Callable[..., Any], arity: int, label: str) -> Any:
+def _hook(
+    handler: Callable[..., Any], arity: int, label: str, *, default: Any = Any
+) -> Any:
     try:
         signature, hints, target = callable_signature(handler)
         if (
@@ -200,10 +213,10 @@ def _hook(handler: Callable[..., Any], arity: int, label: str) -> Any:
         signature.bind(*([None] * arity))
     except (TypeError, ContractError) as exc:
         raise WorkflowCompileError(f"{label}: {exc}", code="HOOK_INVALID") from exc
-    return hints.get("return", Any)
+    return hints.get("return", default)
 
 
-def _operator(operator: Operator) -> tuple[OperatorContract, str]:
+def _operator(operator: Operator) -> tuple[OperatorContract, ExecutionMode]:
     if not isinstance(operator.id, str) or not operator.id.strip():
         raise ContractError("Operator ID must be a non-empty string.")
     signature, hints, target = callable_signature(operator.handler)
@@ -214,53 +227,83 @@ def _operator(operator: Operator) -> tuple[OperatorContract, str]:
     ):
         raise ContractError("Operator must accept zero or one positional argument.")
     parameter = parameters[0] if parameters else None
-    input_type = hints.get(parameter.name, Any) if parameter is not None else None
-    returned = hints.get("return", Any)
-    origin = get_origin(returned) or returned
-    mode = "sync"
-    chunk_type = None
-    result_type = returned
+    input_type = hints.get(parameter.name, _MISSING) if parameter is not None else None
+    returned = hints.get("return", _MISSING)
+    explicit = operator.contract
+    if explicit is not None and explicit.accepts_input != (parameter is not None):
+        raise ContractError("Explicit contract does not match operator arity.")
+    if explicit is None and input_type is _MISSING:
+        raise ContractError(
+            "Operator input requires a type annotation or explicit contract."
+        )
 
-    if inspect.isasyncgenfunction(target) or origin in _ASYNC_STREAMS:
+    annotation = _strip(returned)
+    origin = get_origin(annotation) or annotation
+    mode: ExecutionMode = "sync"
+    if inspect.isasyncgenfunction(target):
         mode = "async_stream"
-        if returned is not Any and origin not in _ASYNC_STREAMS:
+        if annotation not in (_MISSING, Any) and origin not in _ASYNC_STREAMS:
             raise ContractError(
                 "Async generator annotation must describe an async stream."
             )
-    elif inspect.isgeneratorfunction(target) or origin in _SYNC_STREAMS:
+    elif inspect.isgeneratorfunction(target):
         mode = "sync_stream"
-        if returned is not Any and origin not in _SYNC_STREAMS:
+        if annotation not in (_MISSING, Any) and origin not in _SYNC_STREAMS:
             raise ContractError("Generator annotation must describe a sync stream.")
+    elif origin in _ASYNC_STREAMS:
+        mode = "async_stream"
+    elif origin in _SYNC_STREAMS:
+        mode = "sync_stream"
     elif inspect.iscoroutinefunction(target):
         mode = "async"
 
+    chunk_type = None
+    result_type = returned
     if mode in ("sync_stream", "async_stream"):
-        arguments = get_args(returned)
-        chunk_type = arguments[0] if arguments else Any
+        arguments = get_args(annotation)
+        chunk_type = arguments[0] if arguments else _MISSING
         result_type = Any
 
-    explicit = operator.contract
     if explicit is not None:
-        if explicit.accepts_input != (parameter is not None):
-            raise ContractError("Explicit contract does not match operator arity.")
         if explicit.input is not None:
-            _require_compatible(explicit.input.annotation, input_type)
-        _require_compatible(result_type, explicit.output.annotation)
+            _match_annotation(input_type, explicit.input)
+        _match_annotation(result_type, explicit.output)
         if explicit.chunk is not None:
             if chunk_type is None:
                 raise ContractError("Chunk contract requires a streaming operator.")
-            _require_compatible(chunk_type, explicit.chunk.annotation)
+            _match_annotation(chunk_type, explicit.chunk)
         elif chunk_type is not None:
+            if chunk_type is _MISSING:
+                raise ContractError(
+                    "Stream chunks require an item annotation or explicit contract."
+                )
             explicit = OperatorContract(
                 explicit.input, explicit.output, ValueContract(chunk_type)
             )
         return explicit, mode
 
+    if result_type is _MISSING:
+        raise ContractError(
+            "Operator output requires a return annotation or explicit contract."
+        )
+    if chunk_type is _MISSING:
+        raise ContractError(
+            "Stream chunks require an item annotation or explicit contract."
+        )
     return OperatorContract(
         ValueContract(input_type) if parameter is not None else None,
         ValueContract(result_type),
         ValueContract(chunk_type) if chunk_type is not None else None,
     ), mode
+
+
+def _match_annotation(annotation: Any, contract: ValueContract) -> None:
+    if annotation is _MISSING or annotation is Any:
+        return
+    if annotation != contract.annotation:
+        raise ContractError(
+            f"Explicit contract {contract.annotation!r} disagrees with annotation {annotation!r}."
+        )
 
 
 def _strip(annotation: Any) -> Any:

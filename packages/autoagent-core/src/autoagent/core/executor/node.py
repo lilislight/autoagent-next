@@ -12,10 +12,11 @@ from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
 from ..values import freeze
-from ..workflow import AggregationContext, InputMappingContext
+from ..workflow import AggregationContext, InputMappingContext, Map
 from .hooks import call_hook
 from .unit import (
     ExecutionFailure,
+    cancel_tasks,
     execute_attempt,
     execute_unit,
     raise_user_cancelled,
@@ -63,27 +64,26 @@ def prepare_input(
         raise ExecutionFailure("input_contract", exc) from exc
 
 
-def prepare_map(contract: ValueContract, value: Any) -> tuple[Any, ...]:
+def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
     if not isinstance(value, Sequence) or isinstance(
         value, (str, bytes, bytearray, memoryview)
     ):
         raise ContractError("Map input must be a finite sequence.")
     # Index exactly len(value) times, including custom Sequence implementations.
-    return tuple(
-        contract.capture_hook_value(value[index]) for index in range(len(value))
-    )
+    return [contract.capture_hook_value(value[index]) for index in range(len(value))]
 
 
 async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) -> Any:
     options = node.definition.map
     if options is None:
         return await execute_unit(node, prepared, context)
-    outputs = await _map_units(node, prepared, context, options.max_concurrency)
+    outputs = await _map_units(node, prepared, context, options)
     if options.aggregate is None:
         return freeze(outputs)
     try:
         result = call_hook(
-            options.aggregate, AggregationContext(context, prepared, tuple(outputs))
+            options.aggregate,
+            AggregationContext(context, tuple(prepared), tuple(outputs)),
         )
     except asyncio.CancelledError as exc:
         raise_user_cancelled("aggregation", exc)
@@ -97,9 +97,9 @@ async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) 
 
 async def _map_units(
     node: NodeIR,
-    inputs: tuple[Any, ...],
+    inputs: list[Any],
     context: Mapping[str, Any],
-    concurrency: int,
+    options: Map,
 ) -> list[Any]:
     if not inputs:
         return []
@@ -145,6 +145,7 @@ async def _map_units(
                 outputs[index] = await execute_attempt(node, inputs[index], context)
             except ExecutionFailure as failure:
                 delay = retry_delay(node, attempt, failure)
+                failure.detach()
                 if delay is None:
                     failure.unit_index = index
                     if not outcome.done():
@@ -161,6 +162,8 @@ async def _map_units(
                     outcome.set_exception(exc)
                 return
             else:
+                if options.aggregate is None:
+                    inputs[index] = UNSET
                 remaining -= 1
                 if remaining == 0 and not outcome.done():
                     outcome.set_result(None)
@@ -170,7 +173,8 @@ async def _map_units(
                 await asyncio.sleep(0)
 
     workers = [
-        asyncio.create_task(worker()) for _ in range(min(concurrency, len(inputs)))
+        asyncio.create_task(worker())
+        for _ in range(min(options.max_concurrency, len(inputs)))
     ]
     try:
         await outcome
@@ -178,6 +182,7 @@ async def _map_units(
     finally:
         for timer in timers:
             timer.cancel()
-        for task in workers:
-            task.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
+        if remaining:
+            inputs.clear()
+            outputs.clear()
+        await cancel_tasks(workers)

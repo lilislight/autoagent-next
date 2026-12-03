@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from typing import TYPE_CHECKING
 
 from ..compiler.ir import EdgeIR, LoopRegionIR, WorkflowIR
@@ -70,6 +70,8 @@ class _LoopPlanner:
         self.skipped: list[OccurrencePlan] = []
         self.revived: list[OccurrencePlan] = []
         self.targets: deque[tuple[str, ExecutionScope]] = deque()
+        self.new_inputs: Counter[OccurrenceKey] = Counter()
+        self.planned_active: Counter[ExecutionScope] = Counter()
 
     def delta(self) -> SchedulerDelta:
         return SchedulerDelta(
@@ -93,6 +95,11 @@ class _LoopPlanner:
             return
         self.known_occurrences[plan.id] = None
         self.ready.append(plan)
+        self._track_active(scope)
+
+    def _track_active(self, scope: ExecutionScope) -> None:
+        for length in range(1, len(scope) + 1):
+            self.planned_active[scope[:length]] += 1
 
     def plan_skipped(self, node_id: str, scope: ExecutionScope) -> None:
         plan = OccurrencePlan(node_id, scope)
@@ -269,6 +276,7 @@ class _LoopPlanner:
             return
         self.resolutions[item.id] = item
         self.new_resolutions.append(item)
+        self.new_inputs[edge.target, target_scope] += 1
         self.targets.append((edge.target, target_scope))
 
     def _skip_outgoing(self, node_id: str, scope: ExecutionScope) -> None:
@@ -288,6 +296,12 @@ class _LoopPlanner:
 
     def _try_target(self, node_id: str, scope: ExecutionScope) -> bool:
         occurrence_id = (node_id, scope)
+        if not self.workflow.header_loops(node_id):
+            arrived = (
+                self.state.loop_inputs[occurrence_id] + self.new_inputs[occurrence_id]
+            )
+            if arrived != len(self.workflow.incoming(node_id)):
+                return False
         expected = self._expected_incoming(node_id, scope)
         values = [self.resolutions.get((edge_id, scope)) for edge_id in expected]
         if not values or any(value is None for value in values):
@@ -295,10 +309,12 @@ class _LoopPlanner:
         selected = any(value is not None and value.selected for value in values)
         resolution_ids = tuple((edge_id, scope) for edge_id in expected)
         if occurrence_id in self.known_occurrences:
-            existing = self.state.occurrences.get(occurrence_id)
+            existing = self.known_occurrences[occurrence_id]
             if existing is None or existing.status != "skipped" or not selected:
                 return False
+            self.known_occurrences[occurrence_id] = None
             self.revived.append(OccurrencePlan(node_id, scope, resolution_ids))
+            self._track_active(scope)
         else:
             if selected:
                 self.plan_ready(node_id, scope, resolution_ids)
@@ -308,6 +324,7 @@ class _LoopPlanner:
             key = (edge_id, scope)
             self.resolutions.pop(key, None)
             self.consumed_resolutions.append(key)
+        self.new_inputs[occurrence_id] -= len(expected)
         return True
 
     def _finalize_boundaries(self) -> bool:
@@ -324,7 +341,7 @@ class _LoopPlanner:
             if loop_scope in self.closed_boundaries:
                 continue
             region = self.workflow.loop(region_id)
-            if self._scope_has_active_work(region, loop_scope):
+            if self._scope_has_active_work(loop_scope):
                 continue
             edge_ids = (region.back_edge_id, *region.exit_edge_ids)
             values = [
@@ -373,7 +390,9 @@ class _LoopPlanner:
                     "LOOP_CONTROL_CONFLICT",
                     f"Loop {region.id!r} selected exits that close different scopes.",
                 )
-        elif self._scope_was_activated(region, loop_scope):
+        elif (
+            loop_scope in self.state.activated_scopes or self.planned_active[loop_scope]
+        ):
             raise LoopControlError(
                 "LOOP_NO_ROUTE",
                 f"Loop {region.id!r} stabilized without Back or Exit.",
@@ -383,56 +402,20 @@ class _LoopPlanner:
             edge = self.workflow.edge(item.edge_id)
             if any(
                 region.node_ids < owner.node_ids
-                and self._region_scope(item.source_scope, owner.id) is not None
-                for owner in self.workflow.exit_loops(edge.id)
+                for owner in self._active_boundary_regions(edge, item.source_scope)
             ):
-                # The enclosing loop still owns this exit decision.
+                # Exiting this loop can also be an exit or a back edge of an
+                # enclosing loop. Only that owner can resolve its target.
                 continue
             target_scope = _target_scope(self.workflow, edge, item.source_scope)
             self._add_resolution(edge, target_scope, item.activation)
 
-    def _scope_occurrences(self, loop_scope: ExecutionScope):
-        return (
-            (key, self.state.occurrences[key])
-            for key in self.state.by_scope.get(loop_scope, ())
-        )
-
-    def _scope_was_activated(
-        self, region: LoopRegionIR, loop_scope: ExecutionScope
-    ) -> bool:
-        for occurrence_id, occurrence in self._scope_occurrences(loop_scope):
-            if occurrence.node_id not in region.node_ids:
-                continue
-            if self._region_scope(occurrence.scope, region.id) != loop_scope:
-                continue
-            if occurrence.status != "skipped":
-                return True
-            if occurrence_id == self.terminal_occurrence_id:
-                return True
-        return any(
-            plan.node_id in region.node_ids
-            and self._region_scope(plan.scope, region.id) == loop_scope
-            for plan in (*self.ready, *self.revived)
-        )
-
-    def _scope_has_active_work(
-        self, region: LoopRegionIR, loop_scope: ExecutionScope
-    ) -> bool:
-        for occurrence_id, occurrence in self._scope_occurrences(loop_scope):
-            if occurrence_id == self.terminal_occurrence_id:
-                continue
-            if occurrence.status not in {"ready", "running"}:
-                continue
-            if occurrence.node_id not in region.node_ids:
-                continue
-            if self._region_scope(occurrence.scope, region.id) == loop_scope:
-                return True
-        for plan in (*self.ready, *self.revived):
-            if plan.node_id not in region.node_ids:
-                continue
-            if self._region_scope(plan.scope, region.id) == loop_scope:
-                return True
-        return False
+    def _scope_has_active_work(self, loop_scope: ExecutionScope) -> bool:
+        count = self.state.active_by_scope[loop_scope] + self.planned_active[loop_scope]
+        if self.terminal_occurrence_id is not None:
+            terminal_scope = self.terminal_occurrence_id[1]
+            count -= terminal_scope[: len(loop_scope)] == loop_scope
+        return count > 0
 
     def _active_boundary_regions(
         self, edge: EdgeIR, source_scope: ExecutionScope

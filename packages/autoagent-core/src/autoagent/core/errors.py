@@ -27,6 +27,12 @@ class WorkflowNoOutput(AutoAgentError):
     """Execution settled without reaching a structural exit."""
 
 
+class WorkflowStalled(AutoAgentError):
+    """Execution settled with a selected edge or an unfinished loop scope."""
+
+    code = "WORKFLOW_STALLED"
+
+
 class UnitTimeoutError(AutoAgentError, TimeoutError):
     """An operator attempt exceeded its deadline."""
 

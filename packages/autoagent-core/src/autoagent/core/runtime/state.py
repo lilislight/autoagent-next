@@ -51,12 +51,16 @@ class InvocationState:
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
         self.resolutions: dict[ResolutionKey, EdgeResolution] = {}
         self.dag_inputs: Counter[str] = Counter()
+        self.loop_inputs: Counter[OccurrenceKey] = Counter()
         self.boundaries: dict[BoundaryKey, LoopBoundaryResolution] = {}
         self.by_scope: dict[ExecutionScope, set[OccurrenceKey]] = defaultdict(set)
+        self.active_by_scope: Counter[ExecutionScope] = Counter()
+        self.activated_scopes: set[ExecutionScope] = set()
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_outputs: dict[str, Any] = {}
         self.exit_ids = frozenset(workflow.exit_node_ids)
+        self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
 
     def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
@@ -76,6 +80,11 @@ class InvocationState:
         self, occurrence: Occurrence, output: Any, delta: SchedulerDelta
     ) -> None:
         occurrence.status = "completed"
+        for length in range(1, len(occurrence.scope) + 1):
+            scope = occurrence.scope[:length]
+            self.active_by_scope[scope] -= 1
+            if not self.active_by_scope[scope]:
+                del self.active_by_scope[scope]
         if occurrence.node_id in self.exit_ids:
             self.exit_outputs[occurrence.node_id] = output
         self.outputs[occurrence.id] = output
@@ -94,6 +103,8 @@ class InvocationState:
             self.resolutions[item.id] = item
             if not self.uses_loops:
                 self.dag_inputs[item.target_node_id] += 1
+            elif old is None:
+                self.loop_inputs[item.target_node_id, item.target_scope] += 1
             if old is not None:
                 self._release(old.activation)
         for item in delta.boundary_resolutions:
@@ -105,12 +116,7 @@ class InvocationState:
         for plan in (*delta.ready, *delta.revived):
             self._add(plan, "ready")
         for key in dict.fromkeys(delta.consumed_resolution_ids):
-            item = self.resolutions.pop(key)
-            self._release(item.activation)
-            if not self.uses_loops:
-                self.dag_inputs[item.target_node_id] -= 1
-                if not self.dag_inputs[item.target_node_id]:
-                    del self.dag_inputs[item.target_node_id]
+            self._discard_resolution(key)
         if delta.closed_boundaries:
             closed = set(delta.closed_boundaries)
             for key, item in tuple(self.boundaries.items()):
@@ -124,7 +130,7 @@ class InvocationState:
                     item.target_scope[:length] in closed
                     for length in range(1, len(item.target_scope) + 1)
                 ):
-                    self._release(self.resolutions.pop(key).activation)
+                    self._discard_resolution(key)
 
     def _add(self, plan: OccurrencePlan, status: OccurrenceStatus) -> None:
         activations = tuple(
@@ -138,11 +144,16 @@ class InvocationState:
             plan.node_id, plan.scope, status, activations
         )
         for length in range(1, len(plan.scope) + 1):
-            self.by_scope[plan.scope[:length]].add(plan.id)
+            scope = plan.scope[:length]
+            self.by_scope[scope].add(plan.id)
+            if status == "ready":
+                self.active_by_scope[scope] += 1
+                self.activated_scopes.add(scope)
         if status == "ready":
             self.ready.append(plan.id)
 
     def _discard_scope(self, scope: ExecutionScope) -> None:
+        self.activated_scopes.discard(scope)
         for key in self.by_scope.pop(scope, ()):
             occurrence = self.occurrences.pop(key)
             for activation in occurrence.activations:
@@ -155,12 +166,23 @@ class InvocationState:
                     if not members:
                         del self.by_scope[prefix]
 
+    def _discard_resolution(self, key: ResolutionKey) -> None:
+        item = self.resolutions.pop(key)
+        self._release(item.activation)
+        if self.uses_loops:
+            counts, target = self.loop_inputs, (item.target_node_id, item.target_scope)
+        else:
+            counts, target = self.dag_inputs, item.target_node_id
+        counts[target] -= 1
+        if not counts[target]:
+            del counts[target]
+
     def _retain(self, activation: Activation | None) -> None:
-        if activation is not None:
+        if activation is not None and activation.edge_id not in self.control_edges:
             self.consumers[activation.source_occurrence_id] += 1
 
     def _release(self, activation: Activation | None) -> None:
-        if activation is None:
+        if activation is None or activation.edge_id in self.control_edges:
             return
         key = activation.source_occurrence_id
         if self.consumers[key] == 1:

@@ -10,6 +10,7 @@ from .errors import (
     UnitTimeoutError,
     WorkflowCompileError,
     WorkflowNoOutput,
+    WorkflowStalled,
 )
 from .operator import Operator
 from .runtime import InvocationResult, Runtime
@@ -69,5 +70,6 @@ __all__ = [
     "WorkflowCompiler",
     "WorkflowIR",
     "WorkflowNoOutput",
+    "WorkflowStalled",
     "__version__",
 ]

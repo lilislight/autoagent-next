@@ -70,16 +70,32 @@ class WorkflowIR:
     _exiting: Mapping[str, tuple[LoopRegionIR, ...]] = field(
         init=False, repr=False, compare=False
     )
+    _shared_input_edges: frozenset[str] = field(init=False, repr=False, compare=False)
+    control_edges: frozenset[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        nodes = {node.id: node for node in self.nodes}
         incoming: defaultdict[str, list[EdgeIR]] = defaultdict(list)
         outgoing: defaultdict[str, list[EdgeIR]] = defaultdict(list)
         containing: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
         headers: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
         exiting: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
+        shared_input_edges = set()
+        control_edges = set()
         for edge in self.edges:
             incoming[edge.target].append(edge)
             outgoing[edge.source].append(edge)
+            target = nodes[edge.target]
+            if not target.contract.accepts_input:
+                control_edges.add(edge.id)
+            elif (
+                target.definition.input_mapping is None
+                and target.definition.map is None
+                and target.contract.input == nodes[edge.source].output_contract
+            ):
+                shared_input_edges.add(edge.id)
+        object.__setattr__(self, "_shared_input_edges", frozenset(shared_input_edges))
+        object.__setattr__(self, "control_edges", frozenset(control_edges))
         for region in sorted(
             self.loop_regions, key=lambda region: (-len(region.node_ids), region.id)
         ):
@@ -88,9 +104,7 @@ class WorkflowIR:
                 containing[node_id].append(region)
             for edge_id in region.exit_edge_ids:
                 exiting[edge_id].append(region)
-        object.__setattr__(
-            self, "_nodes", MappingProxyType({node.id: node for node in self.nodes})
-        )
+        object.__setattr__(self, "_nodes", MappingProxyType(nodes))
         object.__setattr__(
             self, "_edges", MappingProxyType({edge.id: edge for edge in self.edges})
         )
@@ -122,6 +136,10 @@ class WorkflowIR:
 
     def edge(self, edge_id: str) -> EdgeIR:
         return self._edges[edge_id]
+
+    def shares_validated_input(self, edge_id: str) -> bool:
+        """Whether the source snapshot has the exact destination contract."""
+        return edge_id in self._shared_input_edges
 
     def incoming(self, node_id: str) -> tuple[EdgeIR, ...]:
         return self._incoming.get(node_id, ())

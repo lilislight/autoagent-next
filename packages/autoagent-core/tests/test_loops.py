@@ -298,3 +298,94 @@ async def test_skipped_inner_loop_leaves_outer_exit_to_outer_scope() -> None:
     result = await Runtime().run(workflow, input=0)
     assert result.status == "completed", result.error
     assert result.output == 3
+
+
+async def test_dormant_inner_loop_cannot_issue_a_back_edge_owned_by_outer_loop() -> (
+    None
+):
+    operator = Operator("identity", identity)
+    workflow = Workflow(
+        "ancestor-back-edge",
+        tuple(
+            Node(name, operator) for name in ("start", "head", "inner", "body", "exit")
+        ),
+        (
+            Edge("enter", "start", "head"),
+            Edge("nested", "head", "inner", reject),
+            Edge("outer-exit", "head", "exit", route),
+            Edge("work", "inner", "body"),
+            Edge("outer-back", "inner", "head", route),
+            Edge("inner-back", "body", "inner", route),
+        ),
+    )
+    compiled = WorkflowCompiler().compile(workflow)
+    assert len(compiled.loop_regions) == 2
+    result = await Runtime().run(compiled, input=7)
+    assert result.output == 7
+
+
+async def test_inner_exit_selected_as_outer_back_starts_only_one_iteration() -> None:
+    def continue_outer(ctx: ConditionContext) -> bool:
+        return ctx.output < 3
+
+    def stop_outer(ctx: ConditionContext) -> bool:
+        return ctx.output >= 3
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "selected-ancestor-back-edge",
+        (
+            Node("start", op),
+            Node("head", op),
+            Node("inner", Operator("inc", increment)),
+            Node("body", op),
+            Node("exit", op),
+        ),
+        (
+            Edge("enter", "start", "head"),
+            Edge("nested", "head", "inner", continue_outer),
+            Edge("outer-exit", "head", "exit", stop_outer),
+            Edge("work", "inner", "body", reject),
+            Edge("outer-back", "inner", "head", route),
+            Edge("inner-back", "body", "inner", route),
+        ),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert result.output == 3
+
+
+@pytest.mark.parametrize("selected", [False, True])
+async def test_exit_does_not_hide_a_join_with_pending_selected_input(
+    selected: bool,
+) -> None:
+    def combine(ctx: InputMappingContext) -> int:
+        return max(ctx.incoming.values())
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "pending-sibling-join",
+        (
+            *(Node(name, op) for name in ("start", "head", "left", "latch", "right")),
+            Node("early", op, input_mapping=combine),
+            Node("join", op, input_mapping=combine),
+        ),
+        (
+            Edge("enter", "start", "head"),
+            Edge("early", "start", "early"),
+            Edge("external-join", "start", "join", route if selected else reject),
+            Edge("left", "head", "left", reject),
+            Edge("right", "head", "right", route),
+            Edge("latch", "left", "latch"),
+            Edge("left-back", "latch", "head", reject),
+            Edge("left-join", "latch", "join", route),
+            Edge("right-back", "right", "head", reject),
+            Edge("right-exit", "right", "early", route),
+        ),
+    )
+    result = await Runtime().run(workflow, input=5)
+    if selected:
+        assert result.status == "failed"
+        assert result.error.code == "WORKFLOW_STALLED"
+    else:
+        assert result.output == {"early": 5}
