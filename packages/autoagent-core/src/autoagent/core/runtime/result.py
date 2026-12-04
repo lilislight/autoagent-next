@@ -1,0 +1,103 @@
+"""Public projections of the invocation's committed products."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Literal
+
+from ..errors import ErrorInfo
+from ..values import JsonValue, materialize
+
+InvocationStatus = Literal[
+    "created",
+    "running",
+    "pausing",
+    "paused",
+    "suspended",
+    "cancelling",
+    "completed",
+    "failed",
+    "cancelled",
+]
+SuspensionID = str
+
+
+@dataclass(frozen=True, slots=True)
+class SuspensionInfo:
+    """An unresolved request and the ID used to respond to it."""
+
+    id: SuspensionID
+    _request: Any = field(repr=False)
+
+    @property
+    def request(self) -> JsonValue:
+        return materialize(self._request)
+
+
+@dataclass(slots=True)
+class Observation:
+    """Share committed snapshots with observers without holding execution state."""
+
+    exit_ids: tuple[str, ...]
+    status: InvocationStatus = "created"
+    suspensions: dict[SuspensionID, SuspensionInfo] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    errors: list[ErrorInfo] = field(default_factory=list)
+
+    def boundary(self) -> Observation:
+        return Observation(
+            tuple(key for key in self.exit_ids if key in self.outputs),
+            self.status,
+            self.suspensions.copy(),
+            self.outputs.copy(),
+            self.errors.copy(),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationState:
+    """Read-only lifecycle and unresolved requests."""
+
+    _data: Observation = field(repr=False)
+
+    @property
+    def status(self) -> InvocationStatus:
+        return self._data.status
+
+    @property
+    def suspensions(self) -> Mapping[SuspensionID, SuspensionInfo]:
+        return MappingProxyType(self._data.suspensions)
+
+
+class _ExitOutputs(Mapping[str, Any]):
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Observation) -> None:
+        self._data = data
+
+    def __getitem__(self, key: str) -> Any:
+        return materialize(self._data.outputs[key])
+
+    def __iter__(self) -> Iterator[str]:
+        return (key for key in self._data.exit_ids if key in self._data.outputs)
+
+    def __len__(self) -> int:
+        return len(self._data.outputs)
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationResult:
+    """Observable invocation products, backed by owned business snapshots."""
+
+    invocation_id: str
+    state: InvocationState
+
+    @property
+    def outputs(self) -> Mapping[str, Any]:
+        return _ExitOutputs(self.state._data)
+
+    @property
+    def errors(self) -> tuple[ErrorInfo, ...]:
+        return tuple(self.state._data.errors)

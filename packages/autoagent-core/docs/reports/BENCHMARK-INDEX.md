@@ -1,0 +1,42 @@
+# Core Benchmark 归档索引
+
+## 归档说明
+
+本次仅整理历史 Benchmark 及其对应代码，不新增测量，不改变执行负载。整理前版本：`ea0219dcb347d2e44e28b3640534286e7c9325d1`。
+
+按评估阶段保存脚本和原始数据。已有 8 份 JSON 原样保留（包含历史命令、路径与环境元数据）；旧脚本按可追溯的 Git 版本恢复，当前四个脚本独立保留在 Phase 3.1。历史结果没有足够证据时不补造 revision、样本或环境信息。历史报告中的旧路径保留原样，以下索引提供新的有效路径。
+
+## 阶段归档
+
+| 目录 | 对应脚本快照 | 原始结果与报告 |
+| --- | --- | --- |
+| [phase1-execution-kernel](../../benchmarks/phase1-execution-kernel/) | [86acfcb] (首次提交结果的版本) | [results.json](../../benchmarks/phase1-execution-kernel/results.json)，[基础报告](REPORT.md) |
+| [phase1.1-core-optimization](../../benchmarks/phase1.1-core-optimization/) | [9ca8cc2] (对比结果归档版本，脚本与 f3309cc 相同) | [baseline-86acfcb.json](../../benchmarks/phase1.1-core-optimization/baseline-86acfcb.json)、[reference-89ac567.json](../../benchmarks/phase1.1-core-optimization/reference-89ac567.json)、[optimized-f3309cc.json](../../benchmarks/phase1.1-core-optimization/optimized-f3309cc.json)，[Phase 1.1 报告](REPORT-PHASE1.1.md) |
+| [phase1-stabilization](../../benchmarks/phase1-stabilization/) | [decd810] | [core-decd810.json](../../benchmarks/phase1-stabilization/core-decd810.json)、[retention.json](../../benchmarks/phase1-stabilization/retention.json)，[整合报告](REPORT-CONSOLIDATION.md) |
+| [phase1-data-processing](../../benchmarks/phase1-data-processing/) | [b4ac68a] | [baseline-9ea658a.json](../../benchmarks/phase1-data-processing/baseline-9ea658a.json)、[updated-b4ac68a.json](../../benchmarks/phase1-data-processing/updated-b4ac68a.json)，[数据处理报告](REPORT-DATA-PROCESSING.md) |
+| [phase2-invocation-control](../../benchmarks/phase2-invocation-control/) | [18567ff]（已验收基线） | [控制报告](REPORT-INVOCATION-CONTROL.md)，原始 JSON 未在当前仓库找到 |
+| [phase3.1-resumable-execution](../../benchmarks/phase3.1-resumable-execution/) | [a9591bf]（当前脚本） | [可恢复执行报告](REPORT-RESUMABLE-EXECUTION.md)，原始 JSON 未在当前仓库找到 |
+
+[86acfcb]: https://github.com/lilislight/autoagent-next/tree/86acfcb72364f783b1bced807d25f66833de8a06/packages/autoagent-core/benchmarks/
+[9ca8cc2]: https://github.com/lilislight/autoagent-next/tree/9ca8cc2b758272bacd20b790a3dea1d3f6679e29/packages/autoagent-core/benchmarks/
+[decd810]: https://github.com/lilislight/autoagent-next/tree/decd8100182e3f244e5c706cee11eca8a2481549/packages/autoagent-core/benchmarks/
+[b4ac68a]: https://github.com/lilislight/autoagent-next/tree/b4ac68aabd966d7944a5da1697d0e90369deb6ee/packages/autoagent-core/benchmarks/
+[18567ff]: https://github.com/lilislight/autoagent-next/tree/18567ffd8d5e88ac9a8f6870ee826eb17cef3da7/packages/autoagent-core/benchmarks/
+[a9591bf]: https://github.com/lilislight/autoagent-next/tree/a9591bf098008b38d8131f0909581364de863769/packages/autoagent-core/benchmarks/
+
+脚本快照取自以上可验证的提交。Phase 1 初始结果、稳定性 retention 结果未在 JSON 内独立记录完整被测 revision；相应快照是基于提交及报告确定的归档依据，不代表已重新验证每次历史运行。Phase 2 目录是最终验收基线脚本，不保证与该阶段每一次早期测量的脚本完全相同。Failure Policy 是 Phase 1 后续修复，报告见 [REPORT-FAILURE-POLICY.md](REPORT-FAILURE-POLICY.md)，本次未发现单独提交的原始 JSON，不人为分配现有数据给该评估。
+
+## 使用当前 Phase 3.1 脚本
+
+从仓库根目录运行，根据需求选择工作负载，不需要每次修改都执行全部 Benchmark。以下使用新结果文件名，正式测量将 LOCAL 替换为实际 revision；Invocation Control 脚本的历史接口不接受 --revision，需另行记录 revision、环境和参数。
+
+```bash
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_phase1.py --output packages/autoagent-core/benchmarks/phase3.1-resumable-execution/phase1-workloads-LOCAL.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_phase11.py --revision LOCAL --output packages/autoagent-core/benchmarks/phase3.1-resumable-execution/core-matrix-LOCAL.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_data_processing.py --revision LOCAL --output packages/autoagent-core/benchmarks/phase3.1-resumable-execution/data-processing-LOCAL.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_invocation_control.py --output packages/autoagent-core/benchmarks/phase3.1-resumable-execution/invocation-control-LOCAL.json
+```
+
+每次正式测量采用独立结果名，不覆盖旧数据。历史脚本面向对应版本的 Core API，不承诺在最新 Core 上直接执行；复现时应使用相应历史 checkout、依赖环境及报告参数。当前 Phase 3.1 脚本也未因本次目录整理而重新运行。
+
+后续新 Phase 或重大架构变化应创建独立的明确命名目录。同一评估范围内小修复可沿用目录，但保留每次结果及对应代码版本。原始数据与脚本存于 benchmarks，中文分析及结论存于 docs/reports。

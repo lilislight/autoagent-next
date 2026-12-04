@@ -1,0 +1,213 @@
+# AutoAgent Core — 重要设计决策
+
+## 维护方式
+
+仅记录对架构、业务语义和长期约束有影响的选择；当前完整契约见 [DESIGN.md](DESIGN.md)，交付状态见 [ROADMAP.md](ROADMAP.md)。本文件不是第二份功能规格。新决策经负责人确认后追加；改变旧决策时保留历史并标记已替代，不覆盖历史背景。
+
+本次为历史归档，依据可恢复的项目讨论、各阶段需求和历史报告。下列理由是对有依据的设计动机的概括，不是逐字会议记录；无法确认的动机不补写。没有将旧 V2 审查的建议自动视为新 Core 决策。具体内部实现算法不记录。
+
+## DEC-001 — 重构为独立执行内核
+
+**状态：已确认。**
+
+背景：V2 在静态图执行、线程桥、System Command、持久化、恢复、事件、Host 管理等方面承担了大量职责，导致跨层耦合、重复路径、常驻成本及维护负担。
+
+决策：在 autoagent-next monorepo 中独立建设 Core，先完成最基础可验证的单 Invocation 执行语义，再逐阶段增加控制、交互与恢复能力。Core 不是 Agent SDK 或 Host。
+
+原因：降低底层复杂度与热路径固定成本，保证上层组合能力不反过来限定执行模型。没有采用继续把旧 V2 的 App、全图管理和完整持久化设施整体移植到新内核的方案。
+
+依据：[旧路线图基线](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)。
+
+## DEC-002 — 静态 Workflow 与 Compiler / IR
+
+**状态：已确认。**
+
+决策：Workflow 是可编译的静态图，Compiler 验证并生成可复用的不可变 WorkflowIR；运行时处理动态业务数据和条件，而不动态改写图结构。
+
+原因：让定义/执行分离，保留图的可理解性、静态拓扑与契约检查、复用及未来恢复的基础。支持 DAG、Route、Join 和合法可约 Loop，而不是只支持无环图或为实现简单禁止原已支持的循环组合。
+
+后果：动态 Operator resolution、SubWorkflow 扩展或动态生成/注册新的 Workflow 可另行讨论；不属于当前改变运行中图结构的承诺。
+
+依据：[Phase 1 基础报告](reports/REPORT.md)、[整合报告](reports/REPORT-CONSOLIDATION.md)。
+
+## DEC-003 — 分离 Scheduler、Executor、Runtime 的责任
+
+**状态：已确认。**
+
+决策：Scheduler 负责依赖和合法图推进，Executor 负责实际执行与策略，Runtime 负责单 Invocation 的协调、控制与状态结算。RuntimeState 不应成为任意上层功能的存储容器。
+
+原因：将图调度和外部执行区分开，使错误、取消、数据所有权及后续扩展可以在明确的责任边界处理。拒绝为了增加一个特性建立第二套平行执行语义或通用状态机框架。
+
+依据：[Phase 1 报告](reports/REPORT.md)、[Phase 2 需求](requirements/PHASE2.md)。
+
+## DEC-004 — Async-native 与统一执行路径
+
+**状态：已确认。**
+
+决策：调用者拥有 asyncio loop；同步 Operator 直接执行，异步 Operator await，Hook 同步，Stream 使用原生迭代。Core 不强制后台线程或默认线程池。早期专用 Inline executor 和 self-cancellation 兼容路径已被移除。
+
+原因：避免让每次调用都承担跨线程、桥接与重复调度成本；保持策略、取消和异常处理的一致性。同步长时间阻塞的代价由真实执行模型明确承担，不宣称可以强制抢占。
+
+依据：[整合报告](reports/REPORT-CONSOLIDATION.md)、[Phase 2 需求](requirements/PHASE2.md)。
+
+## DEC-005 — 受控业务值与所有权，而非频繁序列化
+
+**状态：已确认。**
+
+决策：选择有限、可安全记录/恢复的业务值模型与显式 ValueContract；可信内部共享不可变快照，对 Handler/外部提供独立值；只有需要记录时才编码。
+
+原因：兼顾数据隔离、Typed DTO 恢复和执行性能，避免正常执行反复 JSON 往返。Context 使用明确的 JSON 数据边界，不把任意 Python 实例/引用身份当作可恢复状态。
+
+补充选择：StreamReducer 的中间状态直接在回调间传递，Chunk 和最终输出仍按契约处理；同契约直接边及 Map 可复用已验证快照。避免每次 reducer add 对不断增长状态进行完整复制或校验。
+
+依据：[数据处理报告](reports/REPORT-DATA-PROCESSING.md)、[整合报告](reports/REPORT-CONSOLIDATION.md)。
+
+## DEC-006 — Context 提交与路由分离
+
+**状态：已确认。**
+
+决策：OutputBinding 的编辑先局部保存，成功后发布；随后 Condition 读取已提交 Context。若 Condition 失败，不回滚已成功提交的 Binding。失败 Binding 自身的编辑不提交。
+
+原因：保持明确的发布边界和真实业务行为，不为整个 Node 人为引入事务/回滚机制。过去关于将所有阶段视为单一原子 Commit 的讨论不直接转化为此处的设计；未来事件、持久化边界还需单独讨论。
+
+依据：[Phase 1 报告](reports/REPORT.md)、[Phase 2 需求](requirements/PHASE2.md)。
+
+## DEC-007 — 以实际消费者决定数据驻存
+
+**状态：已确认。**
+
+决策：内部只持有执行仍需的数据、依赖和进度；已消费上游输入、完成聚合的中间产物、关闭 Scope 等及时释放。历史与 trace 不通过完整 RuntimeState 无限累积。
+
+原因：长期循环、并行 Map、大业务载荷与未来长时间等待都要求执行状态成本与当前工作相称，而非与历史执行总量一同增长。
+
+后续澄清（Phase 3.1）：累计出口成果和确认错误属于 Invocation 产品，有外部消费者，不能作为无用中间数据回收。
+
+依据：[数据处理报告](reports/REPORT-DATA-PROCESSING.md)、[Phase 3.1 需求 §11–12](requirements/PHASE3.1.md)。
+
+## DEC-008 — 单 Invocation 是公开执行/控制单元
+
+**状态：已确认（Phase 2）。**
+
+背景：早期 Runtime.run 在单次调用内持有执行状态，不便于独立控制和后续恢复。
+
+决策：公开独立 Invocation，稳定 ID，输入在构造时提供；调用方驱动。Core 不负责跨 Invocation 查找、线程或全局 submit。外部 Worker、Host 可组合多个独立 Invocation。
+
+原因：将内核执行与运行管理解耦，降低全局共享状态及线程桥依赖，为单对象控制和未来跨环境调度建立清晰边界。
+
+依据：[Phase 2 需求 §2–3](requirements/PHASE2.md)。
+
+## DEC-009 — 严格控制准入与真实稳定边界
+
+**状态：已确认。**
+
+决策：Control Matrix 仅有 Accept、Reject、Override，非法操作明确拒绝；Cancel 可覆盖进行中的 Pause。控制完成返回真实边界，接受控制的 waiter 被取消不撤销已接受操作。Native drive cancellation 与显式 Cancel 共用清理语义，但保留 asyncio 的异常传播。
+
+原因：明确控制与执行进度的实际顺序，避免隐式 No-op、重复执行或假完成；网络送达、去重和 ACK 恢复属于外部责任。
+
+不采用：为了失败清理引入 failing/settling 生命周期或额外失败专用 Control Matrix。后续 Phase 3.1 增加 suspended 与 resume，但不改变这一原则。
+
+依据：[Phase 2 需求 §4–8](requirements/PHASE2.md)、[Phase 3.1 需求 §7–9](requirements/PHASE3.1.md)。
+
+## DEC-010 — Failure Policy 与 Control、业务错误与内核缺陷分离
+
+**状态：已确认。**
+
+决策：保留 fail_fast、continue_running_node、continue_running_branch。最终 Node failure 决定剩余合法工作，不改变控制矩阵；依赖派生错误、正常 Skip、取消与真实错误区分。LoopControlError 和真正 Stall 具有独立的 Invocation 级语义；Core 缺陷向调用者传播。
+
+原因：允许用户选择需要的失败处理范围，同时不因记录了错误就人为限制合法控制或健康分支。保留已经确认的成果和错误，而非只保留第一条或将缺陷伪装为业务失败。
+
+依据：[失败策略报告](reports/REPORT-FAILURE-POLICY.md)、[Phase 2 需求](requirements/PHASE2.md)。
+
+## DEC-011 — Runtime API 取代专用 System Command 路径
+
+**状态：已确认（Phase 3 方向）。**
+
+决策：不沿用 V2 将 System Command 定义为一套特殊 Operator/Node 或独立内联 Command 执行引擎。普通 Operator 通过受限 RuntimeAPI 调用内核能力。
+
+原因：避免重复的执行、策略、状态与调度实现；让普通 Operator 组合执行能力，而不要求为每个操作新建特殊 Node。RuntimeAPI 不与 Continuation 注册绑定。
+
+边界：本阶段仅实现 Suspend 原语，不意味着 Spawn、Signal 等旧命令已被确认或必须进入 Core。
+
+依据：[Phase 3.1 需求 §1–4](requirements/PHASE3.1.md)、[补充审查 S3](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
+
+## DEC-012 — 显式返回 Suspension，使用已注册 Continuation
+
+**状态：已确认（Phase 3.1）。**
+
+背景：Operator 需要等待外部响应，同时支持未来完整卸载、重新加载并继续。
+
+决策：Handler 显式返回 Suspension 控制结果，声明稳定命名的 Continuation；外部 Response 与上一 Segment Output 作为续体参数。挂起属于 Attempt 内部的执行边界。
+
+原因：让逻辑状态脱离物理 Python 调用栈、活跃 Task、Future 与 Generator，不需要序列化 Closure 或重跑已经产生外部副作用的 Entry。保持普通 Python 函数返回与清理语义。
+
+未采用：以特殊控制流异常挂起、保留 Coroutine 等待 Future、自动重新执行 Entry 模拟恢复、独立 Wait Node 或任意未注册续体。
+
+依据：[Phase 3.1 需求 §2–5](requirements/PHASE3.1.md)。
+
+## DEC-013 — 外部 Resume 合并响应接受与下一次 drive
+
+**状态：已确认。**
+
+决策：非空批次可满足部分挂起；原子验证和接受响应，然后在原 drive 推进或启动唯一 drive，等待实际稳定边界。不单独提供 response-only 操作。
+
+原因：一个清晰的控制边界足以表达外部交互；避免将响应入库、状态转换和驱动职责拆成额外 API 并引入不必要的中间公开状态。原子性只覆盖接受，不是业务事务。
+
+依据：[Phase 3.1 需求 §7–8](requirements/PHASE3.1.md)。
+
+## DEC-014 — Pause 从 Node 边界升级为 Segment 边界
+
+**状态：已确认；替代 Phase 2 的整 Node Pause。**
+
+决策：Pause 停止新 Node、Unit、Attempt、Continuation 的准入，允许已执行 Segment 结算。合法挂起可停在 paused；显式暂停优先于自然悬挂。
+
+原因：Map、Retry、外部等待等可能使整个 Node 长时间无法完成；更细粒度的安全边界可保留必要逻辑进度并释放临时执行资源，不必等所有外部响应。
+
+不采用任意 Python 语句/Stream chunk 抢占，不强制通过取消活跃 Segment 获得暂停。
+
+依据：[Phase 2 需求 §5](requirements/PHASE2.md)、[Phase 3.1 需求 §9](requirements/PHASE3.1.md)。
+
+## DEC-015 — 区分 Attempt 执行预算、Backoff 与外部等待
+
+**状态：核心计时原则已确认；最终校验边界待对齐。**
+
+决策：Timeout 累计同一 Attempt 各实际执行 Segment 的经过时间（含普通 await）；Retry 开启新预算。外部挂起/暂停/调度等待不消耗执行预算。Backoff 是两次 Attempt 之间实际经过时间，暂停也算。
+
+原因：Resume 不应重置执行时间，也不能因为用户等待一天而使业务计算预算被消耗。Backoff 本质是尝试之间的间隔，而非执行资源耗用。外部等待 deadline 由外部系统管理。
+
+补充：实现采用本地单调时钟不属于当前 Backoff 缺陷，未来恢复须解决时钟域转换。R1 提议将普通与 Suspension 最终校验统一放在执行预算之外；这项细节仍需最终对齐，见 DESIGN §6.5。不能把实现方改写的需求当作新的批准。
+
+依据：[Phase 3.1 需求 §10](requirements/PHASE3.1.md)、[综合审查 R1、R7 与 P2](reviews/PHASE3.1-REVIEW.md)。
+
+## DEC-016 — 统一 Result 查询与稳定边界快照
+
+**状态：已确认；替代 Phase 2 status-only 观测、空 paused result 与不保留终态 Result 的规则。**
+
+决策：内部 RuntimeState、公开 InvocationState、InvocationStatus、InvocationResult 分工；只使用 invocation.result 查询，所有控制返回统一 Result。实时只读观测可以更新，稳定边界快照不随未来执行变化。
+
+原因：状态、挂起请求、累计提交输出与错误需要作为统一外部观察，同时避免每次查询复制所有数据。终态对象与执行资源生命周期分离：保留最终产品，释放运行状态；不需要全局结果缓存。
+
+依据：[Phase 3.1 需求 §6、§12](requirements/PHASE3.1.md)。
+
+## DEC-017 — 设计语义保护，限制必须有已批准依据
+
+**状态：已确认；属于整个 monorepo 的长期规则。**
+
+决策：实现便利、性能、当前无使用场景、逻辑闭环或静态证明困难不构成新增限制的授权。保留合法但非常见行为，保留仍有效的行为测试，需求变化须明确批准。
+
+具体例子：允许显式契约的长期重复挂起；不强制所有 Operator 正常终止；不因无 Continuation 禁用 RuntimeAPI；缺失注解不等于静态证明非法；不能为修复 Core 契约错误而禁止所有用户 ContractError 重试。
+
+原因：内核的通用性来源于已定义的组合语义，修 Bug 或优化时不应反过来将合法行为判为错误。真正违反已约定的类型、所有权、控制和安全边界仍须拒绝。
+
+依据：[根目录 AGENTS.md](../../../AGENTS.md)、[语义保护审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
+
+## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
+
+**状态：方向已确认；Phase 3 后续、4、5 的具体设计未确认。**
+
+决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
+
+原因：避免为了未来需求提前保留全量历史、引入冗余状态表示或将旧机制不加判断移植进新 Core。未来逻辑状态可恢复，不能依赖进程内 Python Stack 或不兼容时钟域。
+
+未决事项：父子绑定/外部调用和调度边界、Signal/Mailbox/Timer 是否有 Core 原语需要、Runtime Event 与 State Operation 的关系、事件粒度、恢复/Fork 的准确边界及持久化格式。旧 V2 决策并不自动成为新 Core 约束。
+
+依据：[旧 Roadmap 基线](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)、[Phase 3.1 需求 §14](requirements/PHASE3.1.md)。

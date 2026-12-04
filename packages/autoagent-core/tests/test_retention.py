@@ -1,0 +1,370 @@
+"""Retention checks observe live payloads and loop state."""
+
+import asyncio
+import weakref
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from autoagent.core import (
+    AggregationContext,
+    Edge,
+    InputMappingContext,
+    Invocation,
+    Map,
+    Node,
+    Operator,
+    OutputBindingContext,
+    Stream,
+    StreamContext,
+    Workflow,
+)
+
+
+async def test_output_is_retained_through_join_and_released_after_mapping() -> None:
+    mapped = asyncio.Event()
+    unblock = asyncio.Event()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    references = []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 2_000_000}
+
+    def remember(ctx: InputMappingContext) -> int:
+        references.append(weakref.ref(ctx.incoming["produce-watch"]))
+        return 0
+
+    async def watch(value: int) -> int:
+        first_started.set()
+        await release_first.wait()
+        assert references[0]() is not None
+        return 1
+
+    def reduce_payload(ctx: InputMappingContext) -> int:
+        assert ctx.incoming["produce-join"] is references[0]()
+        return len(ctx.incoming["produce-join"]["payload"])
+
+    async def slow(value: int) -> int:
+        mapped.set()
+        await unblock.wait()
+        return value
+
+    noop = Operator("identity", identity)
+    workflow = Workflow(
+        "retention",
+        (
+            Node("enter", noop),
+            Node("produce", Operator("produce", produce)),
+            Node("watch", Operator("watch", watch), input_mapping=remember),
+            Node("join", Operator("slow", slow), input_mapping=reduce_payload),
+        ),
+        (
+            Edge("enter-produce", "enter", "produce"),
+            Edge("produce-watch", "produce", "watch"),
+            Edge("produce-join", "produce", "join"),
+            Edge("watch-join", "watch", "join"),
+        ),
+    )
+    task = asyncio.create_task(Invocation(workflow, input=0).run())
+    try:
+        async with asyncio.timeout(2):
+            await first_started.wait()
+            release_first.set()
+            await mapped.wait()
+            assert references[0]() is None
+            unblock.set()
+            assert (await task).outputs["join"] == 2_000_000
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_failed_join_releases_buffered_payload_before_the_last_input_arrives() -> (
+    None
+):
+    published = asyncio.Event()
+    refs = []
+    visited = []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 1_000_000}
+
+    def remember(ctx: OutputBindingContext) -> None:
+        refs.append(weakref.ref(ctx.output))
+        published.set()
+
+    async def fail(value: int) -> int:
+        await published.wait()
+        assert refs[0]() is not None
+        raise ValueError("dependency failed")
+
+    async def arrive_late(value: int) -> int:
+        await published.wait()
+        while refs[0]() is not None:
+            await asyncio.sleep(0)
+        visited.append("late")
+        return value
+
+    def mapping(ctx: InputMappingContext) -> int:
+        visited.append("join")
+        return 0
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "failed-join-retention",
+        (
+            Node("start", op),
+            Node("produce", Operator("produce", produce), output_binding=remember),
+            Node("bad", Operator("fail", fail)),
+            Node("late", Operator("late", arrive_late)),
+            Node("join", op, input_mapping=mapping),
+        ),
+        (
+            Edge("produce", "start", "produce"),
+            Edge("fail", "start", "bad"),
+            Edge("late", "start", "late"),
+            Edge("payload", "produce", "join"),
+            Edge("failed", "bad", "join"),
+            Edge("last", "late", "join"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    async with asyncio.timeout(2):
+        result = await Invocation(workflow, input=0).run()
+    assert result.state.status == "failed"
+    assert (result.errors[0].node_id, result.errors[0].message) == (
+        "bad",
+        "dependency failed",
+    )
+    assert visited == ["late"]
+    assert refs[0]() is None
+
+
+async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() -> None:
+    buffered, committed, error_ready, cleaning, release = (
+        asyncio.Event() for _ in range(5)
+    )
+    intermediate, exits = [], []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 4_000_000}
+
+    def buffer(ctx: OutputBindingContext) -> None:
+        intermediate.append(weakref.ref(ctx.output))
+        buffered.set()
+
+    def commit(ctx: OutputBindingContext) -> None:
+        exits.append(weakref.ref(ctx.output))
+        committed.set()
+
+    async def fail_after_publication(value: int) -> int:
+        await buffered.wait()
+        await committed.wait()
+        return value
+
+    def fail(ctx: OutputBindingContext) -> None:
+        error_ready.set()
+        raise ValueError("confirmed branch failure")
+
+    async def late(value: int) -> int:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+        return value
+
+    def join(ctx: InputMappingContext) -> int:
+        raise AssertionError("the Join never receives its late input")
+
+    echo = Operator("echo", identity)
+    payload = Operator("produce", produce)
+    workflow = Workflow(
+        "cancel-unresolved-join",
+        (
+            Node("start", echo),
+            Node("produce", payload, output_binding=buffer),
+            Node("exit", payload, output_binding=commit),
+            Node(
+                "error", Operator("fail", fail_after_publication), output_binding=fail
+            ),
+            Node("late", Operator("late", late)),
+            Node("join", echo, input_mapping=join),
+        ),
+        (
+            Edge("produce", "start", "produce"),
+            Edge("exit", "start", "exit"),
+            Edge("error", "start", "error"),
+            Edge("late", "start", "late"),
+            Edge("payload", "produce", "join"),
+            Edge("pending", "late", "join"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=0)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await error_ready.wait()
+        assert intermediate[0]() is not None and exits[0]() is not None
+        cancel = tasks.create_task(invocation.cancel())
+        try:
+            await cleaning.wait()
+            assert invocation.result.state.status == "cancelling"
+            assert not cancel.done() and not drive.done()
+            assert intermediate[0]() is None
+            assert exits[0]() is not None
+        finally:
+            release.set()
+    result = cancel.result()
+    assert drive.result() is result
+    assert result.state.status == "cancelled"
+    assert tuple(result.outputs) == ("exit",)
+    assert len(result.outputs["exit"]["payload"]) == 4_000_000
+    assert [error.message for error in result.errors] == ["confirmed branch failure"]
+
+
+class Payload(BaseModel):
+    content: str
+
+
+async def test_failure_diagnostics_do_not_retain_attempt_input() -> None:
+    references = []
+
+    def fail(payload: Payload) -> int:
+        references.append(weakref.ref(payload))
+        raise ValueError("failure with a live input")
+
+    invocation = Invocation(
+        single(Operator("fail", fail)), input=Payload(content="x" * 1_000_000)
+    )
+    result = await invocation.run()
+    assert result.state.status == invocation.result.state.status == "failed"
+    assert [error.message for error in result.errors] == ["failure with a live input"]
+    assert references[0]() is None
+
+
+async def test_paused_and_terminal_observations_share_committed_output() -> None:
+    entered, published, release = (asyncio.Event() for _ in range(3))
+    snapshots = []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> Payload:
+        return Payload(content="x" * 1_000_000)
+
+    def remember(ctx: OutputBindingContext) -> None:
+        snapshots.append(weakref.ref(ctx.output))
+        published.set()
+
+    async def peer(value: int) -> int:
+        entered.set()
+        await release.wait()
+        return value
+
+    op = Operator("echo", identity)
+    invocation = Invocation(
+        Workflow(
+            "paused-output-retention",
+            (
+                Node("start", op),
+                Node("large", Operator("produce", produce), output_binding=remember),
+                Node("peer", Operator("peer", peer)),
+                Node("tail", op),
+            ),
+            (
+                Edge("large", "start", "large"),
+                Edge("peer", "start", "peer"),
+                Edge("tail", "peer", "tail"),
+            ),
+        ),
+        input=0,
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await entered.wait()
+        await published.wait()
+        pause = tasks.create_task(invocation.pause())
+        await asyncio.sleep(0)
+        assert invocation.result.state.status == "pausing"
+        release.set()
+    boundary = drive.result()
+    assert boundary is pause.result() and boundary.state.status == "paused"
+    assert set(boundary.outputs) == {"large"}
+    assert snapshots[0]() is not None
+
+    result = await invocation.cancel()
+    assert result.state.status == invocation.result.state.status == "cancelled"
+    assert set(result.outputs) == {"large"}
+    assert len(result.outputs["large"].content) == 1_000_000
+    assert boundary.state.status == "paused" and set(boundary.outputs) == {"large"}
+    assert invocation.result is result
+    del result, boundary, drive, pause, tasks
+    assert snapshots[0]() is not None
+    del invocation
+    assert snapshots[0]() is None
+
+
+def single(operator: Operator, **options: Any) -> Workflow:
+    return Workflow("single", (Node("work", operator, **options),), ())
+
+
+class Last:
+    def initial(self, ctx: StreamContext) -> int:
+        return 0
+
+    def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+        return chunk
+
+    def finish(self, ctx: StreamContext, state: int) -> int:
+        return state
+
+
+@pytest.mark.parametrize("aggregate_inputs", [False, True])
+async def test_map_releases_each_input_at_its_last_consumer(
+    aggregate_inputs: bool,
+) -> None:
+    refs = []
+
+    def map_input(ctx: InputMappingContext) -> list[dict[str, str]]:
+        return [{"large": "x" * 1_000_000}, {"last": "small"}]
+
+    def generate(data: dict[str, str]) -> Iterator[int]:
+        if "last" in data:
+            assert (refs[0]() is not None) is aggregate_inputs
+        yield len(data)
+
+    class Remember(Last):
+        def initial(self, ctx: StreamContext) -> int:
+            if "large" in ctx.input:
+                refs.append(weakref.ref(ctx.input))
+            return 0
+
+    def aggregate(ctx: AggregationContext) -> list[int]:
+        assert ctx.inputs[0] is refs[0]()
+        return list(ctx.outputs)
+
+    result = await Invocation(
+        single(
+            Operator("stream", generate),
+            input_mapping=map_input,
+            stream=Stream(Remember()),
+            map=Map(1, aggregate if aggregate_inputs else None),
+        ),
+        input=0,
+    ).run()
+    assert result.state.status == "completed", result.errors
+    assert result.outputs["work"] == [1, 1]
+    assert refs[0]() is None

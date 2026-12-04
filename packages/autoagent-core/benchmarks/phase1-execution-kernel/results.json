@@ -1,0 +1,162 @@
+{
+  "environment": {
+    "python": "3.12.16",
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "architecture": "x86_64",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "typing_extensions": "4.16.0",
+    "command": [
+      "run_phase1.py",
+      "--output",
+      "packages/autoagent-core/benchmarks/results.json"
+    ],
+    "warmups": 1,
+    "repeats": 3,
+    "logging": "WARNING",
+    "execution_includes_compile": false
+  },
+  "chain": [
+    {
+      "nodes": 1000,
+      "compile": {
+        "samples_ms": [
+          4.82,
+          4.704,
+          4.762
+        ],
+        "median_ms": 4.762
+      },
+      "execute": {
+        "samples_ms": [
+          31.497,
+          31.173,
+          32.052
+        ],
+        "median_ms": 31.497
+      }
+    },
+    {
+      "nodes": 10000,
+      "compile": {
+        "samples_ms": [
+          75.677,
+          73.111,
+          79.898
+        ],
+        "median_ms": 75.677
+      },
+      "execute": {
+        "samples_ms": [
+          321.129,
+          318.203,
+          318.458
+        ],
+        "median_ms": 318.458
+      }
+    }
+  ],
+  "loop": [
+    {
+      "iterations": 1000,
+      "samples_ms": [
+        83.332,
+        82.668,
+        82.576
+      ],
+      "median_ms": 82.668,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    },
+    {
+      "iterations": 10000,
+      "samples_ms": [
+        859.644,
+        845.256,
+        846.474
+      ],
+      "median_ms": 846.474,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    },
+    {
+      "iterations": 100000,
+      "samples_ms": [
+        8216.522,
+        8242.191,
+        8215.706
+      ],
+      "median_ms": 8216.522,
+      "scheduler_peak_counts": {
+        "occurrences": 2,
+        "resolutions": 0,
+        "boundaries": 0,
+        "scopes": 1,
+        "payloads": 1
+      }
+    }
+  ],
+  "map": [
+    {
+      "units": 1000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        4.851,
+        4.901,
+        4.859
+      ],
+      "median_ms": 4.859,
+      "peak_active_operators": 32
+    },
+    {
+      "units": 10000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        45.076,
+        45.099,
+        45.099
+      ],
+      "median_ms": 45.099,
+      "peak_active_operators": 32
+    },
+    {
+      "units": 100000,
+      "max_concurrency": 32,
+      "samples_ms": [
+        456.19,
+        452.861,
+        450.918
+      ],
+      "median_ms": 452.861,
+      "peak_active_operators": 32
+    }
+  ],
+  "large_context": {
+    "nested_keys": 20000,
+    "small_updates": 500,
+    "includes_initial_context_capture": true,
+    "unchanged_subtree_shared": true,
+    "samples_ms": [
+      82.439,
+      73.599,
+      73.96
+    ],
+    "median_ms": 73.96
+  },
+  "payload_release": {
+    "input_payload_bytes": 100000000,
+    "collected_before_downstream_return": true,
+    "live_bytes": 13010,
+    "peak_bytes": 100011031
+  }
+}

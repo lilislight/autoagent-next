@@ -1,0 +1,285 @@
+{
+  "environment": {
+    "revision": "decd8100182e3f244e5c706cee11eca8a2481549",
+    "core_source": "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "packages/autoagent-core/benchmarks/run_phase11.py",
+      "--revision",
+      "decd8100182e3f244e5c706cee11eca8a2481549",
+      "--output",
+      "packages/autoagent-core/benchmarks/stabilization/core.json"
+    ],
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "typing_extensions": "4.16.0",
+    "warmups": 1,
+    "repeats": 3,
+    "logging": "WARNING",
+    "memory": "tracemalloc live and peak allocations during downstream execution"
+  },
+  "timings": {
+    "chain_sync/1000/compile": {
+      "samples_ms": [
+        5.106,
+        5.158,
+        5.149
+      ],
+      "median_ms": 5.149
+    },
+    "chain_sync/1000": {
+      "samples_ms": [
+        28.558,
+        28.761,
+        28.46
+      ],
+      "median_ms": 28.558
+    },
+    "chain_async/1000": {
+      "samples_ms": [
+        30.949,
+        30.699,
+        30.719
+      ],
+      "median_ms": 30.719
+    },
+    "dag_join/1000": {
+      "samples_ms": [
+        17.804,
+        17.842,
+        17.809
+      ],
+      "median_ms": 17.809
+    },
+    "chain_sync/10000/compile": {
+      "samples_ms": [
+        89.798,
+        74.088,
+        79.156
+      ],
+      "median_ms": 79.156
+    },
+    "chain_sync/10000": {
+      "samples_ms": [
+        288.482,
+        287.279,
+        288.053
+      ],
+      "median_ms": 288.053
+    },
+    "chain_async/10000": {
+      "samples_ms": [
+        311.91,
+        311.461,
+        312.345
+      ],
+      "median_ms": 311.91
+    },
+    "dag_join/10000": {
+      "samples_ms": [
+        231.564,
+        234.153,
+        234.869
+      ],
+      "median_ms": 234.153
+    },
+    "fixed_loop/1000": {
+      "samples_ms": [
+        82.936,
+        82.811,
+        83.066
+      ],
+      "median_ms": 82.936
+    },
+    "map_sync/1000": {
+      "samples_ms": [
+        2.672,
+        2.663,
+        2.648
+      ],
+      "median_ms": 2.663
+    },
+    "map_async_immediate/1000": {
+      "samples_ms": [
+        2.704,
+        2.732,
+        2.7
+      ],
+      "median_ms": 2.704
+    },
+    "map_async_suspended/1000": {
+      "samples_ms": [
+        4.14,
+        4.077,
+        4.114
+      ],
+      "median_ms": 4.114
+    },
+    "fixed_loop/10000": {
+      "samples_ms": [
+        831.477,
+        826.702,
+        826.509
+      ],
+      "median_ms": 826.702
+    },
+    "map_sync/10000": {
+      "samples_ms": [
+        25.325,
+        25.347,
+        25.329
+      ],
+      "median_ms": 25.329
+    },
+    "map_async_immediate/10000": {
+      "samples_ms": [
+        25.937,
+        25.935,
+        25.991
+      ],
+      "median_ms": 25.937
+    },
+    "map_async_suspended/10000": {
+      "samples_ms": [
+        38.826,
+        39.008,
+        39.079
+      ],
+      "median_ms": 39.008
+    },
+    "fixed_loop/100000": {
+      "samples_ms": [
+        8294.54,
+        8296.469,
+        8302.018
+      ],
+      "median_ms": 8296.469
+    },
+    "map_sync/100000": {
+      "samples_ms": [
+        254.918,
+        254.181,
+        253.668
+      ],
+      "median_ms": 254.181
+    },
+    "map_async_immediate/100000": {
+      "samples_ms": [
+        261.875,
+        263.784,
+        264.272
+      ],
+      "median_ms": 263.784
+    },
+    "map_async_suspended/100000": {
+      "samples_ms": [
+        389.47,
+        390.272,
+        389.335
+      ],
+      "median_ms": 389.47
+    },
+    "parallel_loop/32": {
+      "samples_ms": [
+        39.914,
+        39.678,
+        39.68
+      ],
+      "median_ms": 39.68
+    },
+    "parallel_loop/256": {
+      "samples_ms": [
+        292.191,
+        298.57,
+        295.573
+      ],
+      "median_ms": 295.573
+    },
+    "payload_chain/model": {
+      "samples_ms": [
+        50.127,
+        49.917,
+        49.815
+      ],
+      "median_ms": 49.917
+    },
+    "payload_conversion/model": {
+      "samples_ms": [
+        12.704,
+        12.632,
+        12.689
+      ],
+      "median_ms": 12.689
+    },
+    "payload_chain/typed_dict": {
+      "samples_ms": [
+        37.355,
+        37.413,
+        37.167
+      ],
+      "median_ms": 37.355
+    },
+    "payload_conversion/typed_dict": {
+      "samples_ms": [
+        5.447,
+        5.496,
+        5.576
+      ],
+      "median_ms": 5.496
+    },
+    "context/mapping": {
+      "samples_ms": [
+        81.408,
+        83.168,
+        72.878
+      ],
+      "median_ms": 81.408
+    },
+    "context/list": {
+      "samples_ms": [
+        81.112,
+        72.489,
+        79.573
+      ],
+      "median_ms": 79.573
+    },
+    "context/list_read": {
+      "samples_ms": [
+        61.376,
+        51.416,
+        61.036
+      ],
+      "median_ms": 61.036
+    },
+    "parallel_invocations/8x1000": {
+      "samples_ms": [
+        178.082,
+        178.552,
+        177.968
+      ],
+      "median_ms": 178.082
+    }
+  },
+  "retention": {
+    "output": {
+      "payload_bytes": 100000000,
+      "live_bytes": 11730,
+      "peak_bytes": 100010144
+    },
+    "map_input": {
+      "payload_bytes": 100000000,
+      "live_bytes": 16381,
+      "peak_bytes": 100016310
+    }
+  },
+  "event_loop_latency_ms": {
+    "samples": 12012,
+    "p95": 0.149,
+    "max": 0.292
+  }
+}
