@@ -15,12 +15,16 @@ from autoagent.core import (
     Map,
     Node,
     Operator,
+    OperatorContract,
     RetryPolicy,
+    RuntimeAPI,
     Stream,
     StreamContext,
+    Suspension,
     TimeoutPolicy,
     ValueContract,
     Workflow,
+    WorkflowCompileError,
     WorkflowCompiler,
 )
 
@@ -401,3 +405,166 @@ async def test_unretained_chunk_is_released_before_next_async_read() -> None:
         single(Operator("send", send), stream=Stream(Remember())), input=2
     ).run()
     assert result.outputs["work"] == 3
+
+
+@pytest.mark.parametrize(
+    "phase", ["unannotated-entry", "any-entry", "unannotated-continuation"]
+)
+async def test_stream_accepts_indeterminate_intermediate_returns_with_explicit_contract(
+    phase: str,
+) -> None:
+    events = []
+
+    def entry(value: int):
+        return RuntimeAPI.current().suspend(
+            request="finish", output=value, continuation="finish"
+        )
+
+    def any_entry(value: int) -> Any:
+        return entry(value)
+
+    def begin(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(
+            request="middle", output=value, continuation="middle"
+        )
+
+    async def middle(output: int, response: int):
+        await asyncio.sleep(0)
+        return RuntimeAPI.current().suspend(
+            request="finish", output=output + response, continuation="finish"
+        )
+
+    def finish(output: int, response: int) -> Iterator[int]:
+        yield output
+        yield response
+
+    class Sum(Last):
+        def initial(self, ctx: StreamContext) -> int:
+            events.append(("initial", ctx.input))
+            return 0
+
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            events.append(("chunk", chunk))
+            return state + chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            events.append(("finish", state))
+            return state
+
+    handler = {
+        "unannotated-entry": entry,
+        "any-entry": any_entry,
+        "unannotated-continuation": begin,
+    }[phase]
+    continuations = {"finish": finish}
+    if phase == "unannotated-continuation":
+        continuations["middle"] = middle
+    contract = OperatorContract(
+        ValueContract(int), ValueContract(int), ValueContract(int)
+    )
+    invocation = Invocation(
+        single(
+            Operator("stream", handler, contract, continuations), stream=Stream(Sum())
+        ),
+        input=4,
+    )
+    result = await invocation.run()
+    if phase == "unannotated-continuation":
+        assert result.state.status == "suspended" and events == []
+        [(key, request)] = result.state.suspensions.items()
+        assert request.request == "middle"
+        result = await invocation.resume({key: 3})
+    assert result.state.status == "suspended" and events == []
+    [(key, request)] = result.state.suspensions.items()
+    assert request.request == "finish"
+    result = await invocation.resume({key: 5})
+    expected_input = 7 if phase == "unannotated-continuation" else 4
+    assert result.state.status == "completed" and result.errors == ()
+    assert result.outputs == {"work": expected_input + 5}
+    assert events == [
+        ("initial", 4),
+        ("chunk", expected_input),
+        ("chunk", 5),
+        ("finish", expected_input + 5),
+    ]
+
+
+def test_streaming_continuation_rejects_an_incompatible_terminal_declaration() -> None:
+    def entry(value: int) -> int | Suspension:
+        return value
+
+    def finish(output: int, response: int) -> Iterator[int]:
+        yield output + response
+
+    contract = OperatorContract(
+        ValueContract(int), ValueContract(int), ValueContract(int)
+    )
+    with pytest.raises(
+        WorkflowCompileError, match="must finish with a streaming handler"
+    ):
+        WorkflowCompiler().compile(
+            single(
+                Operator("stream", entry, contract, {"finish": finish}),
+                stream=Stream(Last()),
+            )
+        )
+
+
+@pytest.mark.parametrize("phase", ["entry", "continuation", "inconsistent-annotation"])
+async def test_stream_cannot_complete_from_an_ordinary_return(phase: str) -> None:
+    calls, reduced = [], []
+
+    def early(value: int):
+        calls.append("entry")
+        return value
+
+    def inaccurate(value: int) -> Suspension:
+        return cast(Suspension, early(value))
+
+    def entry(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(
+            request=None, output=value, continuation="middle"
+        )
+
+    def middle(output: int, response: int) -> Any:
+        calls.append("middle")
+        return output + response
+
+    def finish(output: int, response: int) -> Iterator[int]:
+        yield output + response
+
+    class TrackReducer(Last):
+        def initial(self, ctx: StreamContext) -> int:
+            reduced.append(ctx.input)
+            return super().initial(ctx)
+
+    continuations = {"finish": finish}
+    if phase == "continuation":
+        continuations["middle"] = middle
+    handler = {
+        "entry": early,
+        "continuation": entry,
+        "inconsistent-annotation": inaccurate,
+    }[phase]
+    contract = OperatorContract(
+        ValueContract(int), ValueContract(int), ValueContract(int)
+    )
+    invocation = Invocation(
+        single(
+            Operator("stream", handler, contract, continuations),
+            stream=Stream(TrackReducer()),
+            retry=RetryPolicy(3),
+        ),
+        input=4,
+    )
+    result = await invocation.run()
+    if phase == "continuation":
+        assert result.state.status == "suspended"
+        [key] = result.state.suspensions
+        result = await invocation.resume({key: 5})
+    assert result.state.status == "failed"
+    assert result.outputs == {} and result.state.suspensions == {}
+    assert reduced == [] and calls == (
+        ["middle"] if phase == "continuation" else ["entry"]
+    )
+    assert [error.phase for error in result.errors] == ["operator_contract"]

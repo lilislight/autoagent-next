@@ -750,8 +750,10 @@ async def test_shared_header_can_visit_later_siblings_before_exiting_to_join(
 
 
 @pytest.mark.parametrize("siblings", [2, 3])
+@pytest.mark.parametrize("suspend_header", [False, True], ids=["direct", "resumed"])
 async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     siblings: int,
+    suspend_header: bool,
 ) -> None:
     seen = []
     period = siblings + 1
@@ -785,6 +787,18 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
 
     noop = Operator("identity", identity)
     up = Operator("advance", advance)
+
+    def ask(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def answer(value: int, response: None) -> int:
+        return value
+
+    header = (
+        Operator("header", ask, continuations={"answer": answer})
+        if suspend_header
+        else noop
+    )
     inner_nodes = ()
     second_back = (Edge("b-h", "b", "h"),)
     if siblings == 3:
@@ -804,7 +818,8 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     workflow = Workflow(
         "nested-sibling-loops",
         (
-            *(Node(name, noop) for name in ("start", "outer", "h", "end")),
+            *(Node(name, noop) for name in ("start", "outer", "end")),
+            Node("h", header),
             *(Node(name, up) for name in ("a", "b", "latch")),
             *inner_nodes,
         ),
@@ -822,7 +837,14 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     )
     ir = WorkflowCompiler().compile(workflow)
     assert len(ir.loop_regions) == siblings + 1
-    result = await Invocation(ir, input=0).run()
+    invocation = Invocation(ir, input=0)
+    result = await invocation.run()
+    if suspend_header:
+        for value in range(limit):
+            assert result.state.status == "suspended" and result.errors == ()
+            [(key, request)] = result.state.suspensions.items()
+            assert request.request == value
+            result = await invocation.resume({key: None})
     assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == limit
     assert seen == list(range(limit))
@@ -1670,3 +1692,51 @@ async def test_suspended_loop_does_not_hide_an_unresolvable_boundary(
     result = await Invocation(workflow, input=1).run()
     assert result.state.status == "failed" and result.state.suspensions == {}
     assert [error.type for error in result.errors] == ["WorkflowStalled"]
+
+
+async def test_pause_on_committed_back_edge_preserves_the_next_iteration() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def iterate(value: int) -> int:
+        seen.append(value)
+        if value == 0:
+            entered.set()
+            await release.wait()
+        return value + 1
+
+    def repeat(ctx: ConditionContext) -> bool:
+        return ctx.output < 3
+
+    def leave(ctx: ConditionContext) -> bool:
+        return ctx.output >= 3
+
+    echo = Operator("echo", identity)
+    invocation = Invocation(
+        Workflow(
+            "pause-loop",
+            (
+                Node("start", echo),
+                Node("head", Operator("iterate", iterate)),
+                Node("exit", echo),
+            ),
+            (
+                Edge("enter", "start", "head"),
+                Edge("back", "head", "head", repeat),
+                Edge("exit", "head", "exit", leave),
+            ),
+        ),
+        input=0,
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await entered.wait()
+        pause = tasks.create_task(invocation.pause())
+        await asyncio.sleep(0)
+        assert invocation.result.state.status == "pausing"
+        release.set()
+    boundary = drive.result()
+    assert boundary is pause.result() and boundary.state.status == "paused"
+    assert seen == [0]
+    assert (await invocation.run()).outputs == {"exit": 3}
+    assert seen == [0, 1, 2]

@@ -166,7 +166,10 @@ async def test_constructed_control_value_does_not_register_until_returned() -> N
         RuntimeAPI.current().suspend(request={"hello": "ignore"}, output=value)
         return value
 
-    result = await Invocation(single(entry), input=4).run()
+    workflow = Workflow(
+        "unused-suspension", (Node("exit", Operator("entry", entry)),), ()
+    )
+    result = await Invocation(workflow, input=4).run()
     assert result.state.status == "completed"
     assert result.outputs == {"exit": 4} and result.state.suspensions == {}
 
@@ -711,3 +714,316 @@ async def test_pause_preserves_an_accepted_response_before_its_segment_starts() 
 
 def map_input(ctx: InputMappingContext) -> list[int]:
     return [ctx.incoming["ask"]]
+
+
+@pytest.mark.parametrize(
+    "suspend", [False, True], ids=["final-output", "suspension-output"]
+)
+async def test_final_capture_does_not_spend_attempt_budget(
+    suspend: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    capture = ValueContract.capture
+    offset = 0.0
+    captured = []
+
+    def slow_capture(self, value):
+        nonlocal offset
+        if value in (71, 72, 73, 91):
+            captured.append(value)
+            offset += 20
+        return capture(self, value)
+
+    def entry(value: int) -> int | Suspension:
+        nonlocal offset
+        offset += 2
+        if suspend:
+            return RuntimeAPI.current().suspend(request="first", output=71)
+        return 71
+
+    def resume(value: int, response: int) -> int | Suspension:
+        nonlocal offset
+        if value == 71:
+            offset += 3
+            return RuntimeAPI.current().suspend(request="second", output=72)
+        offset += 4
+        return 73
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(ValueContract, "capture", slow_capture)
+    invocation = Invocation(single(entry, resume, timeout=TimeoutPolicy(10)), input=1)
+    result = await invocation.run()
+    if suspend:
+        assert result.state.status == "suspended"
+        assert (await invocation.pause()).state.status == "paused"
+        offset += 100
+        result = await invocation.run()
+        for request in ("first", "second"):
+            assert result.state.status == "suspended"
+            [(key, info)] = result.state.suspensions.items()
+            assert info.request == request
+            result = await invocation.resume({key: 91})
+        assert captured == [71, 91, 72, 91, 73]
+        assert result.outputs == {"exit": 73}
+    else:
+        assert captured == [71]
+        assert result.outputs == {"exit": 71}
+    assert result.state.status == "completed" and result.errors == ()
+
+
+@pytest.mark.parametrize("retry_on", [ValueError, UnitTimeoutError])
+async def test_late_continuation_failure_uses_remaining_attempt_budget(
+    retry_on: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    offset = 0.0
+    entries, responses = [], []
+
+    def entry(value: int) -> Suspension:
+        nonlocal offset
+        entries.append(value)
+        offset += 6
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def resume(value: int, response: int) -> int:
+        nonlocal offset
+        responses.append(response)
+        if len(responses) == 1:
+            offset += 5
+            raise ValueError("after the remaining budget")
+        return value + response
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    invocation = Invocation(
+        single(
+            entry,
+            resume,
+            timeout=TimeoutPolicy(10),
+            retry=RetryPolicy(2, retry_on=(retry_on,)),
+        ),
+        input=1,
+    )
+    first = await invocation.run()
+    [first_id] = first.state.suspensions
+    result = await invocation.resume({first_id: 2})
+    if retry_on is UnitTimeoutError:
+        assert result.state.status == "suspended" and result.errors == ()
+        [second_id] = result.state.suspensions
+        assert second_id != first_id and entries == [1, 1]
+        assert (await invocation.resume({second_id: 3})).outputs == {"exit": 4}
+    else:
+        assert result.state.status == "failed" and entries == [1]
+        assert [(err.phase, err.type) for err in result.errors] == [
+            ("timeout", "UnitTimeoutError")
+        ]
+
+
+async def test_active_segment_can_exhaust_its_budget_during_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    offset = 0.0
+
+    async def entry(value: int) -> int:
+        nonlocal offset
+        entered.set()
+        await release.wait()
+        offset += 20
+        return value
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    invocation = Invocation(single(entry, timeout=TimeoutPolicy(10)), input=1)
+    async with asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await entered.wait()
+        pause = tasks.create_task(invocation.pause())
+        await wait_until(lambda: invocation.result.state.status == "pausing")
+        release.set()
+    assert (result := drive.result()) is pause.result()
+    assert result.state.status == "failed" and result.outputs == {}
+    assert [err.phase for err in result.errors] == ["timeout"]
+
+
+@pytest.mark.parametrize(
+    "use_continuation", [False, True], ids=["entry-stream", "continuation-stream"]
+)
+async def test_stream_runtime_api_error_is_not_retried_even_after_deadline(
+    use_continuation: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    offset = 0.0
+    calls = []
+
+    async def chunks(value: int) -> AsyncIterator[int]:
+        nonlocal offset
+        calls.append("stream")
+        yield value
+        offset += 20
+        RuntimeAPI.current().suspend(request=None, output=value)
+
+    async def continued(value: int, response: int) -> AsyncIterator[int]:
+        async for chunk in chunks(value):
+            yield chunk
+
+    def entry(value: int) -> Suspension:
+        calls.append("entry")
+        return ask(value)
+
+    class Last:
+        def initial(self, ctx: StreamContext) -> int:
+            return 0
+
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            return chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            return state
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    operator = (
+        Operator("continued", entry, continuations={"stream": continued})
+        if use_continuation
+        else Operator("stream", chunks)
+    )
+    workflow = Workflow(
+        "stream-api",
+        (
+            Node(
+                "exit",
+                operator,
+                retry=RetryPolicy(3),
+                timeout=TimeoutPolicy(10),
+                stream=Stream(Last()),
+            ),
+        ),
+        (),
+    )
+    invocation = Invocation(workflow, input=1)
+    result = await invocation.run()
+    if use_continuation:
+        assert result.state.status == "suspended"
+        [key] = result.state.suspensions
+        result = await invocation.resume({key: 2})
+    assert result.state.status == "failed" and result.state.suspensions == {}
+    assert [error.phase for error in result.errors] == ["suspension_contract"]
+    assert calls == (["entry", "stream"] if use_continuation else ["stream"])
+
+
+@pytest.mark.parametrize("source", ["stale", "child", "business"])
+async def test_retry_distinguishes_runtime_api_error_from_user_contract_error(
+    source: str,
+) -> None:
+    saved, attempts = [], []
+
+    def remember(value: int) -> int:
+        saved.append(RuntimeAPI.current())
+        return value
+
+    await Invocation(single(remember), input=1).run()
+
+    async def work(value: int) -> int:
+        attempts.append(value)
+        if source == "stale":
+            saved[0].suspend(request=None, output=value)
+        elif source == "child":
+
+            async def child() -> None:
+                RuntimeAPI.current()
+
+            await asyncio.create_task(child())
+        elif len(attempts) == 1:
+            raise ContractError("ordinary business error")
+        return value
+
+    result = await Invocation(single(work, retry=RetryPolicy(3)), input=1).run()
+    if source == "business":
+        assert attempts == [1, 1] and result.outputs == {"exit": 1}
+    else:
+        assert attempts == [1] and result.state.status == "failed"
+        assert [error.phase for error in result.errors] == ["suspension_contract"]
+
+
+async def test_pause_cancels_the_timer_and_preserves_remaining_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    event_loop = asyncio.get_running_loop()
+    clock, call_at = event_loop.time, event_loop.call_at
+    offset = 0.0
+    attempts, timers = [], []
+
+    def track_retry(when, callback, *args, **kwargs):
+        handle = call_at(when, callback, *args, **kwargs)
+        if when - event_loop.time() > 10:
+            timers.append(handle)
+        return handle
+
+    def entry(value: int) -> int:
+        attempts.append(value)
+        if len(attempts) == 1:
+            raise ValueError("backoff")
+        return value
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(event_loop, "call_at", track_retry)
+    invocation = Invocation(
+        single(entry, retry=RetryPolicy(2, backoff_seconds=60)), input=3
+    )
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(invocation.run())
+        await wait_until(lambda: len(timers) == 1)
+        assert (await invocation.pause()).state.status == "paused"
+        assert (await drive).state.status == "paused"
+    assert timers[0].cancelled() and attempts == [3]
+
+    offset += 30
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(invocation.run())
+        await wait_until(lambda: len(timers) == 2)
+        assert timers[1].when() == timers[0].when()
+        assert 20 < timers[1].when() - event_loop.time() < 35 and attempts == [3]
+    offset += 31
+    assert (await asyncio.wait_for(drive, timeout=2)).outputs == {"exit": 3}
+    assert attempts == [3, 3]
+
+
+async def test_explicit_contract_allows_continuation_to_suspend_repeatedly() -> None:
+    def suspend(value: int, response: int) -> Suspension:
+        return ask(value + response)
+
+    operator = Operator(
+        "wait",
+        ask,
+        OperatorContract(ValueContract(int), ValueContract(int)),
+        {"again": suspend},
+    )
+    invocation = Invocation(Workflow("wait", (Node("exit", operator),), ()), input=1)
+    result = await invocation.run()
+    for value in (1, 2, 3):
+        assert result.state.status == "suspended"
+        [(key, info)] = result.state.suspensions.items()
+        assert info.request == {"value": value}
+        result = await invocation.resume({key: 1})
+    assert (await invocation.cancel()).state.status == "cancelled"
+
+
+async def test_reused_map_slot_gives_each_unit_a_fresh_runtime_capability() -> None:
+    capabilities, owners = [], []
+
+    def work(value: int) -> int:
+        owners.append(asyncio.current_task())
+        capability = RuntimeAPI.current()
+        assert RuntimeAPI.current() is capability
+        if capabilities:
+            with pytest.raises(ContractError, match="different operator segment"):
+                capabilities[0].suspend(request=None, output=value)
+        capabilities.append(capability)
+        return value
+
+    result = await Invocation(single(work, map=Map(1)), input=[1, 2]).run()
+    assert result.outputs == {"exit": [1, 2]} and result.errors == ()
+    assert owners[0] is owners[1] and capabilities[0] is not capabilities[1]

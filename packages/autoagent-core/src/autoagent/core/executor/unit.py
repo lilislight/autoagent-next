@@ -11,7 +11,7 @@ from typing import Any
 from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
 from ..errors import ContractError, UnitTimeoutError
-from ..suspension import RuntimeAPI, Suspension, _current
+from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
 from ..values import freeze, materialize
 from ..workflow import StreamContext
 from .hooks import call_hook
@@ -66,6 +66,7 @@ async def execute_segment(
     context: Mapping[str, Any],
     budget: float | None,
     continuation: tuple[str, Any, Any] | None,
+    access: _SlotAccess,
 ) -> Any:
     if continuation is None:
         handler = node.entry
@@ -76,32 +77,50 @@ async def execute_segment(
         args = materialize(output), materialize(response)
         del continuation, output, response
 
-    api = RuntimeAPI(streaming=handler.stream_kind is not None)
-    token = _current.set(api)
-    deadline = None
+    access.streaming = handler.stream_kind is not None
+    remaining = None
     try:
         if budget is None:
             result = await _invoke(node, handler, args, input_value, context, None)
         else:
-            deadline = asyncio.get_running_loop().time() + budget
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + budget
             timer = asyncio.timeout_at(deadline)
+            body_raised_timeout = False
             try:
                 async with timer:
-                    result = await _invoke(
-                        node, handler, args, input_value, context, deadline
-                    )
-            except (TimeoutError, ExecutionFailure) as exc:
-                if not timer.expired():
+                    try:
+                        result = await _invoke(
+                            node, handler, args, input_value, context, deadline
+                        )
+                    except TimeoutError:
+                        body_raised_timeout = True
+                        raise
+            except TimeoutError as exc:
+                if body_raised_timeout:
                     raise
                 raise _timed_out() from exc
-            _check_deadline(deadline)
+            except ExecutionFailure as exc:
+                if exc.phase not in ("operator", "stream_reducer") or (
+                    not timer.expired() and clock() < deadline
+                ):
+                    raise
+                raise _timed_out() from exc
+            remaining = deadline - clock()
+            if remaining <= 0 or timer.expired():
+                raise _timed_out()
     finally:
-        api._owner = None
-        _current.reset(token)
+        api, access.api = access.api, None
+        access.streaming = None
 
     del args
     if isinstance(result, Suspension):
-        return _accept_suspension(node, api, result, deadline)
+        return _accept_suspension(node, api, result, remaining)
+    if handler.stream_kind is None and node.definition.stream is not None:
+        raise ExecutionFailure(
+            "operator_contract",
+            ContractError("A streaming operator must finish with a streaming handler."),
+        )
     try:
         contract = node.unit_output_contract
         if handler.stream_kind is not None:
@@ -112,10 +131,10 @@ async def execute_segment(
 
 
 def _accept_suspension(
-    node: NodeIR, api: RuntimeAPI, result: Suspension, deadline: float | None
+    node: NodeIR, api: RuntimeAPI | None, result: Suspension, remaining: float | None
 ) -> SegmentSuspension:
     try:
-        if result._origin is not api:
+        if api is None or result._origin is not api:
             raise ContractError("Suspension belongs to a different operator segment.")
         target = result._target
         if target is None and len(node.continuations) == 1:
@@ -125,13 +144,7 @@ def _accept_suspension(
         request = freeze(result._request)
         output = node.continuations[target].inputs[0].capture(result._output)
     except ContractError as exc:
-        _check_deadline(deadline)
         raise ExecutionFailure("suspension_contract", exc) from exc
-    remaining = None
-    if deadline is not None:
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            raise _timed_out()
     return SegmentSuspension(target, request, output, remaining)
 
 
@@ -142,6 +155,12 @@ def _check_deadline(deadline: float | None) -> None:
 
 def _timed_out() -> ExecutionFailure:
     return ExecutionFailure("timeout", UnitTimeoutError("Operator attempt timed out."))
+
+
+def _handler_failure(exc: Exception, phase: str = "operator") -> ExecutionFailure:
+    if isinstance(exc, _RuntimeAPIError):
+        phase = "suspension_contract"
+    return ExecutionFailure(phase, exc)
 
 
 async def _invoke(
@@ -157,7 +176,7 @@ async def _invoke(
             await handler.handler(*args) if handler.is_async else handler.handler(*args)
         )
     except Exception as exc:
-        raise ExecutionFailure("operator", exc) from exc
+        raise _handler_failure(exc) from exc
 
     if (kind := handler.stream_kind) is not None:
         try:
@@ -168,7 +187,7 @@ async def _invoke(
                 "operator_contract", ContractError(str(exc))
             ) from exc
         except Exception as exc:
-            raise ExecutionFailure("operator", exc) from exc
+            raise _handler_failure(exc) from exc
         del result
         return await _reduce(node, kind, stream, input_value, context, deadline)
     if (
@@ -219,7 +238,7 @@ async def _reduce(
         except ExecutionFailure:
             raise
         except Exception as exc:
-            raise ExecutionFailure("operator", exc) from exc
+            raise _handler_failure(exc) from exc
         _check_deadline(deadline)
         result = _reducer_call(reducer.finish, ctx, state)
         failed = False
@@ -236,14 +255,14 @@ async def _close_stream(source: Any, *, suppress: bool) -> None:
             close()
     except Exception as exc:
         if not suppress:
-            raise ExecutionFailure("operator", exc) from exc
+            raise _handler_failure(exc) from exc
 
 
 def _reducer_call(handler: Callable[..., Any], *args: Any) -> Any:
     try:
         return call_hook(handler, *args)
     except Exception as exc:
-        raise ExecutionFailure("stream_reducer", exc) from exc
+        raise _handler_failure(exc, "stream_reducer") from exc
 
 
 async def cancel_tasks(

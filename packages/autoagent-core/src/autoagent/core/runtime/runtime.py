@@ -7,7 +7,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from heapq import heappop, heappush
+from heapq import heappush
 from typing import Any
 from uuid import uuid4
 
@@ -34,6 +34,7 @@ from ..executor.unit import (
 from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
+from ..suspension import _current, _SlotAccess
 from ..values import (
     EMPTY_CONTEXT,
     commit_context,
@@ -343,13 +344,7 @@ async def _drive_segments(
         while state.observation.status != "cancelling" and not (errors and fail_fast):
             if state.observation.status == "running":
                 if state.retries:
-                    now = clock()
-                    while state.retries and state.retries[0][0] <= now:
-                        _, _, key, unit = heappop(state.retries)
-                        execution = state.executions[key]
-                        execution.delayed -= 1
-                        execution.enqueue(unit)
-                        state.runnable[key] = None
+                    state.activate_due_retries(clock())
                 # An empty Map can finalize during admission and ready new nodes.
                 for _ in range(len(state.ready)):
                     if not state.ready or (errors and fail_fast):
@@ -362,8 +357,6 @@ async def _drive_segments(
                 break
 
             if state.observation.status == "pausing" and not drive.tasks:
-                if state.ready or state.executions:
-                    return "paused"
                 break
 
             if state.ready and state.observation.status == "running":
@@ -396,6 +389,13 @@ async def _drive_segments(
 
         if state.observation.status == "cancelling":
             return "cancelled"
+        pausing = state.observation.status == "pausing"
+        if (
+            pausing
+            and not (errors and fail_fast)
+            and (state.ready or state.runnable or state.retries)
+        ):
+            return "paused"
         if not errors or ir.failure_policy == "continue_running_branch":
             check_quiescence(ir, state)
         if not (errors and fail_fast):
@@ -407,7 +407,7 @@ async def _drive_segments(
                     "An unfinished node has work without a runnable or suspended segment."
                 )
             if state.suspensions:
-                return "suspended"
+                return "paused" if pausing else "suspended"
         if not errors and not state.observation.outputs:
             raise WorkflowNoOutput("No structural exit completed.")
     except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
@@ -476,79 +476,88 @@ async def _run_slot(
 ) -> None:
     options = node.definition.map
     steps = 0
-    while not execution.abandoned and state.observation.status != "cancelling":
-        segment = execute_segment(
-            node,
-            execution.inputs[unit.index] if options is not None else execution.inputs,
-            execution.context,
-            unit.budget,
-            unit.continuation,
-        )
-        unit.continuation = None
-        try:
-            output = await segment
-        except ExecutionFailure as exc:
-            exc.detach()
-            if (
-                execution.abandoned
-                or state.observation.status == "cancelling"
-                or asyncio.current_task().cancelling()
-            ):
-                return
-            delay = retry_delay(node, unit.attempt, exc)
-            if delay is None:
-                if options is not None:
-                    exc.unit_index = unit.index
-                execution.failure = exc
-                state.abandon_units(key, execution)
-                if options is not None:
-                    drive.cancel_map(key)
-                return
-            unit.attempt += 1
-            timeout = node.definition.timeout
-            unit.budget = None if timeout is None else timeout.seconds
-            if delay:
-                state.retry_order += 1
-                execution.delayed += 1
-                heappush(
-                    state.retries,
-                    (
-                        asyncio.get_running_loop().time() + delay,
-                        state.retry_order,
-                        key,
-                        unit,
-                    ),
-                )
-                drive.wake()
-            else:
-                execution.enqueue(unit)
-        else:
-            if execution.abandoned or state.observation.status == "cancelling":
-                return
-            if isinstance(output, SegmentSuspension):
-                _suspend(state, key, node, execution, unit, output)
-            else:
-                execution.remaining -= 1
-                if options is None:
-                    execution.output = output
-                    execution.inputs = UNSET
-                    execution.context = EMPTY_CONTEXT
+    access = _SlotAccess(asyncio.current_task())
+    token = _current.set(access)
+    try:
+        while not execution.abandoned and state.observation.status != "cancelling":
+            segment = execute_segment(
+                node,
+                execution.inputs[unit.index]
+                if options is not None
+                else execution.inputs,
+                execution.context,
+                unit.budget,
+                unit.continuation,
+                access,
+            )
+            unit.continuation = None
+            try:
+                output = await segment
+            except ExecutionFailure as exc:
+                exc.detach()
+                if (
+                    execution.abandoned
+                    or state.observation.status == "cancelling"
+                    or asyncio.current_task().cancelling()
+                ):
+                    return
+                delay = retry_delay(node, unit.attempt, exc)
+                if delay is None:
+                    if options is not None:
+                        exc.unit_index = unit.index
+                    execution.failure = exc
+                    state.abandon_units(key, execution)
+                    if options is not None:
+                        drive.cancel_map(key)
+                    return
+                unit.attempt += 1
+                timeout = node.definition.timeout
+                unit.budget = None if timeout is None else timeout.seconds
+                if delay:
+                    state.retry_order += 1
+                    execution.delayed += 1
+                    heappush(
+                        state.retries,
+                        (
+                            asyncio.get_running_loop().time() + delay,
+                            state.retry_order,
+                            key,
+                            unit,
+                        ),
+                    )
+                    drive.wake()
                 else:
-                    execution.outputs[unit.index] = output
-                    if options.aggregate is None:
-                        execution.inputs[unit.index] = UNSET
-            del output
-        finally:
-            del segment
+                    execution.enqueue(unit)
+            else:
+                if execution.abandoned or state.observation.status == "cancelling":
+                    return
+                if isinstance(output, SegmentSuspension):
+                    _suspend(state, key, node, execution, unit, output)
+                else:
+                    execution.remaining -= 1
+                    if options is None:
+                        execution.output = output
+                        execution.inputs = UNSET
+                        execution.context = EMPTY_CONTEXT
+                    else:
+                        execution.outputs[unit.index] = output
+                        if options.aggregate is None:
+                            execution.inputs[unit.index] = UNSET
+                del output
+            finally:
+                del segment
 
-        steps += 1
-        if steps % 64 == 0:
-            await asyncio.sleep(0)
-        if state.observation.status != "running" or execution.abandoned:
-            return
-        unit = _take_unit(node, execution)
-        if unit is None:
-            return
+            steps += 1
+            if steps % 64 == 0:
+                await asyncio.sleep(0)
+            if state.observation.status != "running" or execution.abandoned:
+                return
+            unit = _take_unit(node, execution)
+            if unit is None:
+                return
+    finally:
+        access.owner = None
+        _current.reset(token)
 
 
 def _settle_slot(

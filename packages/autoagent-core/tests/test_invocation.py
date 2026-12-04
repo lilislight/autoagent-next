@@ -455,12 +455,23 @@ async def test_cancelled_work_never_retries_a_cleanup_error(
 
 
 @pytest.mark.parametrize(
-    "do_suspend", [False, True], ids=["without-wait", "independent-wait"]
+    ("do_suspend", "pause", "lose_dependency"),
+    [
+        (False, False, True),
+        (True, False, True),
+        (True, True, True),
+        (True, True, False),
+    ],
+    ids=["no-wait", "suspended-stall", "paused-stall", "valid-pause"],
 )
 async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
-    do_suspend: bool, monkeypatch: pytest.MonkeyPatch
+    do_suspend: bool,
+    pause: bool,
+    lose_dependency: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     complete = core_runtime.dag.complete
+    entered, release = asyncio.Event(), asyncio.Event()
 
     def drop_resolution(workflow, state, key, selected):
         delta = complete(workflow, state, key, selected)
@@ -470,12 +481,16 @@ async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
             return replace(delta, ready=(), consumed_resolution_ids=())
         return delta
 
-    monkeypatch.setattr(core_runtime.dag, "complete", drop_resolution)
+    if lose_dependency:
+        monkeypatch.setattr(core_runtime.dag, "complete", drop_resolution)
 
     def fail(value: int) -> int:
         raise ValueError("earlier failure")
 
-    def wait(value: int) -> int | Suspension:
+    async def wait(value: int) -> int | Suspension:
+        if pause:
+            entered.set()
+            await release.wait()
         if do_suspend:
             return RuntimeAPI.current().suspend(request="independent", output=value)
         return value
@@ -507,9 +522,32 @@ async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
         ),
         failure_policy="continue_running_branch",
     )
-    result = await Invocation(workflow, input=1).run()
-    assert result.state.status == "failed" and result.state.suspensions == {}
-    assert [error.type for error in result.errors] == ["ValueError", "WorkflowStalled"]
+    if not lose_dependency:
+        workflow = replace(
+            workflow, edges=(*workflow.edges, Edge("wait-join", "wait", "join"))
+        )
+    invocation = Invocation(workflow, input=1)
+    if pause:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            drive = tasks.create_task(invocation.run())
+            await entered.wait()
+            control = await accept(invocation.pause(), invocation, "pausing")
+            release.set()
+        result = drive.result()
+        assert await control is result
+    else:
+        result = await invocation.run()
+    if lose_dependency:
+        assert result.state.status == "failed" and result.state.suspensions == {}
+        assert [error.type for error in result.errors] == [
+            "ValueError",
+            "WorkflowStalled",
+        ]
+    else:
+        assert result.state.status == "paused"
+        assert [error.type for error in result.errors] == ["ValueError"]
+        [key] = result.state.suspensions
+        assert (await invocation.resume({key: 3})).outputs == {"join": None}
 
 
 async def test_map_slot_defect_during_sibling_failure_reaches_pause(
@@ -566,3 +604,65 @@ async def test_eager_map_failure_stops_admitting_units() -> None:
         event_loop.set_task_factory(factory)
     assert inputs == [1] and result.state.status == "failed"
     assert [error.message for error in result.errors] == ["first unit failed"]
+
+
+async def test_cancel_overrides_pause_during_fail_fast_cleanup() -> None:
+    entered, cleaning, release = (asyncio.Event() for _ in range(3))
+    events = []
+
+    async def peer(value: int) -> int:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("closing")
+            cleaning.set()
+            await release.wait()
+            events.append("closed")
+        return value
+
+    async def fail(value: int) -> int:
+        await entered.wait()
+        raise ValueError("original failure")
+
+    invocation = Invocation(
+        Workflow(
+            "fail-fast-cleanup",
+            (
+                Node("start", Operator("echo", identity)),
+                Node("bad", Operator("bad", fail)),
+                Node("peer", Operator("peer", peer)),
+            ),
+            (Edge("bad", "start", "bad"), Edge("peer", "start", "peer")),
+        ),
+        input=1,
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        try:
+            await cleaning.wait()
+            assert invocation.result.state.status == "running"
+            pause = await accept(invocation.pause(), invocation, "pausing")
+            cancel = await accept(invocation.cancel(), invocation, "cancelling")
+        finally:
+            release.set()
+    result = drive.result()
+    assert result is await cancel is await pause
+    assert result.state.status == "cancelled"
+    assert [error.message for error in result.errors] == ["original failure"]
+    assert events == ["closing", "closed"]
+
+
+async def test_unexpected_map_segment_cancellation_settles_the_drive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unexpectedly_cancelled(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(core_runtime, "execute_segment", unexpectedly_cancelled)
+    invocation = Invocation(single(identity, map=Map(1)), input=[1])
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError, match="Execution segment was cancelled"):
+            await invocation.run()
+    assert invocation.result.state.status == "failed"
+    assert invocation.result.errors == () and invocation.result.outputs == {}

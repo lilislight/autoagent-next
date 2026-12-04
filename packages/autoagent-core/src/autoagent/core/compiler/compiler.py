@@ -300,7 +300,14 @@ def _operator(
         if chunk is not None:
             chunks.append(chunk)
 
-    if chunks and results:
+    if (
+        chunks
+        and results
+        and (
+            explicit is None
+            or any(_strip(annotation) not in (_MISSING, Any) for annotation in results)
+        )
+    ):
         raise ContractError(
             "A streaming operator must finish with a streaming handler."
         )
@@ -339,7 +346,9 @@ def _infer_contract(annotations: list[Any], label: str) -> ValueContract:
         )
     contract = ValueContract(annotations[0])
     if any(annotation != contract.annotation for annotation in annotations[1:]):
-        raise ContractError(f"{label} annotations require a common explicit contract.")
+        raise ContractError(
+            f"{label} annotations must agree. Reuse a shared type alias or supply a common explicit contract."
+        )
     return contract
 
 

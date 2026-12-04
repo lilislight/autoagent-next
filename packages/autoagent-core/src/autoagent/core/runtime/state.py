@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from heapq import heapify
+from heapq import heapify, heappop
 from typing import Any, Literal
 
 from ..compiler.ir import WorkflowIR
@@ -124,6 +124,14 @@ class RuntimeState:
         self.exit_ids = frozenset(workflow.exit_node_ids)
         self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
+
+    def activate_due_retries(self, now: float) -> None:
+        while self.retries and self.retries[0][0] <= now:
+            _, _, key, unit = heappop(self.retries)
+            execution = self.executions[key]
+            execution.delayed -= 1
+            execution.enqueue(unit)
+            self.runnable[key] = None
 
     def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
         return {

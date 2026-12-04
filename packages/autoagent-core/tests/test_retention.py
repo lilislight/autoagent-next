@@ -17,6 +17,7 @@ from autoagent.core import (
     Node,
     Operator,
     OutputBindingContext,
+    RetryPolicy,
     Stream,
     StreamContext,
     Workflow,
@@ -368,3 +369,63 @@ async def test_map_releases_each_input_at_its_last_consumer(
     assert result.state.status == "completed", result.errors
     assert result.outputs["work"] == [1, 1]
     assert refs[0]() is None
+
+
+async def test_retried_map_releases_aggregate_inputs_and_outputs_before_its_peer() -> (
+    None
+):
+    committed, release = asyncio.Event(), asyncio.Event()
+    references = []
+    attempts = 0
+
+    def identity(value: int) -> int:
+        return value
+
+    def mapped(ctx: InputMappingContext) -> list[Payload]:
+        return [Payload(content="x" * 100_000)]
+
+    def work(value: Payload) -> Payload:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ValueError("retry")
+        return Payload(content="y" * 100_000)
+
+    def aggregate(ctx: AggregationContext) -> int:
+        references.extend(weakref.ref(item) for item in (*ctx.inputs, *ctx.outputs))
+        return 1
+
+    def published(ctx: OutputBindingContext) -> None:
+        committed.set()
+
+    async def peer(value: int) -> int:
+        await release.wait()
+        return value
+
+    workflow = Workflow(
+        "retry-retention",
+        (
+            Node("start", Operator("source", identity)),
+            Node(
+                "map",
+                Operator("work", work),
+                map=Map(1, aggregate),
+                input_mapping=mapped,
+                output_binding=published,
+                retry=RetryPolicy(2, backoff_seconds=0.002),
+            ),
+            Node("peer", Operator("peer", peer)),
+        ),
+        (Edge("map", "start", "map"), Edge("peer", "start", "peer")),
+    )
+    invocation = Invocation(workflow, input=7)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        try:
+            await committed.wait()
+            assert invocation.result.outputs == {"map": 1}
+            assert attempts == 2 and not drive.done()
+            assert len(references) == 2 and all(ref() is None for ref in references)
+        finally:
+            release.set()
+    assert drive.result().outputs == {"map": 1, "peer": 7}
