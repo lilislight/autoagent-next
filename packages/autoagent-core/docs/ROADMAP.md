@@ -1,168 +1,97 @@
-# AutoAgent Core Roadmap
+# AutoAgent Core — 开发路线图
 
-## Purpose and maintenance
+## 1. 定位与维护
 
-This document is the canonical long-term development roadmap for AutoAgent Core on the `core` branch. Read it before starting a new Core design discussion or implementation phase. Phase numbers describe development milestones only; they are not production concepts, API names, or functional test categories.
+Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 Workflow 执行内核。完整当前契约见 [DESIGN.md](DESIGN.md)，设计原因见 [DECISIONS.md](DECISIONS.md)，本文件只描述里程碑目标、顺序、进度和验收依据。
 
-Update this document when a design decision or milestone is explicitly agreed upon, not for every discussion or speculative implementation idea. Keep completed milestones and their original purpose visible. Detailed designs may be recorded separately when needed. README describes currently available behavior, while this roadmap describes intended development.
+仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-## Core boundary
+本次核对远程 `core` 基线 `0cee21b3eed3ec9486a7b801ea1506b5f1f5f120`。源码仍处于 `a9591bf` 的 Phase 3.1 实现；负责人提及的最新修复尚未出现在该远程基线中，无法验证其交付情况。以下测试和 Benchmark 数字来自已提交报告，本次未重新运行。
 
-Core is an independent, AI-agnostic, controllable, observable and recoverable workflow execution kernel. It defines workflow execution semantics and owns the execution state of an individual invocation. It must not depend on Agent, Host, Server, storage backends, or distributed infrastructure.
+## 2. 里程碑总览
 
-Core should enable local and remote execution with the same semantics, without knowing which worker, transport, database or deployment environment is used. Prefer independent invocation execution and cross-worker workflow calls before distributed node scheduling.
-
-Keep the implementation simple: one consistent execution path, synchronous hooks, direct synchronous operator calls and awaited asynchronous operator calls. Avoid unnecessary copies, repeated validation, speculative abstractions and costs for features that do not yet exist. Business values must have safe and correct serialization and deserialization semantics; normal execution need not encode or decode records unnecessarily. Release references when no actual consumer needs them.
-
-## Milestones
-
-| Phase | Name | Status |
+| Phase | 名称 | 状态 |
 | --- | --- | --- |
-| 1 | Basic execution kernel | Complete |
-| 2 | Invocation Control | Complete (accepted baseline `18567ff`) |
-| 3 | Runtime API & Interaction | Design in progress |
-| 3.1 | Suspend & Resumable Execution | Implemented and verified |
-| 4 | Event & State Recovery | Planned |
-| 5 | Execution Extensibility | Planned |
+| 1 | Basic Execution Kernel | 已验收（与 Phase 2 形成最终基础基线） |
+| 2 | Invocation Control | 已验收：18567ff |
+| 3 | Runtime API & Interaction | 进行中 |
+| 3.1 | Suspend & Resumable Execution | 已实现并有初始验证报告，修复/验收中 |
+| 3 后续 | Inter-invocation Interaction（具体子阶段待定） | 待设计 |
+| 4 | Event & State Recovery | 规划中 |
+| 5 | Execution Extensibility | 规划中 |
 
-### Phase 1 — Basic execution kernel
+## 3. Phase 1 — 基础执行内核
 
-**Goal:** Define, compile and correctly execute one workflow invocation in memory.
+目标：定义、编译并正确执行一个内存 Workflow Invocation。
 
-- Workflow, Node, Edge, Operator, Compiler and WorkflowIR.
-- DAG, Route, Join, reducible nested Loop.
-- Map, Stream, Retry, Timeout and synchronous hooks.
-- Contract, Values, Context, data isolation, serialization and deserialization.
-- Invocation state, scheduling, execution and consumer-based data retention.
-- Unified asyncio task dispatch, with no dedicated Inline execution or self-cancellation compatibility mechanism.
+范围：Workflow、Node、Edge、Operator、Compiler/IR；DAG、Route、Join、合法可约 Loop；Map、Stream、Retry、Timeout、同步 Hooks；Context、ValueContract、所有权和实际消费者驻存；统一 asyncio 执行路径及 FailurePolicy。
 
-Status: substantially complete at baseline `5452688d8c6a39b6d8bb517945c682e3574f2d86`. The implementation report records 85 passing tests. This is not an assertion that all bugs have been eliminated.
+历史：初步完成基线 `5452688d8c6a39b6d8bb517945c682e3574f2d86`。后续完善共享 Header 循环、统一执行路径、Typed DTO 数据处理、三种失败策略，最终与 Phase 2 一起在 `18567ffd8d5e88ac9a8f6870ee826eb17cef3da7` 验收。早期报告中的测试数量和 API 反映当时状态，不是当前测试结果。
 
-The failure policy follow-up adds terminal failed and cancelled node occurrences and defines how invocations settle after a node fails. A failed loop settles its current iteration before propagating failure across its boundary. Context binding and edge evaluation remain separate publication steps.
+资料：[基础报告](reports/REPORT.md) · [Phase 1.1](reports/REPORT-PHASE1.1.md) · [整合](reports/REPORT-CONSOLIDATION.md) · [数据处理](reports/REPORT-DATA-PROCESSING.md) · [失败策略](reports/REPORT-FAILURE-POLICY.md)。
 
-### Phase 2 — Invocation Control
+## 4. Phase 2 — Invocation Control
 
-**Goal:** Make a single invocation independently observable and controllable while it executes.
+目标：单个 Invocation 独立可控制与可观察，明确控制边界和执行状态/资源生命周期。
 
-#### Agreed execution model
+范围：独立 Invocation、构造输入、owning event loop、单一 caller drive、严格 Control Matrix、Pause/Cancel、FailurePolicy 交互、Native cancellation、累计终态 outputs/errors 及清理。
 
-- Invocation is the independent public execution entity. Runtime is an internal execution mechanism, not a public multi-invocation manager. An Invocation has a stable identity (caller-supplied or generated) and owns its own execution state.
-- The initial public control surface is `run()`, `pause()`, `cancel()` and the lightweight read-only `status` property. Resume is another call to `run()`, not a separate operation.
-- The caller drives the invocation. Run returns at a stable boundary; no Core-owned invocation-level background task, global registry, submit API, thread management or worker routing. One owning event loop and one active drive per invocation. External managers can implement submit, result retention and cross-thread/process/remote dispatch.
-- Lifecycle states: created, running, pausing, paused, cancelling, completed, failed, cancelled. Waiting is deferred to Phase 3. No settling or failing state. Fail-fast cleanup does not require a public intermediate failure state.
-- Pause and cancel wait for their actual outcome. Pause stops new Node admission and lets running Node Occurrences finish their normal execution and publication (including Map, Stream, Retry and aggregation). Pause granularity is the entire Node Occurrence; finer boundaries are deferred.
-- Keep resumable execution state across pause boundaries. Release unnecessary live tasks and terminal execution state; the caller owns the returned result. Status remains O(1) and does not materialize a full state snapshot.
-- Node Occurrence adds failed and cancelled; waiting is deferred to Phase 3. Preserve the edge-resolution approach and existing data retention mechanisms. No generic internal transition validation framework.
-- Use one shared cancellation/cleanup implementation for explicit cancellation and cancellation of the driving asyncio task. Preserve native asyncio cancellation propagation at the task boundary.
+已验收基线：`18567ffd8d5e88ac9a8f6870ee826eb17cef3da7`。最终报告记录 full/isolated 各 308 tests、lint/format/build 通过，最后一次修复相对 `6fc98c0` 的 30 项 quick benchmark 中位耗时变化 +0.34%。验收不等于无后续 Bug。
 
-#### Failure policy and control
+历史变化：Phase 2 的 status-only API、Node 级 Pause、空 paused outputs/errors 与终态对象结果规则已由 Phase 3.1 替代；其余有效业务语义保留，不能因新功能而退化。
 
-Workflow failure modes are `fail_fast` (default), `continue_running_node`, and `continue_running_branch`. Failure is a final Node failure confirmed by Runtime (not an attempt that can still retry). Do not confuse failed, cancelled and normally skipped work.
+资料：[阶段需求](requirements/PHASE2.md) · [实现与验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
 
-Control must not change the semantics of the failure policy or invent a resumable boundary when no legal work remains. If a failure is confirmed while processing an accepted pause:
+## 5. Phase 3 — Runtime API & Interaction
 
-| Failure mode | Remaining work | Boundary |
-| --- | --- | --- |
-| fail_fast | Cancel unfinished work according to the policy | failed |
-| continue_running_node | Finish already-running nodes; do not dispatch more | failed |
-| continue_running_branch | Finish already-running nodes, propagate failed dependencies, retain healthy eligible work without dispatching it | paused only if legal resumable work remains; otherwise failed |
+目标：通过普通 Operator 的 Runtime API 提供最小可组合内核原语，建立 Invocation 的显式外部交互与协作基础，而非复用 V2 专用 System Command 执行体系。
 
-A normal completion with no work left returns completed rather than paused. For continue_running_branch, an eligible continuation, not merely the presence or absence of a completed exit, determines whether pause is meaningful. Join depending on a failed path fails without executing its Operator. An affected Loop Scope finishes healthy work in its current iteration but cannot start another iteration or switch to a sibling Loop via the failed boundary. Propagate failure to enclosing scopes; independent scopes may continue.
+### Phase 3.1 — Suspend & Resumable Execution
 
-Failure policy governs remaining work, not control admission. Do not introduce a distinct failure-handling or cleanup lifecycle phase, or reject controls merely because a Node has failed. A running Invocation remains controllable, including when healthy branches continue after failure. Pause cannot create a resumable boundary if the policy leaves no legal continuation. Cancel may stop unfinished work and must preserve already committed completed and failed Node outcomes. A paused Invocation with retained failure information can be cancelled directly. Resolve competing events in actual execution order according to these principles and the control matrix; verify with behavioral tests rather than a separate failure/control matrix.
+目标：完整的内存可恢复 Segment 执行、外部批量 Resume、安全暂停和统一观测。
 
-#### Strict control admission
+范围：
+- Attempt 内显式 Suspension 与命名 Continuation、RuntimeAPI、逻辑状态与物理执行资源分离。
+- Segment 级 Pause、批量原子 Resume、自然 suspended、严格 Control Matrix。
+- Map、Retry、Timeout、Stream、FailurePolicy 与挂起/恢复统一集成。
+- RuntimeState、InvocationState、InvocationResult、累计成果、终态释放、最小必要驻存。
 
-Only three admission outcomes: Accept (begin a legal operation), Reject (raise a control error without mutating execution), Override (replace an in-progress control operation). No Merge or No-op behavior. The matrix applies regardless of previously recorded Node failures.
+状态：源码基线 `a9591bf098008b38d8131f0909581364de863769` 实现主体完成。[初始验证报告](reports/REPORT-RESUMABLE-EXECUTION.md) 记录 full/isolated 各 329 tests、lint/format/build/queue example 通过，30 项 benchmark 相对 Phase 2 中位耗时增加 +13.28%。此为实现方报告，不等同于负责人正式验收。
 
-| Current status | run | pause | cancel |
-| --- | --- | --- | --- |
-| created | Accept | Reject | Accept |
-| running | Reject | Accept | Accept |
-| pausing | Reject | Reject | Override |
-| paused | Accept | Reject | Accept |
-| cancelling | Reject | Reject | Reject |
-| completed | Reject | Reject | Reject |
-| failed | Reject | Reject | Reject |
-| cancelled | Reject | Reject | Reject |
+验收工作：综合审查 R1–R8 与补充审查 S1–S6 的有效事项（后者覆盖被撤回的旧建议）。包括 Timeout/错误归类、数据驻存、调度结算、普通执行性能、Compiler 过严限制及语义/行为测试保留。未确认风险需通过证据关闭；不要求为消除审查项而改变已确认设计。最新修复及追加 Review 尚待远程核对和最终验收。
 
-Status can always be read. Duplicate controls and controls against terminal invocations raise `InvocationControlError`. Cancel may override an active pause, whose caller receives the actual boundary status.
+资料：[阶段需求](requirements/PHASE3.1.md) · [实现报告](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [语义保护补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
 
-Evaluate admission and failure confirmation in the owning execution environment's serialized order, rather than network send time. Strict Core admission is independent of remote request delivery. Request deduplication, idempotency keys, retrying lost acknowledgements, ordering/fencing and result storage belong to external management/transport. Do not implement these in Core now.
+### Phase 3 后续 — Invocation 交互（待设计）
 
-#### Result and ownership
+方向：在 Phase 3.1 可靠基线上讨论 Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、外部执行/解析与跨 Invocation 协作。具体 API、身份/所有权关系、调用边界及子阶段编号待负责人确认。
 
-- Results describe stable boundaries. Terminal results contain committed structural exit outputs in declaration order and all genuine confirmed errors in execution order. Paused results carry only the boundary status and identity, while the invocation retains outputs and errors for terminal delivery.
-- The first drive fixes the owning event loop for subsequent drives and controls, including while paused. A created invocation can be cancelled directly.
-- Accepted cancellation preserves committed outputs and recorded errors. Cancelling a control waiter leaves its accepted operation active. Native drive cancellation propagates after shared cleanup.
-- Core defects close execution, publish the failed lifecycle state and propagate to the driver and accepted controls. A genuine scheduler stall is recorded alongside earlier failures. A normal run with no successful exit and no earlier error reports `WorkflowNoOutput`.
+不默认把 Signal、Mailbox、Timer、Select 或旧 V2 System Command 带进 Core；外部系统可根据 request 提交 Resume。先确认具体需求，再确定是否新增 Core 原语。
 
-**Acceptance:** Phase 2 is complete at `18567ffd8d5e88ac9a8f6870ee826eb17cef3da7`, which also establishes the accepted Phase 1 + 2 baseline. The final review addressed Map worker failure propagation, early release of abandoned dependencies, discarded Map results during cancellation, and prevention of retry after cancellation. `LoopControlError` is an invocation-level scheduling error outside node failure policy. The [implementation and verification report](REPORT-INVOCATION-CONTROL.md) records 308 passing tests (both full and isolated suites), successful lint/format/build checks, and a +0.34% median change across 30 quick benchmark cases for the final fix relative to `6fc98c0`. These are reported verification results, not a guarantee of defect-free execution. The existing public API, execution semantics and module boundaries are the baseline for Phase 3; future bug fixes remain permitted.
+## 6. Phase 4 — Event & State Recovery（规划中）
 
-Waiting and durable suspension are deferred to Phases 3 and 4.
+目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
-### Phase 3 — Runtime API & Interaction
+待共同设计：
+- Runtime Event / User Event；State Operation 或其他状态迁移表示及有序提交。
+- 执行时间、调度等待、诊断及 trace 所需信息。
+- Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
+- Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
 
-**Goal:** Extend the single-invocation execution kernel with explicit Runtime capabilities and a minimal interaction boundary with external systems. Prefer Runtime primitives available to ordinary Operators over V2 special System Command Nodes or a separate inline command framework.
+Core 定义执行/恢复语义，外部提供持久存储和历史管理。不依赖任意 Python Coroutine/Task 恢复。事件和状态表示的关系、具体粒度、重放/恢复协议未确认；不直接继承 V2 实现。
 
-#### Phase 3.1 — Suspend & Resumable Execution
+## 7. Phase 5 — Execution Extensibility（规划中）
 
-**Goal:** Complete the in-memory resumable execution foundation in one implementation milestone.
+目标：扩展执行能力而不变成应用或基础设施平台。
 
-The agreed functional requirements are in [PHASE3.1.md](../../PHASE3.1.md). They supersede the affected Phase 2 contracts, while the Phase 2 section above remains the historical accepted baseline.
+方向：动态 Operator resolution/binding、静态 SubWorkflow 编译展开、必要且有实际需求的最小远程执行扩展。优先 Invocation 级跨 Worker Workflow 调用，节点级分布式调度属于更后续的考虑，不承诺在 Core 内实现。
 
-- Explicitly declared Operator entry and named continuations, context-scoped Runtime API, returned suspension control result carrying request, segment output and continuation target. Attempt-level repeated suspension without retained execution stacks.
-- Atomic batch Resume to the next stable boundary, single active drive, strict control admission and immediate logical lifecycle updates. Add suspended; retain pausing/cancelling. No standalone response operation.
-- Upgrade Pause to the execution-segment boundary. Preserve legitimate pending work, with explicit pause taking precedence over natural suspension.
-- Integrate Map, Retry, Timeout, Stream and Failure Policy. Suspended attempts release concurrency slots; Retry starts at entry; Timeout accumulates execution-segment time; Backoff measures elapsed interval; final streaming continuation supported.
-- Internal RuntimeState, public read-only InvocationState and unified InvocationResult observation/control returns. Cumulative committed exit outputs and confirmed errors persist through all boundaries. Terminal Invocation retains its final result, not execution state.
-- Minimal necessary residency, no live tasks at safe boundaries, no unnecessary history or payload copies. Establish the foundation for future durable load/unload, not actual persistence.
+## 8. 下一步
 
-The [verification report](REPORT-RESUMABLE-EXECUTION.md) records the implementation and measurements against the accepted Phase 2 baseline. Full and isolated suites each passed 329 tests.
+1. 获取 Coding Agent 的最新修复提交与报告，按两份 Review 验证 Phase 3.1 剩余问题及新设计语义约束。
+2. 负责人确认验收后，更新 Phase 3.1 状态与基线；如 R1 等待对齐语义正式确认，同步 DESIGN、必要 DECISIONS 及活动需求。
+3. 在已验收的可恢复执行模型上继续 Phase 3 后续交互设计。
 
-#### Remaining Phase 3 interaction design
+Benchmark 历史目录整理为独立后续文档维护任务，本次不迁移或重跑历史脚本/结果。
 
-Design inter-invocation calls (Spawn, AwaitHandle, AwaitWorkflow, CheckStatus) and external interaction contracts after Phase 3.1. Exact APIs, ownership relationships, routing and subsequent subphase boundaries remain undecided.
-
-Core owns its own suspension/resumption and control semantics; external components resolve, locate and execute other workflows. External message matching, mailbox, signal delivery, timer/condition monitoring and automatic responses can be built around suspension and Resume. Do not carry V2 Signal, Timer, Select or System Command mechanisms into Core by default; any additional Core primitive requires concrete justification and a separate design decision.
-
-### Phase 4 — Event & State Recovery
-
-**Goal:** Make execution observable and reconstructable at explicit, correct state boundaries.
-
-Design the following together:
-
-- Runtime Event and User Event.
-- State Operation / state transitions and their ordering.
-- Execution timing, trace and diagnostic information.
-- Checkpoint, Replay, Recovery and Fork.
-- State Load / Unload and residency semantics.
-
-Define recovery and fork boundaries, ordered state changes, serialization, external side effects, handling of incomplete work, workflow definition compatibility and data retention. Do not assume arbitrary Python tasks or coroutines can be restored. Core provides state and recovery semantics; external modules provide durable storage and history management.
-
-The relationship between Runtime Event and State Operation, the exact checkpoint representation and recovery protocols remain design questions. Consider their implications during Phases 2 and 3 without implementing this entire phase prematurely.
-
-### Phase 5 — Execution Extensibility
-
-**Goal:** Extend workflow execution without turning Core into an application or infrastructure platform.
-
-- Dynamic Operator resolution / binding.
-- Static SubWorkflow compilation and expansion.
-- Minimal remote execution extension capability, if justified by concrete requirements.
-
-Prioritize invocation-level remote workflow calls over distributing individual nodes of a single invocation. Distributed node scheduling is a later consideration, not a commitment to implement it inside Core.
-
-## Explicitly outside Core
-
-- Workflow registration, discovery, version management and catalog.
-- Managing a collection of invocations, workers, deployment and distributed routing.
-- Database, event storage, network transport and HTTP/RPC servers.
-- LLM, tools, messages, providers and Agent-specific workflows (Agent SDK).
-- Sessions, conversations, user management, permissions and Docker infrastructure.
-- Product-level interfaces, Harness and trace visualization.
-
-Core may carry stable identities or references needed for execution and restoration without owning registration, version selection or infrastructure. Other SDK boundaries, including Host and Harness, remain open until concrete needs justify them.
-
-## Next discussion
-
-Review the Phase 3.1 verification results and continue Phase 3 interaction design on the resumable execution model. Record further decisions after agreement.
+[归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

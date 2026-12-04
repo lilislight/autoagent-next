@@ -29,16 +29,19 @@
 
 Use the following layout where applicable; do not create unused files or directories merely to match it.
 
-| Path (relative to package root) | Purpose |
-| --- | --- |
-| `AGENTS.md` | Package-specific development rules |
-| `README.md` | Minimal package introduction; no continuous maintenance during current development |
-| `docs/DESIGN.md` | Current agreed architecture and functional semantics |
-| `docs/DECISIONS.md` | Important decisions, rationale, and rejected or superseded alternatives |
-| `docs/ROADMAP.md` | Development phases, progress, and acceptance status |
-| `docs/requirements/` | Phase requirements and functional contracts |
-| `docs/reviews/` | Review findings, corrections, and follow-up requirements |
-| `docs/reports/` | Implementation, test, verification, and benchmark analysis reports |
+| Path (relative to package root) | Purpose | When and how to maintain |
+| --- | --- | --- |
+| `AGENTS.md` | Package-specific development rules | Update only when authorized rules change |
+| `README.md` | Minimal package introduction | No routine maintenance during current development |
+| `docs/DESIGN.md` | Current agreed architecture and functional semantics, organized by function rather than phase | Update affected sections when a design is approved, before implementation; replace superseded semantics |
+| `docs/DECISIONS.md` | Significant design decisions, rationale, alternatives and consequences | Append important approved decisions; mark superseded entries instead of deleting history |
+| `docs/ROADMAP.md` | Development sequence, phase goals, progress and acceptance | Update when plans or verified milestone status change; link supporting documents rather than duplicating them |
+| `docs/requirements/` | Incremental requirements and acceptance criteria for a development phase | Create when work is agreed; revise active requirements only for approved clarifications or changes |
+| `docs/reviews/` | Review findings, corrections and follow-up requirements | Create or supplement when reviewing work; explicitly identify superseded recommendations |
+| `docs/reports/` | Implementation, test, verification and benchmark analysis reports | Record actual work and evidence after implementation or verification |
+| `benchmarks/` | Reproducible workloads and raw measurements | Archive formal evaluations per Section 6 |
+
+**Maintenance principles**: DESIGN is the current approved target, not a copy of the implementation; ROADMAP records delivery/acceptance, not functional contracts; DECISIONS records why, not a second design specification. When a significant design is agreed, update DESIGN, add a decision if warranted, and issue the incremental requirement before implementation. Preserve historical requirements, reviews, reports and benchmark evidence; do not rewrite them just to match a later design. Mark unresolved proposals and actual implementation deviations explicitly. Do not invent missing historical rationale or treat an unapproved review suggestion as a decision.
 
 **Agent permissions**
 
