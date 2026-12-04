@@ -20,7 +20,8 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 | --- | --- | --- |
 | 1 | Basic execution kernel | Complete |
 | 2 | Invocation Control | Complete (accepted baseline `18567ff`) |
-| 3 | System Command & Interaction | Design in progress |
+| 3 | Runtime API & Interaction | Design in progress |
+| 3.1 | Suspend & Resumable Execution | Requirements agreed; implementation pending |
 | 4 | Event & State Recovery | Planned |
 | 5 | Execution Extensibility | Planned |
 
@@ -100,18 +101,30 @@ Evaluate admission and failure confirmation in the owning execution environment'
 
 Waiting and durable suspension are deferred to Phases 3 and 4.
 
-### Phase 3 — System Command & Interaction
+### Phase 3 — Runtime API & Interaction
 
-**Goal:** Allow a workflow to interact with other invocations and external systems through explicit execution semantics.
+**Goal:** Extend the single-invocation execution kernel with explicit Runtime capabilities and a minimal interaction boundary with external systems. Prefer Runtime primitives available to ordinary Operators over V2 special System Command Nodes or a separate inline command framework.
 
-- WaitExternal and external responses.
-- Spawn, AwaitHandle, AwaitWorkflow and CheckStatus.
-- Signal endpoints, mailbox, SendSignal and ReceiveSignal.
-- Timer and Select (multi-condition waiting).
+#### Phase 3.1 — Suspend & Resumable Execution
 
-Design Core's interaction boundary with the external execution environment so local and remote workflow calls can use consistent semantics. Core defines its own invocation's control and waiting behavior; external components resolve, locate and execute other workflows. Final command contracts, ownership relationships and routing interfaces are not yet decided.
+**Goal:** Complete the in-memory resumable execution foundation in one implementation milestone.
 
-Phases 2 and 3 should be designed together where their lifecycle semantics interact, but may be implemented in sequence.
+The agreed functional requirements are in [PHASE3.1.md](../../PHASE3.1.md). They supersede the affected Phase 2 contracts, while the Phase 2 section above remains the historical accepted baseline.
+
+- Explicitly declared Operator entry and named continuations, context-scoped Runtime API, returned suspension control result carrying request, segment output and continuation target. Attempt-level repeated suspension without retained execution stacks.
+- Atomic batch Resume to the next stable boundary, single active drive, strict control admission and immediate logical lifecycle updates. Add suspended; retain pausing/cancelling. No standalone response operation.
+- Upgrade Pause to the execution-segment boundary. Preserve legitimate pending work, with explicit pause taking precedence over natural suspension.
+- Integrate Map, Retry, Timeout, Stream and Failure Policy. Suspended attempts release concurrency slots; Retry starts at entry; Timeout accumulates execution-segment time; Backoff measures elapsed interval; final streaming continuation supported.
+- Internal RuntimeState, public read-only InvocationState and unified InvocationResult observation/control returns. Cumulative committed exit outputs and confirmed errors persist through all boundaries. Terminal Invocation retains its final result, not execution state.
+- Minimal necessary residency, no live tasks at safe boundaries, no unnecessary history or payload copies. Establish the foundation for future durable load/unload, not actual persistence.
+
+Status: requirements agreed; implementation and verification pending. Baseline: `c68593dd4f417a8d4809659f4200af120fbc0f6a`.
+
+#### Remaining Phase 3 interaction design
+
+Design inter-invocation calls (Spawn, AwaitHandle, AwaitWorkflow, CheckStatus) and external interaction contracts after Phase 3.1. Exact APIs, ownership relationships, routing and subsequent subphase boundaries remain undecided.
+
+Core owns its own suspension/resumption and control semantics; external components resolve, locate and execute other workflows. External message matching, mailbox, signal delivery, timer/condition monitoring and automatic responses can be built around suspension and Resume. Do not carry V2 Signal, Timer, Select or System Command mechanisms into Core by default; any additional Core primitive requires concrete justification and a separate design decision.
 
 ### Phase 4 — Event & State Recovery
 
@@ -152,4 +165,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Phase 3 design is now in progress. Start at the Invocation Control boundary: define the distinction between Operator and System Command, waiting and resumption semantics, and interaction with the external execution environment. Then settle inter-invocation calls, signals and timers/select. The listed capabilities are design scope, not approved concrete APIs or implementation contracts. Record new decisions only after agreement.
+Implement and verify Phase 3.1 against [PHASE3.1.md](../../PHASE3.1.md) before closing this milestone. Then continue Phase 3 interaction design, building on the agreed resumable execution model. Do not treat remaining candidate capabilities as approved APIs. Record further decisions only after agreement.
