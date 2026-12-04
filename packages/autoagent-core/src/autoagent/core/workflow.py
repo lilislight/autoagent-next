@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, MutableMapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from .operator import Operator
 
 InvocationContext = Mapping[str, Any]
+FailurePolicy = Literal["fail_fast", "continue_running_node", "continue_running_branch"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,3 +140,4 @@ class Workflow:
     id: str
     nodes: tuple[Node, ...]
     edges: tuple[Edge, ...]
+    failure_policy: FailurePolicy = "fail_fast"

@@ -8,6 +8,7 @@ from autoagent.core import (
     ConditionContext,
     ContractError,
     Edge,
+    FailurePolicy,
     InputMappingContext,
     Node,
     Operator,
@@ -17,6 +18,9 @@ from autoagent.core import (
     WorkflowCompileError,
     WorkflowCompiler,
 )
+from autoagent.core.runtime import runtime as runtime_module
+from autoagent.core.runtime.state import InvocationState, Occurrence, OccurrenceStatus
+from autoagent.core.scheduler.models import OccurrencePlan
 
 
 def identity(value: int) -> int:
@@ -29,6 +33,229 @@ def increment(value: int) -> int:
 
 def choose_never(ctx: ConditionContext) -> bool:
     return False
+
+
+def test_workflow_compiler_rejects_unknown_failure_policy() -> None:
+    nodes = (Node("run", Operator("identity", identity)),)
+    assert (
+        WorkflowCompiler().compile(Workflow("default", nodes, ())).failure_policy
+        == "fail_fast"
+    )
+    invalid = Workflow("invalid", nodes, (), failure_policy="continue")
+    with pytest.raises(WorkflowCompileError) as caught:
+        WorkflowCompiler().compile(invalid)
+    assert caught.value.code == "FAILURE_POLICY_INVALID"
+
+
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+async def test_failure_policy_controls_running_peer_and_its_successor(
+    policy: FailurePolicy,
+) -> None:
+    started = asyncio.Event()
+    failure_seen = asyncio.Event()
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+    events = []
+
+    async def peer(value: int) -> int:
+        started.set()
+        try:
+            await release.wait()
+            events.append("peer-returned")
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            await asyncio.sleep(0)
+            events.append("peer-cleaned")
+        return value
+
+    async def fail_after_peer_starts(value: int) -> int:
+        await started.wait()
+        return value
+
+    def publish(ctx: OutputBindingContext) -> None:
+        ctx.context["published"] = ctx.output
+
+    def reject(ctx: ConditionContext) -> bool:
+        failure_seen.set()
+        raise ValueError("route evaluation failed")
+
+    def peer_binding(ctx: OutputBindingContext) -> None:
+        assert ctx.context["published"] == 7
+        events.append("peer-committed")
+
+    def tail(value: int) -> int:
+        events.append("successor")
+        return value
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "peer-after-failure",
+        (
+            Node("start", op),
+            Node(
+                "failing",
+                Operator("failing", fail_after_peer_starts),
+                output_binding=publish,
+            ),
+            Node("peer", Operator("peer", peer), output_binding=peer_binding),
+            Node("failed-tail", Operator("tail", tail)),
+            Node("peer-tail", Operator("tail", tail)),
+        ),
+        (
+            Edge("fail", "start", "failing"),
+            Edge("peer", "start", "peer"),
+            Edge("failed-tail", "failing", "failed-tail", reject),
+            Edge("peer-tail", "peer", "peer-tail"),
+        ),
+        failure_policy=policy,
+    )
+    ir = WorkflowCompiler().compile(workflow)
+    assert ir.failure_policy == policy
+    async with asyncio.timeout(2):
+        async with asyncio.TaskGroup() as tasks:
+            run = tasks.create_task(Runtime().run(ir, input=7))
+            await failure_seen.wait()
+            if policy == "fail_fast":
+                await cancelled.wait()
+            else:
+                release.set()
+    result = run.result()
+    assert result.status == "failed"
+    assert result.output is None
+    assert (result.error.node_id, result.error.phase) == ("failing", "condition")
+    if policy == "fail_fast":
+        assert events == ["peer-cleaned"]
+    else:
+        assert events == ["peer-returned", "peer-cleaned", "peer-committed"] + (
+            ["successor"] if policy == "continue_running_branch" else []
+        )
+
+
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+async def test_completion_batch_respects_commit_order_and_terminal_occurrences(
+    policy: FailurePolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed: dict[str, Occurrence] = {}
+    returned = []
+    committed = []
+
+    class ObservedState(InvocationState):
+        def _add(self, plan: OccurrencePlan, status: OccurrenceStatus) -> None:
+            super()._add(plan, status)
+            observed[plan.node_id] = self.occurrences[plan.id]
+
+    monkeypatch.setattr(runtime_module, "InvocationState", ObservedState)
+
+    def succeed(value: int) -> int:
+        returned.append("success")
+        return value
+
+    def fail_first(value: int) -> int:
+        raise ValueError("first")
+
+    def fail_second(value: int) -> int:
+        raise TypeError("second")
+
+    def bind(ctx: OutputBindingContext) -> None:
+        committed.append(ctx.output)
+
+    success = Operator("success", succeed)
+    workflow = Workflow(
+        "completion-batch",
+        (
+            Node("start", Operator("identity", identity)),
+            Node("first-success", success, output_binding=bind),
+            Node("first-failure", Operator("fail-first", fail_first)),
+            Node("second-failure", Operator("fail-second", fail_second)),
+            Node("last-success", success, output_binding=bind),
+            Node("newly-ready", success),
+        ),
+        (
+            Edge("early", "start", "first-success"),
+            Edge("fail-first", "start", "first-failure"),
+            Edge("fail-second", "start", "second-failure"),
+            Edge("late", "start", "last-success"),
+            Edge("ready", "first-success", "newly-ready"),
+        ),
+        failure_policy=policy,
+    )
+    result = await Runtime().run(workflow, input=1)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.message) == ("first-failure", "first")
+    assert observed["start"].status == observed["first-success"].status == "completed"
+    assert observed["first-failure"].status == "failed"
+    assert observed["second-failure"].status == (
+        "cancelled" if policy == "fail_fast" else "failed"
+    )
+    assert observed["last-success"].status == (
+        "cancelled" if policy == "fail_fast" else "completed"
+    )
+    assert observed["newly-ready"].status == (
+        "completed" if policy == "continue_running_branch" else "cancelled"
+    )
+    assert len(returned) == (3 if policy == "continue_running_branch" else 2)
+    assert committed == ([1] if policy == "fail_fast" else [1, 1])
+
+
+async def test_failed_input_mapping_blocks_its_route_and_control_join() -> None:
+    visited = []
+
+    def fail_mapping(ctx: InputMappingContext) -> int:
+        raise ValueError("mapping failed")
+
+    def forbidden(value: int) -> int:
+        visited.append("blocked operator")
+        raise AssertionError("Operator depends on a failed input")
+
+    def forbidden_condition(ctx: ConditionContext) -> bool:
+        visited.append("blocked condition")
+        raise AssertionError("Failed output cannot be routed")
+
+    def join() -> int:
+        visited.append("blocked join")
+        raise AssertionError("Control join depends on a failed branch")
+
+    def tail(value: int) -> int:
+        visited.append(value)
+        return value
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "failed-input-mapping",
+        (
+            Node("start", op),
+            Node(
+                "failed", Operator("forbidden", forbidden), input_mapping=fail_mapping
+            ),
+            Node("skipped", Operator("forbidden", forbidden)),
+            Node("healthy", op),
+            Node("join", Operator("join", join)),
+            Node("blocked", Operator("forbidden", forbidden)),
+            Node("tail", Operator("tail", tail)),
+        ),
+        (
+            Edge("fail", "start", "failed"),
+            Edge("skip", "start", "skipped", choose_never),
+            Edge("healthy", "start", "healthy"),
+            Edge("failed-join", "failed", "join", forbidden_condition),
+            Edge("skipped-join", "skipped", "join"),
+            Edge("healthy-join", "healthy", "join"),
+            Edge("blocked", "join", "blocked"),
+            Edge("tail", "healthy", "tail"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    async with asyncio.timeout(2):
+        result = await Runtime().run(workflow, input=1)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.phase) == ("failed", "input_mapping")
+    assert visited == [1]
 
 
 @pytest.mark.parametrize("selected", [True, False])

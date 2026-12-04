@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from ..compiler.ir import WorkflowIR
 from .models import (
     Activation,
     EdgeResolution,
+    FailureDelta,
     OccurrenceKey,
     OccurrencePlan,
     SchedulerDelta,
@@ -54,6 +56,21 @@ def complete(
     return _propagate(workflow, state, initial, (), ())
 
 
+def fail(
+    workflow: WorkflowIR, state: InvocationState, occurrence_id: OccurrenceKey
+) -> SchedulerDelta:
+    return _propagate(
+        workflow, state, deque(_failed_outgoing(workflow, occurrence_id[0])), (), ()
+    )
+
+
+def _failed_outgoing(workflow: WorkflowIR, node_id: str) -> Iterator[EdgeResolution]:
+    return (
+        EdgeResolution(edge.id, edge.target, (), None, failed=True)
+        for edge in workflow.outgoing(node_id)
+    )
+
+
 def _propagate(
     workflow: WorkflowIR,
     state: InvocationState,
@@ -64,15 +81,42 @@ def _propagate(
     resolved = {}
     ready = list(initial_ready)
     skipped = list(initial_skipped)
+    failed: list[OccurrencePlan] | None = None
+    failed_inputs: dict[str, int] | None = None
     consumed = []
     added: Counter[str] = Counter()
     while pending:
         resolution = pending.popleft()
-        resolved[resolution.id] = resolution
         target = resolution.target_node_id
+        if failed_inputs is not None or state.dag_failed_inputs:
+            if failed_inputs is None:
+                failed_inputs = {}
+            remaining = failed_inputs.get(
+                target, state.dag_failed_inputs.get(target, 0)
+            )
+            if remaining:
+                failed_inputs[target] = remaining - 1
+                continue
+        resolved[resolution.id] = resolution
         edges = workflow.incoming(target)
         added[target] += 1
-        if added[target] + state.dag_inputs[target] != len(edges):
+        arrived = added[target] + state.dag_inputs[target]
+        if resolution.failed:
+            if failed is None:
+                failed = []
+            failed.append(OccurrencePlan(target))
+            if arrived < len(edges):
+                if failed_inputs is None:
+                    failed_inputs = {}
+                failed_inputs[target] = len(edges) - arrived
+            consumed.extend(
+                key
+                for edge in edges
+                if (key := (edge.id, ())) in resolved or key in state.resolutions
+            )
+            pending.extend(_failed_outgoing(workflow, target))
+            continue
+        if arrived != len(edges):
             continue
         keys = tuple((edge.id, ()) for edge in edges)
         values = tuple(resolved.get(key) or state.resolutions[key] for key in keys)
@@ -85,9 +129,18 @@ def _propagate(
                 EdgeResolution(edge.id, edge.target, (), None)
                 for edge in workflow.outgoing(target)
             )
+    failure = (
+        FailureDelta(
+            failed=tuple(failed or ()),
+            dag_failed_inputs=tuple(failed_inputs.items()) if failed_inputs else (),
+        )
+        if failed or failed_inputs
+        else None
+    )
     return SchedulerDelta(
         resolutions=tuple(resolved.values()),
         consumed_resolution_ids=tuple(consumed),
         ready=tuple(ready),
         skipped=tuple(skipped),
+        failure=failure,
     )

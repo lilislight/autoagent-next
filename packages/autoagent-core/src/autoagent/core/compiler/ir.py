@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from ..contract import OperatorContract, ValueContract
-from ..workflow import Edge, Node
+from ..workflow import Edge, FailurePolicy, Node
 
 StreamKind = Literal["sync", "async"]
 EdgeIR = Edge
@@ -52,6 +52,7 @@ class WorkflowIR:
     entry_node_ids: tuple[str, ...]
     exit_node_ids: tuple[str, ...]
     loop_regions: tuple[LoopRegionIR, ...] = ()
+    failure_policy: FailurePolicy = "fail_fast"
     _nodes: Mapping[str, NodeIR] = field(init=False, repr=False, compare=False)
     _edges: Mapping[str, EdgeIR] = field(init=False, repr=False, compare=False)
     _incoming: Mapping[str, tuple[EdgeIR, ...]] = field(

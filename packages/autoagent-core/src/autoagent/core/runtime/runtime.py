@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import uuid4
@@ -82,22 +82,33 @@ class Runtime:
         )
         completions: asyncio.Queue[asyncio.Task[Any]] = asyncio.Queue()
         running: dict[asyncio.Task[Any], OccurrenceKey] = {}
+        failure: ErrorInfo | None = None
+        fail_fast = ir.failure_policy == "fail_fast"
+        continue_branch = ir.failure_policy == "continue_running_branch"
         node_id = None
         try:
-            while state.ready or running:
+            while (state.ready or running) and (failure is None or not fail_fast):
                 while state.ready:
                     key = state.ready.popleft()
                     node_id = key[0]
                     node = ir.node(node_id)
-                    task = asyncio.create_task(
-                        execute_node(
-                            node,
-                            *_prepare_node(ir, node, state.occurrences[key], state),
+                    try:
+                        task = asyncio.create_task(
+                            execute_node(
+                                node,
+                                *_prepare_node(ir, node, state.occurrences[key], state),
+                            )
                         )
-                    )
+                    except ExecutionFailure as exc:
+                        failure = _node_failed(
+                            ir, state, key, exc, failure, running.values()
+                        )
+                        if not continue_branch:
+                            break
+                        continue
                     running[task] = key
                     task.add_done_callback(completions.put_nowait)
-                if not running:
+                if not running or (failure is not None and fail_fast):
                     break
 
                 task = await completions.get()
@@ -105,22 +116,36 @@ class Runtime:
                     key = running.pop(task)
                     node_id = key[0]
                     node = ir.node(node_id)
+                    output = None
                     try:
                         output = task.result()
+                        selected = _finalize(node, output, ir, state)
+                    except ExecutionFailure as exc:
+                        failure = _node_failed(
+                            ir, state, key, exc, failure, running.values()
+                        )
+                    else:
+                        delta = (
+                            scheduler.complete(ir, state, key, selected)
+                            if failure is None or continue_branch
+                            else None
+                        )
+                        state.complete(
+                            state.occurrences[key],
+                            output,
+                            delta,
+                            record_exit=failure is None,
+                        )
                     finally:
-                        del task
-                    selected = _finalize(node, output, ir, state)
-                    state.complete(
-                        state.occurrences[key],
-                        output,
-                        scheduler.complete(ir, state, key, selected),
-                    )
-                    del output
-                    if completions.empty():
+                        del task, output
+                    if (failure is not None and fail_fast) or completions.empty():
                         break
                     task = completions.get_nowait()
 
-            _check_quiescence(state)
+            if failure is None or continue_branch:
+                _check_quiescence(state)
+            if failure is not None:
+                return _failed_result(ir, invocation_id, failure)
             if not state.exit_outputs:
                 raise WorkflowNoOutput("No structural exit completed.")
             if len(ir.exit_node_ids) == 1:
@@ -133,23 +158,57 @@ class Runtime:
                 }
             return InvocationResult(invocation_id, "completed", result)
         except (
-            ExecutionFailure,
             LoopControlError,
             WorkflowNoOutput,
             WorkflowStalled,
         ) as exc:
-            info = _failure_info(exc, node_id)
-            _logger.debug(
-                "Workflow %s invocation %s failed in %s: %s",
-                ir.workflow_id,
-                invocation_id,
-                info.phase,
-                info.message,
-            )
-            return InvocationResult(invocation_id, "failed", error=info)
+            return _failed_result(ir, invocation_id, _failure_info(exc, node_id))
         finally:
-            del state
-            await cancel_tasks(running)
+            try:
+                state.cancel_ready()
+                for key in running.values():
+                    state.cancel(state.occurrences[key])
+            finally:
+                del state
+                await cancel_tasks(running)
+
+
+def _node_failed(
+    workflow: WorkflowIR,
+    state: InvocationState,
+    key: OccurrenceKey,
+    error: ExecutionFailure,
+    first_failure: ErrorInfo | None,
+    running: Iterable[OccurrenceKey],
+) -> ErrorInfo:
+    if first_failure is None:
+        failure = _failure_info(error, key[0])
+    else:
+        error.detach()
+        failure = first_failure
+    if workflow.failure_policy == "continue_running_branch":
+        scheduler = loop if state.uses_loops else dag
+        state.fail(state.occurrences[key], scheduler.fail(workflow, state, key))
+        if first_failure is None:
+            state.exit_outputs.clear()
+    else:
+        state.fail(state.occurrences[key], None)
+        if first_failure is None:
+            state.stop_scheduling(running)
+    return failure
+
+
+def _failed_result(
+    workflow: WorkflowIR, invocation_id: str, failure: ErrorInfo
+) -> InvocationResult:
+    _logger.debug(
+        "Workflow %s invocation %s failed in %s: %s",
+        workflow.workflow_id,
+        invocation_id,
+        failure.phase,
+        failure.message,
+    )
+    return InvocationResult(invocation_id, "failed", error=failure)
 
 
 def _entry(workflow: WorkflowIR, entry: str | None) -> str:
@@ -213,10 +272,16 @@ def _prepare_node(
 def _check_quiescence(state: InvocationState) -> None:
     # Skipped occurrences and unselected edge records may remain after loop
     # revival. An activation still owns a consumer and has work to deliver.
-    if any(item.selected for item in state.resolutions.values()):
-        raise WorkflowStalled("A selected edge is still waiting for other inputs.")
-    if state.activated_scopes or any(
-        item.selected for item in state.boundaries.values()
+    if (
+        state.dag_failed_inputs
+        or state.loop_failed_entries
+        or any(item.selected or item.failed for item in state.resolutions.values())
+    ):
+        raise WorkflowStalled("An edge dependency is still waiting for other inputs.")
+    if (
+        state.activated_scopes
+        or state.failed_scopes
+        or any(item.selected for item in state.boundaries.values())
     ):
         raise WorkflowStalled(
             "A loop scope settled with unresolved boundary dependencies."

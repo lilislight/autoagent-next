@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from collections import Counter, deque
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..compiler.ir import EdgeIR, LoopRegionIR, WorkflowIR
 from ..errors import LoopControlError
 from .models import (
     Activation,
+    BoundaryKey,
     EdgeResolution,
     ExecutionScope,
+    FailureDelta,
     LoopBoundaryResolution,
     LoopIteration,
     OccurrenceKey,
@@ -46,6 +49,25 @@ def complete(
     return planner.delta()
 
 
+def fail(
+    workflow: WorkflowIR, state: InvocationState, occurrence_id: OccurrenceKey
+) -> SchedulerDelta:
+    planner = _LoopPlanner(workflow, state, terminal_occurrence_id=occurrence_id)
+    planner.resolve_failure(occurrence_id)
+    planner.propagate()
+    return planner.delta()
+
+
+@dataclass(slots=True)
+class _FailureEdits:
+    plans: list[OccurrencePlan] = field(default_factory=list)
+    nodes: set[OccurrenceKey] = field(default_factory=set)
+    scopes: set[ExecutionScope] = field(default_factory=set)
+    discarded_boundaries: list[BoundaryKey] = field(default_factory=list)
+    pending: set[OccurrenceKey] = field(default_factory=set)
+    entries: dict[OccurrenceKey, frozenset[str]] = field(default_factory=dict)
+
+
 class _LoopPlanner:
     """Mutable transition-local projection; only its immutable delta is emitted."""
 
@@ -69,11 +91,13 @@ class _LoopPlanner:
         self.ready: list[OccurrencePlan] = []
         self.skipped: list[OccurrencePlan] = []
         self.revived: list[OccurrencePlan] = []
+        self.failure: _FailureEdits | None = None
         self.targets: deque[tuple[str, ExecutionScope]] = deque()
         self.new_inputs: Counter[OccurrenceKey] = Counter()
         self.planned_active: Counter[ExecutionScope] = Counter()
 
     def delta(self) -> SchedulerDelta:
+        edits = self.failure
         return SchedulerDelta(
             resolutions=tuple(self.new_resolutions),
             boundary_resolutions=tuple(self.new_boundaries),
@@ -82,7 +106,22 @@ class _LoopPlanner:
             ready=tuple(self.ready),
             skipped=tuple(self.skipped),
             revived=tuple(self.revived),
+            failure=(
+                FailureDelta(
+                    failed=tuple(edits.plans),
+                    failed_scopes=tuple(edits.scopes),
+                    discarded_boundary_ids=tuple(edits.discarded_boundaries),
+                    loop_failed_entries=tuple(edits.entries.items()),
+                )
+                if edits is not None
+                else None
+            ),
         )
+
+    def _failure_edits(self) -> _FailureEdits:
+        if self.failure is None:
+            self.failure = _FailureEdits()
+        return self.failure
 
     def plan_ready(
         self,
@@ -198,13 +237,40 @@ class _LoopPlanner:
         edge: EdgeIR,
         source_scope: ExecutionScope,
         activation: Activation | None,
+        *,
+        failed: bool = False,
     ) -> None:
         loop_scope = self._boundary_scope(edge, source_scope)
         if loop_scope:
-            self._add_boundary(edge, loop_scope, activation)
+            if failed:
+                self._mark_failed_scope(loop_scope)
+            else:
+                self._add_boundary(edge, loop_scope, activation)
             return
         target_scope = _target_scope(self.workflow, edge, source_scope)
-        self._add_resolution(edge, target_scope, activation)
+        self._add_resolution(edge, target_scope, activation, failed=failed)
+
+    def resolve_failure(self, occurrence_id: OccurrenceKey) -> None:
+        node_id, scope = occurrence_id
+        self._failure_edits().nodes.add(occurrence_id)
+        if scope:
+            self._mark_failed_scope(scope)
+        for edge in self.workflow.outgoing(node_id):
+            self._resolve_edge(edge, scope, None, failed=True)
+
+    def _mark_failed_scope(self, scope: ExecutionScope) -> None:
+        if scope in self.state.failed_scopes:
+            return
+        edits = self._failure_edits()
+        if scope in edits.scopes:
+            return
+        edits.scopes.add(scope)
+        region = self.workflow.loop(scope[-1].loop_region_id)
+        for edge_id in (region.back_edge_id, *region.exit_edge_ids):
+            key = (region.id, scope, edge_id)
+            self.boundaries.pop(key, None)
+            if key in self.state.boundaries:
+                edits.discarded_boundaries.append(key)
 
     def _add_boundary(
         self,
@@ -212,6 +278,10 @@ class _LoopPlanner:
         loop_scope: ExecutionScope,
         activation: Activation | None,
     ) -> None:
+        if loop_scope in self.state.failed_scopes or (
+            self.failure is not None and loop_scope in self.failure.scopes
+        ):
+            return
         item = LoopBoundaryResolution(
             loop_scope[-1].loop_region_id,
             loop_scope,
@@ -233,20 +303,53 @@ class _LoopPlanner:
         edge: EdgeIR,
         target_scope: ExecutionScope,
         activation: Activation | None,
+        *,
+        failed: bool = False,
     ) -> None:
-        item = EdgeResolution(edge.id, edge.target, target_scope, activation)
+        target = (edge.target, target_scope)
+        edits = self.failure
+        if edits is not None or self.state.loop_failed_entries:
+            remaining = (
+                edits.entries[target]
+                if edits is not None and target in edits.entries
+                else self.state.loop_failed_entries.get(target)
+            )
+            if remaining is not None:
+                self._failure_edits().entries[target] = remaining - {edge.id}
+                return
+        if (
+            edits is not None
+            or self.state.failed_loop_roots
+            or self.state.failed_scopes
+        ) and self._is_failed(target):
+            return
+        if failed and edge.id not in self._expected_incoming(*target):
+            return
+        item = EdgeResolution(edge.id, edge.target, target_scope, activation, failed)
         existing = self.resolutions.get(item.id)
         if existing is not None:
-            if existing != item:
+            if existing == item or (existing.failed and not item.selected):
+                return
+            if not (failed and not existing.selected):
                 raise LoopControlError(
                     "LOOP_CONTROL_CONFLICT",
                     f"Edge Resolution {item.id!r} resolved twice.",
                 )
-            return
+        else:
+            self.new_inputs[target] += 1
         self.resolutions[item.id] = item
         self.new_resolutions.append(item)
-        self.new_inputs[edge.target, target_scope] += 1
-        self.targets.append((edge.target, target_scope))
+        if failed:
+            self._failure_edits().pending.add(target)
+        self.targets.append(target)
+
+    def _is_failed(self, key: OccurrenceKey) -> bool:
+        if (self.failure is not None and key in self.failure.nodes) or (
+            not key[1] and key[0] in self.state.failed_loop_roots
+        ):
+            return True
+        known = self.state.occurrences.get(key)
+        return known is not None and known.status == "failed"
 
     def _skip_outgoing(self, node_id: str, scope: ExecutionScope) -> None:
         for edge in self.workflow.outgoing(node_id):
@@ -267,6 +370,41 @@ class _LoopPlanner:
         if not scope and node_id in self.state.completed_root_nodes:
             return False
         occurrence_id = (node_id, scope)
+        edits = self.failure
+        if edits is not None and occurrence_id in edits.pending:
+            edits.pending.remove(occurrence_id)
+            if occurrence_id in self.known_occurrences:
+                existing = self.known_occurrences[occurrence_id]
+                skipped = (
+                    existing.status == "skipped"
+                    if existing is not None
+                    else any(plan.id == occurrence_id for plan in self.skipped)
+                )
+                if not skipped:
+                    raise LoopControlError(
+                        "LOOP_CONTROL_CONFLICT",
+                        f"Occurrence {occurrence_id!r} received a failure after activation.",
+                    )
+            expected = self._expected_incoming(node_id, scope)
+            arrived = tuple(
+                (edge_id, scope)
+                for edge_id in expected
+                if (edge_id, scope) in self.resolutions
+            )
+            if (
+                scope
+                and len(arrived) < len(expected)
+                and self.workflow.header_loops(node_id)
+            ):
+                # A failed entry can close the scope before another entry
+                # predecessor completes. Discard that predecessor's late result.
+                edits.entries[occurrence_id] = frozenset(expected).difference(
+                    edge_id for edge_id, _ in arrived
+                )
+            self._consume_resolutions(occurrence_id, arrived)
+            edits.plans.append(OccurrencePlan(node_id, scope))
+            self.resolve_failure(occurrence_id)
+            return True
         if not self.workflow.header_loops(node_id):
             arrived = (
                 self.state.loop_inputs[occurrence_id] + self.new_inputs[occurrence_id]
@@ -291,28 +429,48 @@ class _LoopPlanner:
                 self.plan_ready(node_id, scope, resolution_ids)
             else:
                 self.plan_skipped(node_id, scope)
-        for edge_id in expected:
-            key = (edge_id, scope)
+        self._consume_resolutions(occurrence_id, resolution_ids)
+        return True
+
+    def _consume_resolutions(
+        self, occurrence_id: OccurrenceKey, resolution_ids: tuple[ResolutionKey, ...]
+    ) -> None:
+        for key in resolution_ids:
             self.resolutions.pop(key, None)
             self.consumed_resolutions.append(key)
-        self.new_inputs[occurrence_id] -= len(expected)
-        return True
+        self.new_inputs[occurrence_id] -= len(resolution_ids)
 
     def _finalize_boundaries(self) -> bool:
         progressed = False
-        groups = sorted(
-            {
-                (item.loop_region_id, item.loop_scope)
-                for item in self.boundaries.values()
-            },
+        groups = {
+            (item.loop_region_id, item.loop_scope) for item in self.boundaries.values()
+        }
+        if self.state.failed_scopes:
+            groups.update(
+                (scope[-1].loop_region_id, scope) for scope in self.state.failed_scopes
+            )
+        if self.failure is not None:
+            groups.update(
+                (scope[-1].loop_region_id, scope) for scope in self.failure.scopes
+            )
+        ordered_groups = sorted(
+            groups,
             key=lambda value: (len(value[1]), value[0]),
             reverse=True,
         )
-        for region_id, loop_scope in groups:
+        for region_id, loop_scope in ordered_groups:
             if loop_scope in self.closed_boundaries:
                 continue
             region = self.workflow.loop(region_id)
             if self._scope_has_active_work(loop_scope):
+                continue
+            if loop_scope in self.state.failed_scopes or (
+                self.failure is not None and loop_scope in self.failure.scopes
+            ):
+                self._finalize_failed_scope(region, loop_scope)
+                progressed = True
+                if self.targets:
+                    return True
                 continue
             dormant = (
                 loop_scope not in self.state.activated_scopes
@@ -342,6 +500,29 @@ class _LoopPlanner:
                     # that target before publishing any other skipped exits.
                     return True
         return progressed
+
+    def _finalize_failed_scope(
+        self, region: LoopRegionIR, loop_scope: ExecutionScope
+    ) -> None:
+        parent_scope = loop_scope[:-1]
+        self.closed_boundaries.append(loop_scope)
+        siblings = self._siblings(region)
+        family = region.node_ids.union(*(sibling.node_ids for sibling in siblings))
+        # Shared-header alternatives cannot be entered after the family fails.
+        # Settle their outbound dependencies along with the failed body's exits.
+        for sibling in siblings:
+            dormant = (*parent_scope, LoopIteration(sibling.id, 1))
+            if dormant not in self.closed_boundaries:
+                self._mark_failed_scope(dormant)
+                self.closed_boundaries.append(dormant)
+        for edge_id in dict.fromkeys(
+            edge_id
+            for member in (region, *siblings)
+            for edge_id in member.exit_edge_ids
+        ):
+            edge = self.workflow.edge(edge_id)
+            if edge.target not in family:
+                self._resolve_edge(edge, parent_scope, None, failed=True)
 
     def _has_open_sibling(self, region: LoopRegionIR, scope: ExecutionScope) -> bool:
         siblings = {other.id for other in self._siblings(region)}

@@ -14,6 +14,7 @@ from autoagent.core import (
     Map,
     Node,
     Operator,
+    OutputBindingContext,
     Runtime,
     Stream,
     StreamContext,
@@ -81,6 +82,67 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_failed_join_releases_buffered_payload_before_the_last_input_arrives() -> (
+    None
+):
+    published = asyncio.Event()
+    refs = []
+    visited = []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 1_000_000}
+
+    def remember(ctx: OutputBindingContext) -> None:
+        refs.append(weakref.ref(ctx.output))
+        published.set()
+
+    async def fail(value: int) -> int:
+        await published.wait()
+        assert refs[0]() is not None
+        raise ValueError("dependency failed")
+
+    async def arrive_late(value: int) -> int:
+        await published.wait()
+        while refs[0]() is not None:
+            await asyncio.sleep(0)
+        visited.append("late")
+        return value
+
+    def mapping(ctx: InputMappingContext) -> int:
+        visited.append("join")
+        return 0
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "failed-join-retention",
+        (
+            Node("start", op),
+            Node("produce", Operator("produce", produce), output_binding=remember),
+            Node("bad", Operator("fail", fail)),
+            Node("late", Operator("late", arrive_late)),
+            Node("join", op, input_mapping=mapping),
+        ),
+        (
+            Edge("produce", "start", "produce"),
+            Edge("fail", "start", "bad"),
+            Edge("late", "start", "late"),
+            Edge("payload", "produce", "join"),
+            Edge("failed", "bad", "join"),
+            Edge("last", "late", "join"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    async with asyncio.timeout(2):
+        result = await Runtime().run(workflow, input=0)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.message) == ("bad", "dependency failed")
+    assert visited == ["late"]
+    assert refs[0]() is None
 
 
 def single(operator: Operator, **options: Any) -> Workflow:

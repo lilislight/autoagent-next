@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -21,7 +21,9 @@ from ..scheduler.models import (
     SchedulerDelta,
 )
 
-OccurrenceStatus = Literal["ready", "running", "completed", "skipped"]
+OccurrenceStatus = Literal[
+    "ready", "running", "completed", "skipped", "failed", "cancelled"
+]
 
 
 @dataclass(slots=True)
@@ -50,13 +52,17 @@ class InvocationState:
         self.ready: deque[OccurrenceKey] = deque()
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
         self.completed_root_nodes: set[str] = set()
+        self.failed_loop_roots: set[str] = set()
         self.resolutions: dict[ResolutionKey, EdgeResolution] = {}
         self.dag_inputs: Counter[str] = Counter()
+        self.dag_failed_inputs: dict[str, int] = {}
         self.loop_inputs: Counter[OccurrenceKey] = Counter()
+        self.loop_failed_entries: dict[OccurrenceKey, frozenset[str]] = {}
         self.boundaries: dict[BoundaryKey, LoopBoundaryResolution] = {}
         self.by_scope: dict[ExecutionScope, set[OccurrenceKey]] = defaultdict(set)
         self.active_by_scope: Counter[ExecutionScope] = Counter()
         self.activated_scopes: set[ExecutionScope] = set()
+        self.failed_scopes: set[ExecutionScope] = set()
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_outputs: dict[str, Any] = {}
@@ -78,26 +84,78 @@ class InvocationState:
         occurrence.activations = ()
 
     def complete(
-        self, occurrence: Occurrence, output: Any, delta: SchedulerDelta
+        self,
+        occurrence: Occurrence,
+        output: Any,
+        delta: SchedulerDelta | None,
+        *,
+        record_exit: bool = True,
     ) -> None:
         occurrence.status = "completed"
-        for length in range(1, len(occurrence.scope) + 1):
-            scope = occurrence.scope[:length]
-            self.active_by_scope[scope] -= 1
-            if not self.active_by_scope[scope]:
-                del self.active_by_scope[scope]
-        if occurrence.node_id in self.exit_ids:
-            self.exit_outputs[occurrence.node_id] = output
-        self.outputs[occurrence.id] = output
-        self.apply(delta)
-        if occurrence.id not in self.consumers:
-            self.outputs.pop(occurrence.id, None)
-        if not occurrence.scope:
-            del self.occurrences[occurrence.id]
-            if self.uses_loops:
-                # Keep the identity for duplicate loop resolutions after the
-                # completed root occurrence no longer owns any scheduling state.
+        if occurrence.scope:
+            self._leave_scope(occurrence.scope)
+        key = occurrence.id
+        if delta is not None:
+            if record_exit and occurrence.node_id in self.exit_ids:
+                self.exit_outputs[occurrence.node_id] = output
+            self.outputs[key] = output
+            self.apply(delta)
+            if key not in self.consumers:
+                self.outputs.pop(key, None)
+        if delta is None or not occurrence.scope:
+            del self.occurrences[key]
+            if self.uses_loops and delta is not None:
+                # Retain the identity for duplicate resolutions after retirement.
                 self.completed_root_nodes.add(occurrence.node_id)
+
+    def fail(self, occurrence: Occurrence, delta: SchedulerDelta | None) -> None:
+        self.consume_inputs(occurrence)
+        occurrence.status = "failed"
+        self._leave_scope(occurrence.scope)
+        if delta is None:
+            del self.occurrences[occurrence.id]
+        else:
+            self.apply(delta)
+            self._retire_failed_root(occurrence.id)
+
+    def cancel(self, occurrence: Occurrence) -> None:
+        self.consume_inputs(occurrence)
+        occurrence.status = "cancelled"
+        self._leave_scope(occurrence.scope)
+        del self.occurrences[occurrence.id]
+
+    def cancel_ready(self) -> None:
+        while self.ready:
+            self.cancel(self.occurrences[self.ready.popleft()])
+
+    def stop_scheduling(self, running: Iterable[OccurrenceKey]) -> None:
+        self.cancel_ready()
+        self.occurrences = {key: self.occurrences[key] for key in running}
+        self.by_scope.clear()
+        self.activated_scopes.clear()
+        self.completed_root_nodes.clear()
+        self.input = UNSET
+        self.resolutions.clear()
+        self.boundaries.clear()
+        self.dag_inputs.clear()
+        self.loop_inputs.clear()
+        self.consumers.clear()
+        self.outputs.clear()
+        self.exit_outputs.clear()
+
+    def _leave_scope(self, scope: ExecutionScope) -> None:
+        for length in range(1, len(scope) + 1):
+            parent = scope[:length]
+            self.active_by_scope[parent] -= 1
+            if not self.active_by_scope[parent]:
+                del self.active_by_scope[parent]
+
+    def _retire_failed_root(self, key: OccurrenceKey) -> None:
+        node_id, scope = key
+        if not scope:
+            del self.occurrences[key]
+            if self.uses_loops:
+                self.failed_loop_roots.add(node_id)
 
     def apply(self, delta: SchedulerDelta) -> None:
         # Resolutions transfer ownership to ready occurrences before releasing
@@ -112,18 +170,42 @@ class InvocationState:
                 self.loop_inputs[item.target_node_id, item.target_scope] += 1
             if old is not None:
                 self._release(old.activation)
+        failure = delta.failure
+        if failure is not None:
+            self.failed_scopes.update(failure.failed_scopes)
+            for key in failure.discarded_boundary_ids:
+                self._release(self.boundaries.pop(key).activation)
+            for target, remaining in failure.dag_failed_inputs:
+                if remaining:
+                    self.dag_failed_inputs[target] = remaining
+                else:
+                    self.dag_failed_inputs.pop(target, None)
+            for key, remaining_edges in failure.loop_failed_entries:
+                if remaining_edges:
+                    self.loop_failed_entries[key] = remaining_edges
+                else:
+                    self.loop_failed_entries.pop(key, None)
         for item in delta.boundary_resolutions:
-            self._retain(item.activation)
-            self.boundaries[item.id] = item
+            if item.loop_scope not in self.failed_scopes:
+                self._retain(item.activation)
+                self.boundaries[item.id] = item
         if self.uses_loops:
             for plan in delta.skipped:
                 self._add(plan, "skipped")
         for plan in (*delta.ready, *delta.revived):
             self._add(plan, "ready")
+        if failure is not None:
+            for plan in failure.failed:
+                self._add(plan, "failed")
+                self._retire_failed_root(plan.id)
         for key in dict.fromkeys(delta.consumed_resolution_ids):
             self._discard_resolution(key)
         if delta.closed_boundaries:
             closed = set(delta.closed_boundaries)
+            for key in tuple(self.loop_failed_entries):
+                scope = key[1]
+                if any(scope[:length] in closed for length in range(1, len(scope))):
+                    del self.loop_failed_entries[key]
             for key, item in tuple(self.boundaries.items()):
                 if item.loop_scope in closed:
                     del self.boundaries[key]
@@ -159,6 +241,7 @@ class InvocationState:
 
     def _discard_scope(self, scope: ExecutionScope) -> None:
         self.activated_scopes.discard(scope)
+        self.failed_scopes.discard(scope)
         for key in self.by_scope.pop(scope, ()):
             occurrence = self.occurrences.pop(key)
             for activation in occurrence.activations:

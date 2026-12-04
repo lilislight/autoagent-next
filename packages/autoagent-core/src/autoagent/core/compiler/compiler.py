@@ -54,6 +54,15 @@ class WorkflowCompiler:
 
     def compile(self, workflow: Workflow) -> WorkflowIR:
         _identifier(workflow.id, "Workflow")
+        if workflow.failure_policy not in (
+            "fail_fast",
+            "continue_running_node",
+            "continue_running_branch",
+        ):
+            raise WorkflowCompileError(
+                f"Unknown Workflow failure policy {workflow.failure_policy!r}.",
+                code="FAILURE_POLICY_INVALID",
+            )
         nodes = tuple(workflow.nodes)
         edges = tuple(workflow.edges)
         node_ids: dict[str, None] = {}
@@ -215,7 +224,13 @@ class WorkflowCompiler:
                     ) from exc
 
         return WorkflowIR(
-            workflow.id, tuple(compiled.values()), edges, entries, exits, loops
+            workflow.id,
+            tuple(compiled.values()),
+            edges,
+            entries,
+            exits,
+            loops,
+            failure_policy=workflow.failure_policy,
         )
 
 

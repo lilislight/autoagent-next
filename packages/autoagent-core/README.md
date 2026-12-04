@@ -34,6 +34,18 @@ assert result.output == 42
 - A stream reducer owns its state for one attempt. `initial()` must return fresh state each time it runs, including on retry. `add()` can update that state in place or return replacement state. Core validates and captures each chunk and the final result. Intermediate state can use lists, dictionaries, `TypedDict` values or data-only Pydantic models, and Core passes it directly between reducer callbacks. Use an explicit `ValueContract` if that state needs to be encoded.
 - A single structural exit returns its output directly. Multiple structural exits return a dictionary of reached outputs in declaration order. Invalid submissions raise an exception. Runtime failures return lightweight error information, and genuine scheduler stalls report `WORKFLOW_STALLED`.
 
+## Failure policy
+
+Set `Workflow.failure_policy` to one of these values. The policy applies when a node reaches a final failure, including execution and hook failures. Retry attempts remain internal to the node.
+
+| Policy | On the first final node failure |
+| --- | --- |
+| `fail_fast` (default) | Cancel ready nodes and outstanding tasks, then await their cleanup. A task whose result is still awaiting commit is cancelled at the node level. |
+| `continue_running_node` | Cancel ready nodes and let the tasks already submitted finish. Their successful hooks and node completion still run, with downstream scheduling stopped. |
+| `continue_running_branch` | Keep scheduling independent paths. A failed input fails its dependent node or Join without invoking its operator. An affected loop finishes independent work within its current iteration, then closes with failure and propagates failure through its exits. |
+
+A node completes when Runtime commits its result. Routing skips and policy cancellations have separate occurrence states. Successful Context bindings publish before edge conditions run, so their changes remain visible if a later condition fails. An invocation that fails reports the first original node failure after its policy settles. Scheduler errors preserve their own diagnostics, and external cancellation still propagates to the caller after cleanup.
+
 ## Business values and records
 
 Core supports `None`, booleans, integers, finite floats, strings, lists and string-keyed dictionaries. Contracts also support `TypedDict` (from `typing_extensions` on Python 3.12), data-only Pydantic models and their nested combinations. Union branches that share a JSON container shape require an explicit field discriminator. Pydantic supports nested tags through `Annotated` and `Field(discriminator="type")`. Callable discriminators, enums, tuples, sets, binary data, date/time objects, arbitrary Python instances and cyclic values are outside this value model. Explicit `Any` represents a JSON-compatible value. Use `JsonValue` from Core or Pydantic for JSON-valued fields in contracts that also contain DTOs. [Pydantic discriminated unions](https://pydantic.dev/docs/validation/latest/concepts/unions/#discriminated-unions)

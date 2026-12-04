@@ -29,6 +29,7 @@ class EdgeResolution:
     target_node_id: str
     target_scope: ExecutionScope
     activation: Activation | None
+    failed: bool = False
 
     @property
     def selected(self) -> bool:
@@ -67,6 +68,15 @@ class OccurrencePlan:
 
 
 @dataclass(frozen=True, slots=True)
+class FailureDelta:
+    failed: tuple[OccurrencePlan, ...] = ()
+    failed_scopes: tuple[ExecutionScope, ...] = ()
+    discarded_boundary_ids: tuple[BoundaryKey, ...] = ()
+    dag_failed_inputs: tuple[tuple[str, int], ...] = ()
+    loop_failed_entries: tuple[tuple[OccurrenceKey, frozenset[str]], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class SchedulerDelta:
     resolutions: tuple[EdgeResolution, ...] = ()
     boundary_resolutions: tuple[LoopBoundaryResolution, ...] = ()
@@ -75,3 +85,4 @@ class SchedulerDelta:
     ready: tuple[OccurrencePlan, ...] = ()
     skipped: tuple[OccurrencePlan, ...] = ()
     revived: tuple[OccurrencePlan, ...] = ()
+    failure: FailureDelta | None = None

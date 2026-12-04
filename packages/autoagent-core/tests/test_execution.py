@@ -161,6 +161,91 @@ async def test_map_failure_cancels_active_units_before_return() -> None:
     assert closed.is_set()
 
 
+async def test_failure_policy_triggers_only_when_retry_is_exhausted() -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    attempts = []
+
+    async def peer(value: int) -> int:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+        return value
+
+    async def fail(value: int) -> int:
+        await started.wait()
+        assert not cleaned.is_set()
+        attempts.append(value)
+        raise ValueError(f"attempt {len(attempts)}")
+
+    def identity(value: int) -> int:
+        return value
+
+    workflow = Workflow(
+        "exhausted-retry",
+        (
+            Node("start", Operator("identity", identity)),
+            Node("bad", Operator("fail", fail), retry=RetryPolicy(3)),
+            Node("peer", Operator("peer", peer)),
+        ),
+        (Edge("bad", "start", "bad"), Edge("peer", "start", "peer")),
+    )
+    async with asyncio.timeout(2):
+        result = await Runtime().run(workflow, input=5)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.message) == ("bad", "attempt 3")
+    assert attempts == [5, 5, 5]
+    assert cleaned.is_set()
+
+
+async def test_external_cancellation_during_failure_drain_cancels_the_remaining_task() -> (
+    None
+):
+    started = asyncio.Event()
+    failed = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def peer(value: int) -> int:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+        return value
+
+    async def fail(value: int) -> int:
+        await started.wait()
+        failed.set()
+        raise ValueError("drain")
+
+    def identity(value: int) -> int:
+        return value
+
+    workflow = Workflow(
+        "cancel-drain",
+        (
+            Node("start", Operator("identity", identity)),
+            Node("bad", Operator("fail", fail)),
+            Node("peer", Operator("peer", peer)),
+        ),
+        (Edge("bad", "start", "bad"), Edge("peer", "start", "peer")),
+        failure_policy="continue_running_node",
+    )
+    task = asyncio.create_task(Runtime().run(workflow, input=1))
+    async with asyncio.timeout(2):
+        await failed.wait()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cleaned.is_set()
+
+
 async def test_terminal_node_failure_cancels_in_flight_sibling() -> None:
     started = asyncio.Event()
     closed = asyncio.Event()
@@ -326,6 +411,77 @@ class Sum:
 
     def finish(self, ctx: StreamContext, state: int) -> int:
         return state
+
+
+async def test_map_stream_failure_cleans_units_while_independent_branch_continues() -> (
+    None
+):
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+    opened_units = []
+    cleaned_units = []
+    executed = []
+
+    async def stream(value: int) -> AsyncIterator[int]:
+        opened_units.append(value)
+        try:
+            if value == 0:
+                waiting.set()
+                yield value
+                await asyncio.Event().wait()
+            else:
+                await waiting.wait()
+                raise ValueError("stream unit failed")
+        finally:
+            await asyncio.sleep(0)
+            cleaned_units.append(value)
+            if len(cleaned_units) == 2:
+                closed.set()
+
+    def start(value: int) -> list[int]:
+        return [0, 1]
+
+    async def peer(values: list[int]) -> int:
+        await closed.wait()
+        return len(values)
+
+    def bad_tail(values: list[int]) -> int:
+        executed.append("bad-tail")
+        return len(values)
+
+    def peer_tail(value: int) -> int:
+        executed.append("peer-tail")
+        return value
+
+    workflow = Workflow(
+        "map-stream-failure",
+        (
+            Node("start", Operator("start", start)),
+            Node(
+                "mapped", Operator("stream", stream), map=Map(2), stream=Stream(Sum())
+            ),
+            Node("peer", Operator("peer", peer)),
+            Node("bad-tail", Operator("bad-tail", bad_tail)),
+            Node("peer-tail", Operator("peer-tail", peer_tail)),
+        ),
+        (
+            Edge("mapped", "start", "mapped"),
+            Edge("peer", "start", "peer"),
+            Edge("bad-tail", "mapped", "bad-tail"),
+            Edge("peer-tail", "peer", "peer-tail"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    async with asyncio.timeout(2):
+        result = await Runtime().run(workflow, input=0)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.unit_index, result.error.message) == (
+        "mapped",
+        1,
+        "stream unit failed",
+    )
+    assert sorted(opened_units) == sorted(cleaned_units) == [0, 1]
+    assert executed == ["peer-tail"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])

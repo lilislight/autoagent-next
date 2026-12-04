@@ -37,6 +37,8 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 
 Status: substantially complete at baseline `5452688d8c6a39b6d8bb517945c682e3574f2d86`. The implementation report records 85 passing tests. This is not an assertion that all bugs have been eliminated.
 
+The failure policy follow-up adds terminal failed and cancelled node occurrences and defines how invocations settle after a node fails. A failed loop settles its current iteration before propagating failure across its boundary. Context binding and edge evaluation remain separate publication steps.
+
 ### Phase 2 — Invocation Control
 
 **Goal:** Make a single invocation independently observable and controllable while it executes.
