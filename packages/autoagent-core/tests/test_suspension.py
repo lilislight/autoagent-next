@@ -1,0 +1,713 @@
+"""Operator suspension, batch responses and segment-level policy behavior."""
+
+import asyncio
+import weakref
+from collections.abc import AsyncIterator, Callable
+from typing import Any
+
+import pytest
+from pydantic import BaseModel
+
+from autoagent.core import (
+    AggregationContext,
+    ContractError,
+    Edge,
+    FailurePolicy,
+    InputMappingContext,
+    Invocation,
+    InvocationControlError,
+    Map,
+    Node,
+    Operator,
+    OperatorContract,
+    OutputBindingContext,
+    RetryPolicy,
+    RuntimeAPI,
+    Stream,
+    StreamContext,
+    Suspension,
+    TimeoutPolicy,
+    UnitTimeoutError,
+    ValueContract,
+    Workflow,
+    WorkflowCompileError,
+    WorkflowCompiler,
+)
+
+
+def echo(value: int) -> int:
+    return value
+
+
+def ask(value: int) -> Suspension:
+    return RuntimeAPI.current().suspend(request={"value": value}, output=value)
+
+
+def add(value: int, reply: int) -> int:
+    return value + reply
+
+
+def single(
+    entry: Callable[..., Any], finish: Callable[..., Any] = add, **options: Any
+) -> Workflow:
+    return Workflow(
+        "single",
+        (
+            Node(
+                "exit",
+                Operator("work", entry, continuations={"finish": finish}),
+                **options,
+            ),
+        ),
+        (),
+    )
+
+
+async def wait_until(predicate: Callable[[], bool]) -> None:
+    while not predicate():
+        await asyncio.sleep(0)
+
+
+class Payload(BaseModel):
+    values: list[int]
+
+
+async def test_repeated_suspension_releases_stack_and_consumes_typed_values() -> None:
+    local_references = []
+    effects = []
+    retained_api = []
+    supplied = Payload(values=[6])
+
+    async def entry(value: Payload) -> Suspension:
+        local_references.append(weakref.ref(value))
+        api = RuntimeAPI.current()
+        retained_api.append(api)
+
+        async def helper() -> Suspension:
+            await asyncio.sleep(0)
+            assert RuntimeAPI.current() is api
+            return api.suspend(request={"kind": "start"}, output=value)
+
+        try:
+            return await helper()
+        finally:
+            effects.append("entry-cleanup")
+
+    def step(output: Payload, response: Payload | None) -> Payload | Suspension:
+        assert RuntimeAPI.current() is not retained_api[0]
+        with pytest.raises(ContractError, match="different operator segment"):
+            retained_api[0].suspend(request=None, output=output)
+        if response is None:
+            return RuntimeAPI.current().suspend(
+                request={"kind": "again"}, output=output
+            )
+        return Payload(values=output.values + response.values)
+
+    def binding(ctx: OutputBindingContext) -> None:
+        effects.append("binding")
+
+    invocation = Invocation(single(entry, step, output_binding=binding), input=supplied)
+    supplied.values.append(99)
+    with pytest.raises(ContractError, match="active operator segment"):
+        RuntimeAPI.current()
+    first = await invocation.run()
+    assert first.state.status == "suspended"
+    assert first.outputs == {} and first.errors == ()
+    assert effects == ["entry-cleanup"] and local_references[0]() is None
+    key, info = next(iter(first.state.suspensions.items()))
+    assert info.id == key and info.request == {"kind": "start"}
+    info.request["kind"] = "changed"
+    assert info.request == {"kind": "start"}
+    with pytest.raises(TypeError):
+        first.state.suspensions[key] = info
+
+    second = await invocation.resume({key: None})
+    assert second.state.status == "suspended" and second.outputs == {}
+    [next_key] = second.state.suspensions
+    assert next_key != key and key not in invocation.result.state.suspensions
+    assert first.state.suspensions[key].request == {"kind": "start"}
+    with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
+        await invocation.resume({key: None})
+
+    third = await invocation.resume({next_key: Payload(values=[3])})
+    assert third is invocation.result and third.state.status == "completed"
+    assert third.outputs == {"exit": Payload(values=[6, 3])}
+    third.outputs["exit"].values.append(10)
+    assert third.outputs["exit"].values == [6, 3]
+    with pytest.raises(TypeError):
+        third.outputs["exit"] = Payload(values=[])
+    assert effects == ["entry-cleanup", "binding"]
+
+
+async def test_api_rejects_tasks_that_inherit_the_active_context() -> None:
+    permissions = []
+
+    async def entry(value: int) -> Suspension:
+        api = RuntimeAPI.current()
+
+        async def child() -> None:
+            with pytest.raises(ContractError, match="different operator segment"):
+                RuntimeAPI.current()
+            with pytest.raises(ContractError, match="different operator segment"):
+                api.suspend(request=None, output=value)
+            permissions.append("rejected")
+
+        await asyncio.create_task(child())
+        return api.suspend(request=value, output=value)
+
+    invocation = Invocation(single(entry), input=1)
+    result = await invocation.run()
+    assert permissions == ["rejected"]
+    assert result.state.status == "suspended"
+
+
+async def test_constructed_control_value_does_not_register_until_returned() -> None:
+    def entry(value: int) -> int | Suspension:
+        RuntimeAPI.current().suspend(request={"hello": "ignore"}, output=value)
+        return value
+
+    result = await Invocation(single(entry), input=4).run()
+    assert result.state.status == "completed"
+    assert result.outputs == {"exit": 4} and result.state.suspensions == {}
+
+
+@pytest.mark.parametrize(
+    "invalid", ["unknown", "no-target", "no-continuation", "output", "request", "stale"]
+)
+async def test_invalid_returned_suspension_is_a_final_contract_error(
+    invalid: str,
+) -> None:
+    api_result = []
+    attempts = []
+
+    def entry(value: int) -> int | Suspension:
+        attempts.append(value)
+        api = RuntimeAPI.current()
+        if invalid == "stale" and api_result:
+            return api_result[0]
+        candidate = api.suspend(
+            request=Payload(values=[value]) if invalid == "request" else value,
+            output="bad" if invalid == "output" else value,
+            continuation="unknown" if invalid == "unknown" else None,
+        )
+        api_result.append(candidate)
+        return value if invalid == "stale" else candidate
+
+    continuations = {"finish": add}
+    if invalid == "no-target":
+        continuations["other"] = add
+    elif invalid == "no-continuation":
+        continuations.clear()
+    workflow = Workflow(
+        "invalid-control",
+        (
+            Node(
+                "exit",
+                Operator("work", entry, continuations=continuations),
+                retry=RetryPolicy(3),
+            ),
+        ),
+        (),
+    )
+    if invalid == "stale":
+        assert (await Invocation(workflow, input=2).run()).outputs == {"exit": 2}
+        attempts.clear()
+    invocation = Invocation(workflow, input=1)
+    result = await invocation.run()
+    assert result.state.status == "failed" and result.state.suspensions == {}
+    assert [error.phase for error in result.errors] == ["suspension_contract"]
+    assert attempts == [1]
+
+
+def test_compiler_requires_two_typed_continuation_parameters_and_final_contract() -> (
+    None
+):
+    def wrong_count(value: int) -> int:
+        return value
+
+    def missing_type(value, response: int) -> int:
+        return response
+
+    def incompatible(value: int, response: int) -> str:
+        return str(value + response)
+
+    for handler in (wrong_count, missing_type):
+        with pytest.raises(WorkflowCompileError, match="Continuation 'finish'"):
+            WorkflowCompiler().compile(single(ask, handler))
+
+    op = Operator("work", ask, continuations={"a": add, "b": incompatible})
+    workflow = Workflow("inference", (Node("exit", op),), ())
+    with pytest.raises(WorkflowCompileError, match="common explicit contract"):
+        WorkflowCompiler().compile(workflow)
+
+
+async def test_explicit_final_contract_accepts_narrower_named_results() -> None:
+    def text(value: int, response: int) -> str:
+        return str(value + response)
+
+    def entry(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(
+            request="text", output=value, continuation="text"
+        )
+
+    op = Operator(
+        "multi",
+        entry,
+        OperatorContract(ValueContract(int), ValueContract(int | str)),
+        {"number": add, "text": text},
+    )
+    inv = Invocation(Workflow("explicit", (Node("exit", op),), ()), input=2)
+    initial = await inv.run()
+    [key] = initial.state.suspensions
+    assert (await inv.resume({key: 7})).outputs == {"exit": "9"}
+
+
+async def test_map_batch_is_atomic_releases_slots_and_keeps_inputs_in_order() -> None:
+    starts, finishes, aggregated, mapping_calls = [], [], [], []
+    active = peak = 0
+
+    async def entry(value: int) -> Suspension:
+        nonlocal active, peak
+        starts.append(value)
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            return RuntimeAPI.current().suspend(request=value, output=value)
+        finally:
+            active -= 1
+
+    async def finish(value: int, response: int) -> int:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0)
+            finishes.append(value)
+            return value + response
+        finally:
+            active -= 1
+
+    def mapping(ctx: InputMappingContext) -> list[int]:
+        mapping_calls.append(ctx.invocation_input)
+        return [1, 2, 3, 4, 5]
+
+    def aggregate(ctx: AggregationContext) -> list[int]:
+        aggregated.append(tuple(ctx.inputs))
+        return list(ctx.outputs)
+
+    invocation = Invocation(
+        single(entry, finish, map=Map(2, aggregate), input_mapping=mapping), input=99
+    )
+    first = await invocation.run()
+    assert first.state.status == "suspended" and len(first.state.suspensions) == 5
+    assert sorted(starts) == [1, 2, 3, 4, 5] and active == 0 and peak == 2
+    ids = {info.request: key for key, info in first.state.suspensions.items()}
+    awaitables = [
+        invocation.resume({}),
+        invocation.resume({ids[1]: 10, "absent": 20}),
+        invocation.resume({ids[1]: 10, ids[2]: "bad type"}),
+    ]
+    for invalid in awaitables:
+        with pytest.raises(InvocationControlError):
+            await invalid
+        assert invocation.result.state.status == "suspended"
+        assert invocation.result.state.suspensions == first.state.suspensions
+    assert finishes == []
+    second = await invocation.resume({ids[3]: 30, ids[1]: 10})
+    assert second.state.status == "suspended"
+    assert set(second.state.suspensions) == {ids[2], ids[4], ids[5]}
+    assert sorted(finishes) == [1, 3] and aggregated == []
+    assert second.outputs == {} and len(first.state.suspensions) == 5
+    last = await invocation.resume({ids[5]: 50, ids[2]: 20, ids[4]: 40})
+    assert last.state.status == "completed"
+    assert last.outputs == {"exit": [11, 22, 33, 44, 55]}
+    assert aggregated == [(1, 2, 3, 4, 5)] and mapping_calls == [99]
+    assert sorted(finishes) == [1, 2, 3, 4, 5] and active == 0 and peak == 2
+
+
+@pytest.mark.parametrize("stop", ["finish", "pause", "cancel"])
+async def test_running_resume_shares_boundary_and_accepted_batch_survives_waiter(
+    stop: str,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    continued = []
+
+    async def hold(value: int) -> int:
+        started.set()
+        await release.wait()
+        return value * 10
+
+    def finish(value: int, response: int) -> int:
+        continued.append(value)
+        return value + response
+
+    operator = Operator("resumable", ask, continuations={"finish": finish})
+    invocation = Invocation(
+        Workflow(
+            "running-resume",
+            (
+                Node("start", Operator("echo", echo)),
+                Node("b", operator),
+                Node("a", operator),
+                Node("hold", Operator("hold", hold)),
+            ),
+            (
+                Edge("a", "start", "a"),
+                Edge("b", "start", "b"),
+                Edge("hold", "start", "hold"),
+            ),
+        ),
+        input=2,
+    )
+    live = invocation.result
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(invocation.run())
+        await started.wait()
+        await wait_until(lambda: len(live.state.suspensions) == 2)
+        assert live.state.status == "running"
+        [first, second] = live.state.suspensions
+        lost = asyncio.create_task(invocation.resume({first: 10}))
+        await wait_until(lambda: first not in live.state.suspensions)
+        lost.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await lost
+        with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
+            await invocation.resume({first: 10})
+        observe = asyncio.create_task(invocation.resume({second: 20}))
+        await wait_until(lambda: not live.state.suspensions and len(live.outputs) == 2)
+        assert live.outputs == {"a": 12, "b": 22}
+        assert tuple(live.outputs) == ("b", "a")
+        assert not observe.done() and not drive.done()
+        control = None
+        if stop == "pause":
+            control = asyncio.create_task(invocation.pause())
+            await wait_until(lambda: live.state.status == "pausing")
+        elif stop == "cancel":
+            control = asyncio.create_task(invocation.cancel())
+        release.set()
+        boundary = await observe
+        assert await drive is boundary
+        if control is not None:
+            assert await control is boundary
+    expected = {"a": 12, "b": 22}
+    if stop != "cancel":
+        expected["hold"] = 20
+    assert boundary.outputs == expected
+    assert boundary.state.status == ("cancelled" if stop == "cancel" else "completed")
+    assert continued == [2, 2]
+
+
+async def test_pause_of_suspended_then_run_and_resume_preserves_requests() -> None:
+    inv = Invocation(single(ask), input=8)
+    suspended = await inv.run()
+    [key] = suspended.state.suspensions
+    with pytest.raises(InvocationControlError, match="Cannot run"):
+        await inv.run()
+    paused = await inv.pause()
+    assert paused.state.status == "paused" and key in paused.state.suspensions
+    assert (await inv.run()).state.status == "suspended"
+    await inv.pause()
+    assert (await inv.resume({key: 1})).outputs == {"exit": 9}
+
+
+@pytest.mark.parametrize("first_result", ["suspend", "retry", "return"])
+async def test_pause_stops_map_admission_at_its_current_segment(
+    first_result: str,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def entry(value: int) -> int | Suspension:
+        calls.append(value)
+        if calls == [1]:
+            started.set()
+            await release.wait()
+            if first_result == "retry":
+                raise ValueError("try it again")
+            if first_result == "suspend":
+                return RuntimeAPI.current().suspend(request="reply", output=value)
+        return value
+
+    invocation = Invocation(
+        single(entry, map=Map(1), retry=RetryPolicy(2, backoff_seconds=0.03)),
+        input=[1, 2],
+    )
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(invocation.run())
+        await started.wait()
+        pause = asyncio.create_task(invocation.pause())
+        await wait_until(lambda: invocation.result.state.status == "pausing")
+        release.set()
+        boundary = await pause
+        assert await drive is boundary and boundary.state.status == "paused"
+        assert calls == [1] and boundary.outputs == {} and boundary.errors == ()
+        if first_result == "suspend":
+            [key] = boundary.state.suspensions
+            assert (await invocation.resume({key: 5})).outputs == {"exit": [6, 2]}
+            assert calls == [1, 2]
+        else:
+            if first_result == "retry":
+                await asyncio.sleep(0.05)
+                assert calls == [1]
+            assert (await invocation.run()).outputs == {"exit": [1, 2]}
+            assert calls == ([1, 1, 2] if first_result == "retry" else [1, 2])
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["explicit", "native"])
+async def test_cancelling_resume_owner_invalidates_other_suspensions(
+    native: bool,
+) -> None:
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+
+    async def finish(value: int, response: int) -> int:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+
+    inv = Invocation(single(ask, finish, map=Map(2)), input=[1, 2])
+    initial = await inv.run()
+    first, second = initial.state.suspensions
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(inv.resume({first: 5}))
+        await entered.wait()
+        assert tuple(inv.result.state.suspensions) == (second,)
+        if native:
+            drive.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await drive
+        else:
+            assert await inv.cancel() is await drive
+    assert cleaned.is_set()
+    assert inv.result.state.status == "cancelled"
+    assert inv.result.state.suspensions == {} and inv.result.outputs == {}
+    assert set(initial.state.suspensions) == {first, second}
+
+
+async def test_retry_after_continuation_failure_restarts_entry_with_original_input() -> (
+    None
+):
+    calls = []
+
+    def entry(value: list[int]) -> Suspension:
+        calls.append(value[:])
+        value.append(len(calls))
+        return RuntimeAPI.current().suspend(request=len(calls), output=value)
+
+    def finish(value: list[int], response: int) -> int:
+        if value[-1] == 1:
+            raise ValueError("retry the whole attempt")
+        return sum(value) + response
+
+    inv = Invocation(single(entry, finish, retry=RetryPolicy(2)), input=[10])
+    first = await inv.run()
+    second = await inv.resume({next(iter(first.state.suspensions)): 99})
+    assert second.state.status == "suspended" and second.errors == ()
+    assert [info.request for info in second.state.suspensions.values()] == [2]
+    result = await inv.resume({next(iter(second.state.suspensions)): 3})
+    assert calls == [[10], [10]] and result.outputs == {"exit": 15}
+
+
+@pytest.mark.parametrize(
+    "over_budget", [False, True], ids=["wait-excluded", "cumulative-timeout"]
+)
+async def test_timeout_counts_active_segments_and_excludes_external_wait(
+    over_budget: bool,
+) -> None:
+    async def entry(value: int) -> Suspension:
+        await asyncio.sleep(0.075 if over_budget else 0.001)
+        return RuntimeAPI.current().suspend(request=None, output=value)
+
+    async def finish(value: int, response: int) -> int:
+        await asyncio.sleep(0.075 if over_budget else 0.001)
+        return value + response
+
+    inv = Invocation(single(entry, finish, timeout=TimeoutPolicy(0.12)), input=7)
+    first = await inv.run()
+    assert first.state.status == "suspended"
+    await asyncio.sleep(0.14)
+    result = await inv.resume({next(iter(first.state.suspensions)): 4})
+    if over_budget:
+        assert result.state.status == "failed"
+        assert [(err.phase, err.type) for err in result.errors] == [
+            ("timeout", UnitTimeoutError.__name__)
+        ]
+    else:
+        assert result.outputs == {"exit": 11}
+
+
+async def test_streaming_continuation_reuses_original_input_and_context() -> None:
+    contexts = []
+
+    async def chunks(value: int, response: int) -> AsyncIterator[int]:
+        for item in (value, response):
+            await asyncio.sleep(0)
+            yield item
+
+    class Reduce:
+        def initial(self, ctx: StreamContext) -> int:
+            contexts.append((ctx.input, ctx.context["prefix"]))
+            return ctx.context["prefix"]
+
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            return state + chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            return state
+
+    def entry(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request="stream", output=value * 2)
+
+    inv = Invocation(
+        single(entry, chunks, stream=Stream(Reduce())), input=3, context={"prefix": 7}
+    )
+    first = await inv.run()
+    assert contexts == []
+    result = await inv.resume({next(iter(first.state.suspensions)): 4})
+    assert contexts == [(3, 7)] and result.outputs == {"exit": 17}
+
+
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+async def test_failure_policy_keeps_only_legal_suspended_work(
+    policy: FailurePolicy,
+) -> None:
+    checked, released = asyncio.Event(), asyncio.Event()
+    routed, bound = [], []
+
+    async def fail(value: int) -> int:
+        checked.set()
+        await released.wait()
+        raise ValueError("failed branch")
+
+    def bind(ctx: OutputBindingContext) -> None:
+        bound.append(ctx.output)
+
+    def successor(value: int) -> int:
+        routed.append(value)
+        return value
+
+    op = Operator("echo", echo)
+    waiting = Operator("ask", ask, continuations={"finish": add})
+    inv = Invocation(
+        Workflow(
+            "policy",
+            (
+                Node("start", op),
+                Node("bad", Operator("fail", fail)),
+                Node("wait", waiting, output_binding=bind),
+                Node("exit", Operator("tail", successor)),
+            ),
+            (
+                Edge("bad", "start", "bad"),
+                Edge("wait", "start", "wait"),
+                Edge("tail", "wait", "exit"),
+            ),
+            failure_policy=policy,
+        ),
+        input=2,
+    )
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(inv.run())
+        await checked.wait()
+        await wait_until(lambda: len(inv.result.state.suspensions) == 1)
+        [key] = inv.result.state.suspensions
+        released.set()
+        result = await drive
+    assert [error.message for error in result.errors] == ["failed branch"]
+    if policy == "fail_fast":
+        assert result.state.status == "failed" and result.state.suspensions == {}
+        assert bound == routed == []
+    else:
+        assert result.state.status == "suspended" and result.outputs == {}
+        paused = await inv.pause()
+        assert paused.errors == result.errors and key in paused.state.suspensions
+        final = await inv.resume({key: 8})
+        assert final.state.status == "failed" and final.errors == result.errors
+        assert bound == [10]
+        assert routed == ([10] if policy == "continue_running_branch" else [])
+
+
+async def test_retry_deadline_elapses_while_a_drive_is_paused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    times = []
+
+    async def attempt(value: int) -> int:
+        times.append(asyncio.get_running_loop().time())
+        if len(times) == 1:
+            entered.set()
+            await release.wait()
+            raise LookupError("retry")
+        return value
+
+    inv = Invocation(
+        single(attempt, retry=RetryPolicy(2, backoff_seconds=60.0)), input=1
+    )
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(inv.run())
+        await entered.wait()
+        pause = asyncio.create_task(inv.pause())
+        await wait_until(lambda: inv.result.state.status == "pausing")
+        release.set()
+        assert (await pause).state.status == "paused"
+        assert await drive is pause.result()
+
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + 61.0)
+    async with asyncio.timeout(2):
+        result = await inv.run()
+    assert result.outputs == {"exit": 1}
+    assert len(times) == 2 and times[1] - times[0] >= 60.0
+
+
+async def test_pause_preserves_an_accepted_response_before_its_segment_starts() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    continuations = []
+
+    async def hold(value: int) -> int:
+        entered.set()
+        await release.wait()
+        return value
+
+    def finish(value: int, reply: int) -> int:
+        continuations.append(value)
+        return value + reply
+
+    request = Operator("ask", ask, continuations={"finish": finish})
+    inv = Invocation(
+        Workflow(
+            "response-ready-pause",
+            (
+                Node("start", Operator("echo", echo)),
+                Node("hold", Operator("hold", hold)),
+                Node("ask", request, map=Map(1), input_mapping=map_input),
+            ),
+            (Edge("hold", "start", "hold"), Edge("ask", "start", "ask")),
+        ),
+        input=7,
+    )
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(inv.run())
+        await entered.wait()
+        await wait_until(lambda: len(inv.result.state.suspensions) == 1)
+        [key] = inv.result.state.suspensions
+        reply = asyncio.create_task(inv.resume({key: 3}))
+        pause = asyncio.create_task(inv.pause())
+        await wait_until(lambda: inv.result.state.status == "pausing")
+        assert continuations == [] and inv.result.state.suspensions == {}
+        release.set()
+        paused = await pause
+        assert await reply is await drive is paused
+    assert paused.state.status == "paused" and paused.outputs == {"hold": 7}
+    assert (await inv.run()).outputs == {"hold": 7, "ask": [10]}
+    assert paused.outputs == {"hold": 7} and continuations == [7]
+
+
+def map_input(ctx: InputMappingContext) -> list[int]:
+    return [ctx.incoming["ask"]]

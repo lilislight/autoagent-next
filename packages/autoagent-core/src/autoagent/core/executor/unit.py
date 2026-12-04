@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
-from ..compiler.ir import NodeIR
+from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
 from ..errors import ContractError, UnitTimeoutError
-from ..values import materialize
+from ..suspension import RuntimeAPI, Suspension, _current
+from ..values import freeze, materialize
 from ..workflow import StreamContext
 from .hooks import call_hook
 
@@ -50,86 +52,116 @@ def retry_delay(node: NodeIR, attempt: int, failure: ExecutionFailure) -> float 
     return None
 
 
-async def execute_unit(
+@dataclass(slots=True)
+class SegmentSuspension:
+    continuation: str
+    request: Any
+    output: Any
+    budget: float | None
+
+
+async def execute_segment(
     node: NodeIR,
     input_value: Any,
     context: Mapping[str, Any],
+    budget: float | None,
+    continuation: tuple[str, Any, Any] | None,
 ) -> Any:
-    attempt = 1
-    while True:
-        try:
-            return await execute_attempt(node, input_value, context)
-        except ExecutionFailure as failure:
-            task = asyncio.current_task()
-            assert task is not None
-            # An operator can raise a business error while unwinding cancellation.
-            if task.cancelling():
-                failure.detach()
-                raise
-            delay = retry_delay(node, attempt, failure)
-            if delay is None:
-                raise
-            failure.detach()
-        attempt += 1
-        await asyncio.sleep(delay)
-
-
-async def execute_attempt(
-    node: NodeIR,
-    input_value: Any,
-    context: Mapping[str, Any],
-) -> Any:
-    args = () if input_value is UNSET else (materialize(input_value),)
-    timeout = node.definition.timeout
-    if timeout is None:
-        output = await _invoke(node, args, input_value, context, None)
+    if continuation is None:
+        handler = node.entry
+        args = () if input_value is UNSET else (materialize(input_value),)
     else:
-        deadline = asyncio.get_running_loop().time() + timeout.seconds
-        timer = asyncio.timeout_at(deadline)
-        try:
-            async with timer:
-                output = await _invoke(node, args, input_value, context, deadline)
-        except (TimeoutError, ExecutionFailure) as exc:
-            if not timer.expired():
-                raise
-            raise ExecutionFailure(
-                "timeout", UnitTimeoutError("Operator attempt timed out.")
-            ) from exc
-        _check_deadline(deadline)
+        name, output, response = continuation
+        handler = node.continuations[name]
+        args = materialize(output), materialize(response)
+        del continuation, output, response
+
+    api = RuntimeAPI(streaming=handler.stream_kind is not None)
+    token = _current.set(api)
+    deadline = None
+    try:
+        if budget is None:
+            result = await _invoke(node, handler, args, input_value, context, None)
+        else:
+            deadline = asyncio.get_running_loop().time() + budget
+            timer = asyncio.timeout_at(deadline)
+            try:
+                async with timer:
+                    result = await _invoke(
+                        node, handler, args, input_value, context, deadline
+                    )
+            except (TimeoutError, ExecutionFailure) as exc:
+                if not timer.expired():
+                    raise
+                raise _timed_out() from exc
+            _check_deadline(deadline)
+    finally:
+        api._owner = None
+        _current.reset(token)
 
     del args
+    if isinstance(result, Suspension):
+        return _accept_suspension(node, api, result, deadline)
     try:
         contract = node.unit_output_contract
-        if node.stream_kind is not None:
-            return contract.capture_hook_value(output)
-        return contract.capture(output)
+        if handler.stream_kind is not None:
+            return contract.capture_hook_value(result)
+        return contract.capture(result)
     except ContractError as exc:
         raise ExecutionFailure("output_contract", exc) from exc
 
 
+def _accept_suspension(
+    node: NodeIR, api: RuntimeAPI, result: Suspension, deadline: float | None
+) -> SegmentSuspension:
+    try:
+        if result._origin is not api:
+            raise ContractError("Suspension belongs to a different operator segment.")
+        target = result._target
+        if target is None and len(node.continuations) == 1:
+            target = next(iter(node.continuations))
+        if not isinstance(target, str) or target not in node.continuations:
+            raise ContractError("Suspension requires a declared continuation target.")
+        request = freeze(result._request)
+        output = node.continuations[target].inputs[0].capture(result._output)
+    except ContractError as exc:
+        _check_deadline(deadline)
+        raise ExecutionFailure("suspension_contract", exc) from exc
+    remaining = None
+    if deadline is not None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise _timed_out()
+    return SegmentSuspension(target, request, output, remaining)
+
+
 def _check_deadline(deadline: float | None) -> None:
     if deadline is not None and asyncio.get_running_loop().time() >= deadline:
-        raise ExecutionFailure(
-            "timeout", UnitTimeoutError("Operator attempt timed out.")
-        )
+        raise _timed_out()
+
+
+def _timed_out() -> ExecutionFailure:
+    return ExecutionFailure("timeout", UnitTimeoutError("Operator attempt timed out."))
 
 
 async def _invoke(
     node: NodeIR,
+    handler: HandlerIR,
     args: tuple[Any, ...],
     input_value: Any,
     context: Mapping[str, Any],
     deadline: float | None,
 ) -> Any:
-    handler = node.definition.operator.handler
     try:
-        result = await handler(*args) if node.is_async else handler(*args)
+        result = (
+            await handler.handler(*args) if handler.is_async else handler.handler(*args)
+        )
     except Exception as exc:
         raise ExecutionFailure("operator", exc) from exc
 
-    if node.stream_kind is not None:
+    if (kind := handler.stream_kind) is not None:
         try:
-            stream = aiter(result) if node.stream_kind == "async" else iter(result)
+            stream = aiter(result) if kind == "async" else iter(result)
         except TypeError as exc:
             await _close_stream(result, suppress=True)
             raise ExecutionFailure(
@@ -138,7 +170,7 @@ async def _invoke(
         except Exception as exc:
             raise ExecutionFailure("operator", exc) from exc
         del result
-        return await _reduce(node, stream, input_value, context, deadline)
+        return await _reduce(node, kind, stream, input_value, context, deadline)
     if (
         inspect.isawaitable(result)
         or inspect.isgenerator(result)
@@ -154,6 +186,7 @@ async def _invoke(
 
 async def _reduce(
     node: NodeIR,
+    kind: StreamKind,
     source: Iterable[Any] | AsyncIterator[Any],
     input_value: Any,
     context: Mapping[str, Any],
@@ -175,7 +208,7 @@ async def _reduce(
         _check_deadline(deadline)
         state = _reducer_call(reducer.initial, ctx)
         try:
-            if node.stream_kind == "async":
+            if kind == "async":
                 async for chunk in source:
                     state = add(state, chunk)
                     del chunk
@@ -214,14 +247,18 @@ def _reducer_call(handler: Callable[..., Any], *args: Any) -> Any:
 
 
 async def cancel_tasks(
-    tasks: Iterable[asyncio.Task[Any]], *, on_cancel: Callable[[], None] | None = None
+    tasks: Iterable[asyncio.Task[Any]],
+    *,
+    already_cancelled: Collection[asyncio.Task[Any]] = (),
+    on_cancel: Callable[[], None] | None = None,
 ) -> None:
     """Settle cancelled children and surface internal defects after cleanup."""
     tasks = tuple(tasks)
     if not tasks:
         return
     for task in tasks:
-        task.cancel()
+        if task not in already_cancelled:
+            task.cancel()
     settled = asyncio.gather(*tasks, return_exceptions=True)
     cancellation = None
     while not settled.done():

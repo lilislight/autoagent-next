@@ -78,7 +78,7 @@ async def test_empty_stream_does_not_finish_after_attempt_deadline(mode: str) ->
         ),
         input=0,
     ).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
         "timeout",
         "UnitTimeoutError",
@@ -132,7 +132,7 @@ async def test_stream_chunk_or_reducer_failure_closes_without_retry(
         ),
         input=1,
     ).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == failure_phase
     if failure_phase == "chunk_contract":
         assert result.errors[0].type == "ContractError"
@@ -198,7 +198,7 @@ async def test_stream_close_error_respects_the_original_failure(
         ),
         input=1,
     ).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == "operator"
     if iteration_fails:
         assert (result.errors[0].type, result.errors[0].message) == (
@@ -297,7 +297,7 @@ async def test_map_of_streams_restores_contract_typed_chunks_and_outputs() -> No
         single(Operator("send", send), map=Map(2), stream=Stream(Collect())),
         input=[4, 9],
     ).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     saved = output_contract.serialize(result.outputs["work"])
     assert saved == [[{"number": 4}, {"number": 5}], [{"number": 9}, {"number": 10}]]
     assert output_contract.deserialize(saved) == result.outputs["work"]
@@ -323,7 +323,7 @@ async def test_reducer_result_still_rejects_runtime_objects() -> None:
     result = await Invocation(
         single(Operator("produce", produce), stream=Stream(InvalidState())), input=1
     ).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == "output_contract"
     assert finished == [True]
 
@@ -374,7 +374,7 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
         ),
         input=original,
     ).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert attempts == [[3], [3]]
     assert states[0] is not states[1]
     assert [state.items for state in states] == [[3], [3, 4]]

@@ -32,7 +32,7 @@ from autoagent.core import (
     WorkflowIR,
 )
 from autoagent.core.contract import UNSET
-from autoagent.core.runtime.state import InvocationState
+from autoagent.core.runtime.state import RuntimeState
 from autoagent.core.scheduler import loop
 
 
@@ -87,7 +87,7 @@ def counter(
 
 def live_loop_counts(workflow: Workflow, count: int) -> dict[str, int]:
     ir = WorkflowCompiler().compile(workflow)
-    state = InvocationState(ir, "enter", UNSET, {})
+    state = RuntimeState(ir, "enter", UNSET, {})
     state.apply(loop.initialize(ir, state))
     peaks = {
         "occurrences": 0,
@@ -114,11 +114,11 @@ def live_loop_counts(workflow: Workflow, count: int) -> dict[str, int]:
             ("resolutions", len(state.resolutions)),
             ("boundaries", len(state.boundaries)),
             ("scopes", len(state.by_scope)),
-            ("payloads", len(state.outputs) + len(state.exit_outputs)),
+            ("payloads", len(state.outputs) + len(state.observation.outputs)),
         ):
             peaks[key] = max(peaks[key], size)
-    if state.exit_outputs != {"leave": count}:
-        raise RuntimeError(f"Unexpected loop exit {state.exit_outputs!r}")
+    if state.observation.outputs != {"leave": count}:
+        raise RuntimeError(f"Unexpected loop exit {state.observation.outputs!r}")
     return peaks
 
 

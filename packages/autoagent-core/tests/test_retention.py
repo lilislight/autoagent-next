@@ -140,7 +140,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
         "dependency failed",
@@ -221,7 +221,7 @@ async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() ->
         cancel = tasks.create_task(invocation.cancel())
         try:
             await cleaning.wait()
-            assert invocation.status == "cancelling"
+            assert invocation.result.state.status == "cancelling"
             assert not cancel.done() and not drive.done()
             assert intermediate[0]() is None
             assert exits[0]() is not None
@@ -229,7 +229,7 @@ async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() ->
             release.set()
     result = cancel.result()
     assert drive.result() is result
-    assert result.status == "cancelled"
+    assert result.state.status == "cancelled"
     assert tuple(result.outputs) == ("exit",)
     assert len(result.outputs["exit"]["payload"]) == 4_000_000
     assert [error.message for error in result.errors] == ["confirmed branch failure"]
@@ -250,12 +250,12 @@ async def test_failure_diagnostics_do_not_retain_attempt_input() -> None:
         single(Operator("fail", fail)), input=Payload(content="x" * 1_000_000)
     )
     result = await invocation.run()
-    assert result.status == invocation.status == "failed"
+    assert result.state.status == invocation.result.state.status == "failed"
     assert [error.message for error in result.errors] == ["failure with a live input"]
     assert references[0]() is None
 
 
-async def test_paused_output_transfers_to_caller_without_a_terminal_cache() -> None:
+async def test_paused_and_terminal_observations_share_committed_output() -> None:
     entered, published, release = (asyncio.Event() for _ in range(3))
     snapshots = []
 
@@ -298,20 +298,23 @@ async def test_paused_output_transfers_to_caller_without_a_terminal_cache() -> N
         await published.wait()
         pause = tasks.create_task(invocation.pause())
         await asyncio.sleep(0)
-        assert invocation.status == "pausing"
+        assert invocation.result.state.status == "pausing"
         release.set()
-    assert drive.result().status == pause.result() == "paused"
-    assert drive.result().outputs == {}
+    boundary = drive.result()
+    assert boundary is pause.result() and boundary.state.status == "paused"
+    assert set(boundary.outputs) == {"large"}
     assert snapshots[0]() is not None
 
     result = await invocation.cancel()
-    assert result.status == invocation.status == "cancelled"
+    assert result.state.status == invocation.result.state.status == "cancelled"
     assert set(result.outputs) == {"large"}
     assert len(result.outputs["large"].content) == 1_000_000
+    assert boundary.state.status == "paused" and set(boundary.outputs) == {"large"}
+    assert invocation.result is result
+    del result, boundary, drive, pause, tasks
+    assert snapshots[0]() is not None
+    del invocation
     assert snapshots[0]() is None
-    returned = weakref.ref(result.outputs["large"])
-    del result
-    assert returned() is None
 
 
 def single(operator: Operator, **options: Any) -> Workflow:
@@ -362,6 +365,6 @@ async def test_map_releases_each_input_at_its_last_consumer(
         ),
         input=0,
     ).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["work"] == [1, 1]
     assert refs[0]() is None

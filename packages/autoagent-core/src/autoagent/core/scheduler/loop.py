@@ -24,10 +24,10 @@ from .models import (
 from .overlay import PlanningOverlay
 
 if TYPE_CHECKING:
-    from ..runtime.state import InvocationState
+    from ..runtime.state import RuntimeState
 
 
-def initialize(workflow: WorkflowIR, state: InvocationState) -> SchedulerDelta:
+def initialize(workflow: WorkflowIR, state: RuntimeState) -> SchedulerDelta:
     planner = _LoopPlanner(workflow, state)
     planner.plan_ready(state.entry, ())
     for node_id in workflow.entry_node_ids:
@@ -39,7 +39,7 @@ def initialize(workflow: WorkflowIR, state: InvocationState) -> SchedulerDelta:
 
 def complete(
     workflow: WorkflowIR,
-    state: InvocationState,
+    state: RuntimeState,
     occurrence_id: OccurrenceKey,
     selected_edge_ids: set[str],
 ) -> SchedulerDelta:
@@ -50,7 +50,7 @@ def complete(
 
 
 def fail(
-    workflow: WorkflowIR, state: InvocationState, occurrence_id: OccurrenceKey
+    workflow: WorkflowIR, state: RuntimeState, occurrence_id: OccurrenceKey
 ) -> SchedulerDelta:
     planner = _LoopPlanner(workflow, state, terminal_occurrence_id=occurrence_id)
     planner.resolve_failure(occurrence_id)
@@ -74,7 +74,7 @@ class _LoopPlanner:
     def __init__(
         self,
         workflow: WorkflowIR,
-        state: InvocationState,
+        state: RuntimeState,
         *,
         terminal_occurrence_id: OccurrenceKey | None = None,
     ) -> None:
@@ -322,7 +322,7 @@ class _LoopPlanner:
             or self.state.failed_scopes
         ) and self._is_failed(target):
             return
-        if failed and edge.id not in self._expected_incoming(*target):
+        if failed and edge.id not in expected_incoming(self.workflow, *target):
             return
         item = EdgeResolution(edge.id, edge.target, target_scope, activation, failed)
         existing = self.resolutions.get(item.id)
@@ -382,7 +382,7 @@ class _LoopPlanner:
                     raise RuntimeError(
                         f"Occurrence {occurrence_id!r} received a failure after activation.",
                     )
-            expected = self._expected_incoming(node_id, scope)
+            expected = expected_incoming(self.workflow, node_id, scope)
             arrived = tuple(
                 (edge_id, scope)
                 for edge_id in expected
@@ -408,7 +408,7 @@ class _LoopPlanner:
             )
             if arrived != len(self.workflow.incoming(node_id)):
                 return False
-        expected = self._expected_incoming(node_id, scope)
+        expected = expected_incoming(self.workflow, node_id, scope)
         values = [self.resolutions.get((edge_id, scope)) for edge_id in expected]
         if not values or any(value is None for value in values):
             return False
@@ -636,29 +636,6 @@ class _LoopPlanner:
                 return source_scope[: index + 1]
         return ()
 
-    def _expected_incoming(
-        self, node_id: str, scope: ExecutionScope
-    ) -> tuple[str, ...]:
-        header_frames = [
-            (frame, self.workflow.loop(frame.loop_region_id))
-            for frame in scope
-            if self.workflow.loop(frame.loop_region_id).header_node_id == node_id
-        ]
-        repeated = [item for item in header_frames if item[0].iteration > 1]
-        if repeated:
-            return (repeated[-1][1].back_edge_id,)
-        if header_frames:
-            return header_frames[0][1].entry_edge_ids
-        header_regions = self.workflow.header_loops(node_id)
-        if header_regions:
-            back_ids = {region.back_edge_id for region in header_regions}
-            return tuple(
-                edge.id
-                for edge in self.workflow.incoming(node_id)
-                if edge.id not in back_ids
-            )
-        return tuple(edge.id for edge in self.workflow.incoming(node_id))
-
     def _active_exit_set(
         self, edge: EdgeIR, source_scope: ExecutionScope
     ) -> tuple[str, ...]:
@@ -667,6 +644,28 @@ class _LoopPlanner:
             for frame in source_scope
             if edge.target not in self.workflow.loop(frame.loop_region_id).node_ids
         )
+
+
+def expected_incoming(
+    workflow: WorkflowIR, node_id: str, scope: ExecutionScope
+) -> tuple[str, ...]:
+    header_frames = [
+        (frame, workflow.loop(frame.loop_region_id))
+        for frame in scope
+        if workflow.loop(frame.loop_region_id).header_node_id == node_id
+    ]
+    repeated = [item for item in header_frames if item[0].iteration > 1]
+    if repeated:
+        return (repeated[-1][1].back_edge_id,)
+    if header_frames:
+        return header_frames[0][1].entry_edge_ids
+    header_regions = workflow.header_loops(node_id)
+    if header_regions:
+        back_ids = {region.back_edge_id for region in header_regions}
+        return tuple(
+            edge.id for edge in workflow.incoming(node_id) if edge.id not in back_ids
+        )
+    return tuple(edge.id for edge in workflow.incoming(node_id))
 
 
 def _scope_index(scope: ExecutionScope, region_id: str) -> int | None:

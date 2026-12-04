@@ -1,4 +1,4 @@
-"""Measure invocation controls, genuine errors and retained partial output."""
+"""Measure invocation controls, resumable Maps and retained payloads."""
 
 import argparse
 import asyncio
@@ -15,10 +15,14 @@ from typing import Any
 
 from autoagent.core import (
     Edge,
+    InputMappingContext,
     Invocation,
+    Map,
     Node,
     Operator,
     OutputBindingContext,
+    RuntimeAPI,
+    Suspension,
     Workflow,
     WorkflowCompiler,
     WorkflowIR,
@@ -69,26 +73,26 @@ async def stress_control(ir: WorkflowIR, rounds: int, workers: int) -> None:
             await asyncio.sleep(0)
             if step == stop and mode == 0:
                 result = await invocation.cancel()
-                assert result is await drive and result.status == "cancelled"
+                assert result is await drive and result.state.status == "cancelled"
                 return
             if step == stop and mode == 1:
                 drive.cancel()
                 try:
                     await drive
                 except asyncio.CancelledError:
-                    assert invocation.status == "cancelled"
+                    assert invocation.result.state.status == "cancelled"
                 else:
                     raise AssertionError("Native drive cancellation returned normally")
                 return
-            status = await invocation.pause()
+            paused = await invocation.pause()
             result = await drive
-            assert result.status == status
-            if result.status == "completed":
+            assert result is paused
+            if result.state.status == "completed":
                 assert result.outputs == {ir.exit_node_ids[0]: index}
                 return
-            assert result.status == "paused" and result.outputs == {}
+            assert result.state.status == "paused" and result.outputs == {}
             if step == stop and mode == 2:
-                assert (await invocation.cancel()).status == "cancelled"
+                assert (await invocation.cancel()).state.status == "cancelled"
                 return
         raise AssertionError("Invocation reached no terminal boundary")
 
@@ -144,23 +148,112 @@ async def partial_output(bytes_to_hold: int) -> dict[str, int]:
             pause = tasks.create_task(invocation.pause())
             await asyncio.sleep(0)
             release.set()
-        assert pause.result() == drive.result().status == "paused"
+        assert pause.result().state.status == drive.result().state.status == "paused"
         paused, _ = tracemalloc.get_traced_memory()
         result = await invocation.cancel()
-        assert result.status == "cancelled" and len(result.errors) == 1
+        assert result.state.status == "cancelled" and len(result.errors) == 1
         assert len(result.outputs["large"]["payload"]) == bytes_to_hold
         with_result, peak = tracemalloc.get_traced_memory()
-        del result
+        del result, drive, pause, tasks
         gc.collect()
         retained, _ = tracemalloc.get_traced_memory()
+        del invocation
+        gc.collect()
+        released, _ = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
     return {
         "payload_bytes": bytes_to_hold,
         "paused_bytes": paused,
-        "caller_result_bytes": with_result,
+        "terminal_bytes": with_result,
         "peak_bytes": peak,
-        "retained_without_result_bytes": retained,
+        "retained_by_invocation_bytes": retained,
+        "retained_after_release_bytes": released,
+    }
+
+
+def resumable_map() -> WorkflowIR:
+    def entry(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def proceed(value: int, finish: bool) -> int | Suspension:
+        if finish:
+            return value + 1
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    op = Operator("suspend", entry, continuations={"proceed": proceed})
+    return WorkflowCompiler().compile(
+        Workflow("resumable-map", (Node("map", op, map=Map(32)),), ())
+    )
+
+
+async def resume_map(ir: WorkflowIR, size: int) -> None:
+    invocation = Invocation(ir, input=list(range(size)))
+    result = await invocation.run()
+    assert result.state.status == "suspended" and len(result.state.suspensions) == size
+    first = list(result.state.suspensions)
+    result = await invocation.resume(dict.fromkeys(first[::2], False))
+    assert len(result.state.suspensions) == size
+    result = await invocation.pause()
+    assert result.state.status == "paused"
+    result = await invocation.run()
+    assert result.state.status == "suspended"
+    result = await invocation.resume(dict.fromkeys(result.state.suspensions, True))
+    assert result.state.status == "completed"
+    assert result.outputs == {"map": list(range(1, size + 1))}
+
+
+async def partial_map(bytes_to_hold: int) -> dict[str, int]:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    def inputs(ctx: InputMappingContext) -> list[dict[str, str]]:
+        return [
+            {"stage": "finished"},
+            {"stage": "active"},
+            {"payload": "x" * bytes_to_hold},
+        ]
+
+    async def enter(item: dict[str, str]) -> dict[str, str] | Suspension:
+        if item["stage"] == "finished":
+            return {"payload": "y" * bytes_to_hold}
+        entered.set()
+        await release.wait()
+        return RuntimeAPI.current().suspend(request="wait", output="resume")
+
+    def finish(value: str, response: bool) -> dict[str, str]:
+        return {"value": value}
+
+    op = Operator("partial", enter, continuations={"finish": finish})
+    workflow = Workflow(
+        "partial-map", (Node("map", op, map=Map(1), input_mapping=inputs),), ()
+    )
+    invocation = Invocation(workflow, input=None)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            drive = tasks.create_task(invocation.run())
+            await entered.wait()
+            pause = tasks.create_task(invocation.pause())
+            await asyncio.sleep(0)
+            release.set()
+        assert pause.result() is drive.result()
+        assert pause.result().state.status == "paused"
+        assert len(pause.result().state.suspensions) == 1
+        gc.collect()
+        paused, peak = tracemalloc.get_traced_memory()
+        result = await invocation.cancel()
+        assert result.state.status == "cancelled"
+        assert result.outputs == result.state.suspensions == {}
+        gc.collect()
+        cancelled, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return {
+        "payload_bytes_each": bytes_to_hold,
+        "paused_bytes": paused,
+        "peak_bytes": peak,
+        "cancelled_bytes": cancelled,
     }
 
 
@@ -203,7 +296,7 @@ async def main() -> None:
 
         async def execute(ir: WorkflowIR = ir, expected: int = expected) -> None:
             result = await Invocation(ir, input=0).run()
-            assert result.status == "failed" and len(result.errors) == expected
+            assert result.state.status == "failed" and len(result.errors) == expected
             assert result.outputs == {}
 
         data[name] = {
@@ -225,9 +318,15 @@ async def main() -> None:
         "workers": workers,
         **await measure(lambda: stress_control(ir, rounds, workers), 3),
     }
-    data["partial_output"] = await partial_output(
-        1_000_000 if args.quick else 100_000_000
-    )
+    map_size = 500 if args.quick else 10_000
+    map_ir = resumable_map()
+    data["resumable_map"] = {
+        "units": map_size,
+        **await measure(lambda: resume_map(map_ir, map_size), 7),
+    }
+    payload_size = 1_000_000 if args.quick else 100_000_000
+    data["partial_output"] = await partial_output(payload_size)
+    data["partial_map"] = await partial_map(payload_size)
     args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 

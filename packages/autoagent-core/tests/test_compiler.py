@@ -296,7 +296,7 @@ async def test_direct_edge_accepts_compatible_contracts(
 ) -> None:
     ir = WorkflowCompiler().compile(direct_connection(source, target))
     result = await Invocation(ir, input=value).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == value
 
 

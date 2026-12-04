@@ -58,7 +58,7 @@ async def test_operator_output_and_binding_failures_do_not_retry(
         "work", Operator("work", work), output_binding=bind, retry=RetryPolicy(3)
     )
     result = await Invocation(single(node), input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == failure_phase
     assert calls == [1]
     if failure_phase == "output_contract":
@@ -84,7 +84,7 @@ async def test_retry_attempts_are_isolated_for_pydantic_inputs() -> None:
     )
     original = Payload(parts=[{"n": 2}])
     result = await Invocation(single(node), input=original).run()
-    assert result.status == "completed"
+    assert result.state.status == "completed"
     assert result.outputs["work"].parts == [{"n": 12}]
     assert observations == [2, 2]
     assert original.parts == [{"n": 2}]
@@ -155,7 +155,7 @@ async def test_map_failure_cancels_active_units_before_return() -> None:
     node = Node("map", Operator("work", work), map=Map(2))
     async with asyncio.timeout(2):
         result = await Invocation(single(node), input=[0, 1, 2]).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].unit_index == 1
     assert seen == [0, 1]
     assert closed.is_set()
@@ -194,7 +194,7 @@ async def test_failure_policy_triggers_only_when_retry_is_exhausted() -> None:
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=5).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == ("bad", "attempt 3")
     assert attempts == [5, 5, 5]
     assert cleaned.is_set()
@@ -276,7 +276,7 @@ async def test_terminal_node_failure_cancels_in_flight_sibling() -> None:
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].node_id == "fail"
     assert closed.is_set()
 
@@ -323,7 +323,7 @@ async def test_map_reports_non_list_from_any_source_as_invalid_input() -> None:
         (Edge("transfer", "source", "map"),),
     )
     result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (
         result.errors[0].node_id,
         result.errors[0].phase,
@@ -355,7 +355,7 @@ async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -
         "map", Operator("work", work), map=Map(1, aggregate), retry=RetryPolicy(3)
     )
     result = await Invocation(single(node), input=[1, 2]).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
         failure_phase,
         "ValueError" if failure_phase == "aggregation" else "ContractError",
@@ -402,7 +402,7 @@ async def test_sync_hook_rejects_deferred_return_without_runtime_warning(
 
     result = await Invocation(workflow, input=input_value).run()
     gc.collect()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (phase, "ContractError")
     assert result.errors[0].message == "Workflow hooks must return synchronously."
     assert not any(issubclass(warning.category, RuntimeWarning) for warning in recwarn)
@@ -480,7 +480,7 @@ async def test_map_stream_failure_cleans_units_while_independent_branch_continue
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (
         result.errors[0].node_id,
         result.errors[0].unit_index,
@@ -553,7 +553,7 @@ async def test_timeout_discards_late_results_and_finishes_operator(
         timeout=TimeoutPolicy(0.005),
     )
     result = await Invocation(single(node), input=2).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
         "timeout",
         "UnitTimeoutError",
@@ -568,7 +568,7 @@ async def test_operator_timeout_error_before_deadline_preserves_its_type() -> No
 
     node = Node("work", Operator("work", work), timeout=TimeoutPolicy(1))
     result = await Invocation(single(node), input=2).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
         "operator",
         "TimeoutError",
@@ -679,5 +679,5 @@ async def test_parallel_maps_with_matching_contracts_have_independent_units() ->
         (Edge("to_left", "source", "left"), Edge("to_right", "source", "right")),
     )
     result = await Invocation(workflow, input=5).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs == {"left": [15, 16], "right": [15, 16]}

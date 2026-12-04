@@ -17,10 +17,10 @@ from .models import (
 )
 
 if TYPE_CHECKING:
-    from ..runtime.state import InvocationState
+    from ..runtime.state import RuntimeState
 
 
-def initialize(workflow: WorkflowIR, state: InvocationState) -> SchedulerDelta:
+def initialize(workflow: WorkflowIR, state: RuntimeState) -> SchedulerDelta:
     starts = tuple(
         OccurrencePlan(node_id)
         for node_id in workflow.entry_node_ids
@@ -38,7 +38,7 @@ def initialize(workflow: WorkflowIR, state: InvocationState) -> SchedulerDelta:
 
 def complete(
     workflow: WorkflowIR,
-    state: InvocationState,
+    state: RuntimeState,
     occurrence_id: OccurrenceKey,
     selected_edge_ids: set[str],
 ) -> SchedulerDelta:
@@ -57,7 +57,7 @@ def complete(
 
 
 def fail(
-    workflow: WorkflowIR, state: InvocationState, occurrence_id: OccurrenceKey
+    workflow: WorkflowIR, state: RuntimeState, occurrence_id: OccurrenceKey
 ) -> SchedulerDelta:
     return _propagate(
         workflow, state, deque(_failed_outgoing(workflow, occurrence_id[0])), (), ()
@@ -73,7 +73,7 @@ def _failed_outgoing(workflow: WorkflowIR, node_id: str) -> Iterator[EdgeResolut
 
 def _propagate(
     workflow: WorkflowIR,
-    state: InvocationState,
+    state: RuntimeState,
     pending: deque[EdgeResolution],
     initial_ready: tuple[OccurrencePlan, ...],
     initial_skipped: tuple[OccurrencePlan, ...],

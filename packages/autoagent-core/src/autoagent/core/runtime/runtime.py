@@ -1,12 +1,14 @@
-"""Async entry point and serialized workflow finalization."""
+"""Drive one invocation and commit graph transitions on its owning event loop."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from typing import Any, Literal
+from collections import defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from heapq import heappop, heappush
+from typing import Any
 from uuid import uuid4
 
 from ..compiler import WorkflowCompiler, WorkflowIR
@@ -21,45 +23,83 @@ from ..errors import (
     WorkflowStalled,
 )
 from ..executor.hooks import call_hook
-from ..executor.node import execute_node, prepare_input, prepare_map
+from ..executor.node import finish_map, prepare_input, prepare_map
 from ..executor.unit import (
     ExecutionFailure,
+    SegmentSuspension,
     cancel_tasks,
+    execute_segment,
+    retry_delay,
 )
 from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
+from ..scheduler.quiescence import check_quiescence
 from ..values import (
     EMPTY_CONTEXT,
     commit_context,
     edit_context,
     freeze,
-    materialize,
     prepare_context,
 )
 from ..workflow import ConditionContext, OutputBindingContext, Workflow
-from .state import InvocationState, Occurrence
+from .result import (
+    InvocationResult,
+    InvocationState,
+    InvocationStatus,
+    SuspensionID,
+    SuspensionInfo,
+)
+from .state import NodeExecution, Occurrence, RuntimeState, Unit, WaitingSegment
 
 _logger = logging.getLogger(__name__)
 
-InvocationStatus = Literal[
-    "created",
-    "running",
-    "pausing",
-    "paused",
-    "cancelling",
-    "completed",
-    "failed",
-    "cancelled",
-]
-InvocationResultStatus = Literal["paused", "completed", "failed", "cancelled"]
 
+@dataclass(slots=True)
+class _Drive:
+    boundary: asyncio.Future[InvocationResult]
+    completions: asyncio.Queue[asyncio.Task[Any] | None] = field(
+        default_factory=asyncio.Queue
+    )
+    tasks: dict[asyncio.Task[Any], OccurrenceKey] = field(default_factory=dict)
+    maps: defaultdict[OccurrenceKey, set[asyncio.Task[Any]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    cancelled: set[asyncio.Task[Any]] = field(default_factory=set)
 
-@dataclass(frozen=True, slots=True)
-class InvocationResult:
-    invocation_id: str
-    status: InvocationResultStatus
-    outputs: dict[str, Any]
-    errors: tuple[ErrorInfo, ...]
+    def wake(self) -> None:
+        self.completions.put_nowait(None)
+
+    def submit(
+        self,
+        state: RuntimeState,
+        node: NodeIR,
+        key: OccurrenceKey,
+        execution: NodeExecution,
+        unit: Unit,
+    ) -> None:
+        task = asyncio.create_task(_run_slot(state, self, key, node, execution, unit))
+        self.tasks[task] = key
+        if node.definition.map is not None:
+            self.maps[key].add(task)
+        execution.active += 1
+        task.add_done_callback(self.completions.put_nowait)
+
+    def take(self, task: asyncio.Task[Any]) -> OccurrenceKey:
+        key = self.tasks.pop(task)
+        self.cancelled.discard(task)
+        if key in self.maps:
+            workers = self.maps[key]
+            workers.remove(task)
+            if not workers:
+                del self.maps[key]
+        return key
+
+    def cancel_map(self, key: OccurrenceKey) -> None:
+        current = asyncio.current_task()
+        for task in self.maps[key]:
+            if task is not current:
+                task.cancel()
+                self.cancelled.add(task)
 
 
 class Invocation:
@@ -84,273 +124,542 @@ class Invocation:
             else WorkflowCompiler().compile(workflow)
         )
         entry_id = _entry(ir, entry)
-        state = InvocationState(
+        self._id = uuid4().hex if invocation_id is None else invocation_id
+        self._ir: WorkflowIR | None = ir
+        self._state: RuntimeState | None = RuntimeState(
             ir,
             entry_id,
             _entry_input(ir.node(entry_id), input),
             prepare_context(context),
         )
-        self._id = uuid4().hex if invocation_id is None else invocation_id
-        self._status: InvocationStatus = "created"
-        self._execution: tuple[WorkflowIR, InvocationState] | None = (ir, state)
+        self._terminal: InvocationResult | None = None
         self._owner: asyncio.AbstractEventLoop | None = None
-        self._completions: asyncio.Queue[asyncio.Task[Any] | None] | None = None
-        self._pause_waiter: asyncio.Future[InvocationStatus] | None = None
-        self._cancel_waiter: asyncio.Future[InvocationResult] | None = None
+        self._active: _Drive | None = None
 
     @property
     def id(self) -> str:
         return self._id
 
     @property
-    def status(self) -> InvocationStatus:
-        return self._status
+    def result(self) -> InvocationResult:
+        """Read the current live observation or the final settled result."""
+        if self._terminal is not None:
+            return self._terminal
+        return InvocationResult(self._id, InvocationState(self._state.observation))
 
     async def run(self) -> InvocationResult:
-        """Drive an invocation to its next stable boundary."""
-        owner = self._admit("run", ("created", "paused"))
-        first_drive = self._status == "created"
-        self._owner = owner
-        self._status = "running"
-        assert self._execution is not None
-        ir, state = self._execution
-        completions: asyncio.Queue[asyncio.Task[Any] | None] = asyncio.Queue()
-        self._completions = completions
-        running: dict[asyncio.Task[Any], OccurrenceKey] = {}
-        try:
-            try:
-                if first_drive:
-                    scheduler = loop if ir.loop_regions else dag
-                    state.apply(scheduler.initialize(ir, state))
-                    _logger.debug(
-                        "Started workflow %s invocation %s", ir.workflow_id, self.id
-                    )
-                boundary = await self._drive(ir, state, completions, running)
-            except BaseException as exc:
-                if isinstance(exc, asyncio.CancelledError):
-                    self._begin_cancellation()
-                try:
-                    await self._cleanup(state, running)
-                except asyncio.CancelledError:
-                    # Preserve the error that stopped the drive after cleanup.
-                    pass
-                raise
-            if boundary != "paused":
-                await self._cleanup(state, running)
-            if self._status == "cancelling":
-                boundary = "cancelled"
-            return self._finish(boundary)
-        except asyncio.CancelledError:
-            try:
-                if self._cancel_waiter is None:
-                    self._publish("cancelled")
-                else:
-                    self._finish("cancelled")
-            except BaseException as exc:
-                self._publish_defect(exc)
-                raise
-            raise
-        except BaseException as exc:
-            self._publish_defect(exc)
-            raise
+        """Start or continue a paused invocation to its next stable boundary."""
+        owner, state = self._admit("run", ("created", "paused"))
+        return await self._drive(owner, state)
 
-    async def pause(self) -> InvocationStatus:
-        """Stop admitting nodes and wait for the boundary reached by the drive."""
-        owner = self._admit("pause", ("running",))
-        self._status = "pausing"
-        waiter = owner.create_future()
-        self._pause_waiter = waiter
-        self._wake_drive()
-        return await asyncio.shield(waiter)
+    async def pause(self) -> InvocationResult:
+        """Stop admitting segments and wait for a safe boundary."""
+        _, state = self._admit("pause", ("running", "suspended"))
+        if state.observation.status == "suspended":
+            return self._finish(state, "paused")
+        state.observation.status = "pausing"
+        drive = self._active
+        drive.wake()
+        return await asyncio.shield(drive.boundary)
 
     async def cancel(self) -> InvocationResult:
-        """Terminate execution, preserving previously committed outcomes."""
-        owner = self._admit("cancel", ("created", "running", "pausing", "paused"))
-        if self._status in ("created", "paused"):
-            self._begin_cancellation()
-            assert self._execution is not None
+        """Terminate execution and preserve previously committed products."""
+        _, state = self._admit(
+            "cancel", ("created", "running", "pausing", "paused", "suspended")
+        )
+        self._begin_cancellation(state)
+        drive = self._active
+        if drive is None:
             try:
-                state = self._execution[1]
-                state.cancel_ready()
-                state.discard_dependencies()
-                return self._finish("cancelled")
+                state.discard_execution()
             except BaseException as exc:
-                self._publish_defect(exc)
+                self._finish(state, "failed", error=exc)
                 raise
-        self._begin_cancellation()
-        waiter = owner.create_future()
-        self._cancel_waiter = waiter
-        self._wake_drive()
-        return await asyncio.shield(waiter)
+            return self._finish(state, "cancelled")
+        drive.wake()
+        return await asyncio.shield(drive.boundary)
+
+    async def resume(self, responses: Mapping[SuspensionID, Any]) -> InvocationResult:
+        """Atomically accept responses and wait for the resulting drive boundary."""
+        owner, state = self._admit("resume", ("running", "paused", "suspended"))
+        if not isinstance(responses, Mapping) or not responses:
+            raise InvocationControlError(
+                "Resume requires a non-empty response mapping."
+            )
+
+        ir = self._ir
+        batch: dict[SuspensionID, Any] = {}
+        for suspension_id, response in responses.items():
+            if not isinstance(suspension_id, str) or suspension_id in batch:
+                raise InvocationControlError("Resume requires distinct suspension IDs.")
+            waiting = state.suspensions.get(suspension_id)
+            if waiting is None:
+                raise InvocationControlError(
+                    f"Unknown suspension ID {suspension_id!r}."
+                )
+            handler = ir.node(waiting.occurrence[0]).continuations[waiting.continuation]
+            try:
+                batch[suspension_id] = handler.inputs[1].capture(response)
+            except ContractError as exc:
+                raise InvocationControlError(
+                    f"Invalid response to suspension {suspension_id!r}: {exc}"
+                ) from exc
+
+        for suspension_id, response in batch.items():
+            waiting = state.suspensions.pop(suspension_id)
+            del state.observation.suspensions[suspension_id]
+            execution = state.executions[waiting.occurrence]
+            execution.suspensions.remove(suspension_id)
+            waiting.unit.continuation = waiting.continuation, waiting.output, response
+            execution.enqueue(waiting.unit)
+            state.runnable[waiting.occurrence] = None
+        del responses, batch, response, waiting, execution
+
+        drive = self._active
+        if drive is None:
+            return await self._drive(owner, state)
+        drive.wake()
+        return await asyncio.shield(drive.boundary)
 
     def _admit(
         self, operation: str, allowed: tuple[InvocationStatus, ...]
-    ) -> asyncio.AbstractEventLoop:
-        if self._status not in allowed:
+    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState]:
+        state = self._state
+        status = (
+            state.observation.status
+            if state is not None
+            else self._terminal.state.status
+        )
+        if status not in allowed:
             raise InvocationControlError(
-                f"Cannot {operation} an invocation in state {self._status!r}."
+                f"Cannot {operation} an invocation in state {status!r}."
             )
         owner = asyncio.get_running_loop()
         if self._owner is not None and self._owner is not owner:
             raise InvocationControlError(
                 f"Cannot {operation} outside the owning event loop."
             )
-        return owner
+        return owner, state
 
-    def _wake_drive(self) -> None:
-        assert self._completions is not None
-        self._completions.put_nowait(None)
+    def _begin_cancellation(self, state: RuntimeState) -> None:
+        state.observation.status = "cancelling"
+        state.observation.suspensions.clear()
+        state.suspensions.clear()
 
-    def _begin_cancellation(self) -> None:
-        self._status = "cancelling"
-
-    async def _cleanup(
+    def _finish(
         self,
-        state: InvocationState,
-        running: dict[asyncio.Task[Any], OccurrenceKey],
-    ) -> None:
-        try:
-            state.cancel_ready()
-            for key in running.values():
-                state.cancel(state.occurrences[key])
-            state.discard_dependencies()
-        finally:
-            await cancel_tasks(running, on_cancel=self._begin_cancellation)
-
-    def _finish(self, status: InvocationResultStatus) -> InvocationResult:
-        if status == "paused":
-            result = InvocationResult(self.id, status, {}, ())
+        state: RuntimeState,
+        status: InvocationStatus,
+        *,
+        error: BaseException | None = None,
+    ) -> InvocationResult:
+        observation = state.observation
+        observation.status = status
+        if status in ("paused", "suspended"):
+            result = InvocationResult(self.id, InvocationState(observation.boundary()))
         else:
-            assert self._execution is not None
-            ir, state = self._execution
-            outputs = {
-                key: materialize(state.exit_outputs[key])
-                for key in ir.exit_node_ids
-                if key in state.exit_outputs
-            }
-            result = InvocationResult(self.id, status, outputs, tuple(state.errors))
-        self._publish(status, result)
+            observation.exit_ids = tuple(
+                key for key in observation.exit_ids if key in observation.outputs
+            )
+            result = InvocationResult(self.id, InvocationState(observation))
+            self._terminal = result
+            self._ir = self._state = self._owner = None
+        drive, self._active = self._active, None
+        if drive is not None:
+            if error is None:
+                drive.boundary.set_result(result)
+            else:
+                drive.boundary.set_exception(error)
+                drive.boundary.exception()
         return result
 
-    def _detach_drive(
-        self, status: InvocationResultStatus
-    ) -> tuple[
-        asyncio.Future[InvocationStatus] | None, asyncio.Future[InvocationResult] | None
-    ]:
-        self._status = status
-        self._completions = None
-        pause, cancel = self._pause_waiter, self._cancel_waiter
-        self._pause_waiter = self._cancel_waiter = None
-        if status != "paused":
-            self._execution = None
-            self._owner = None
-        return pause, cancel
-
-    def _publish(
-        self, status: InvocationResultStatus, result: InvocationResult | None = None
-    ) -> None:
-        pause, cancel = self._detach_drive(status)
-        if pause is not None:
-            pause.set_result(status)
-        if cancel is not None:
-            assert result is not None
-            cancel.set_result(result)
-
-    def _publish_defect(self, error: BaseException) -> None:
-        for waiter in self._detach_drive("failed"):
-            if waiter is not None:
-                waiter.set_exception(error)
-                # The accepted control caller may have stopped waiting.
-                waiter.exception()
-
     async def _drive(
-        self,
-        ir: WorkflowIR,
-        state: InvocationState,
-        completions: asyncio.Queue[asyncio.Task[Any] | None],
-        running: dict[asyncio.Task[Any], OccurrenceKey],
-    ) -> InvocationResultStatus:
-        scheduler = loop if ir.loop_regions else dag
-        fail_fast = ir.failure_policy == "fail_fast"
-        continue_branch = ir.failure_policy == "continue_running_branch"
-        errors = state.errors
-        key: OccurrenceKey | None = None
+        self, owner: asyncio.AbstractEventLoop, state: RuntimeState
+    ) -> InvocationResult:
+        ir = self._ir
+        first = state.observation.status == "created"
+        self._owner = owner
+        state.observation.status = "running"
+        drive = self._active = _Drive(owner.create_future())
+        scheduler = loop if state.uses_loops else dag
         try:
-            while self._status != "cancelling" and not (errors and fail_fast):
-                while self._status == "running" and state.ready:
-                    key = state.ready.popleft()
-                    node = ir.node(key[0])
-                    try:
-                        task = asyncio.create_task(
-                            execute_node(
-                                node,
-                                *_prepare_node(ir, node, state.occurrences[key], state),
-                            )
-                        )
-                    except ExecutionFailure as exc:
-                        _node_failed(ir, state, key, exc, running.values())
-                        if not continue_branch:
-                            break
-                        continue
-                    running[task] = key
-                    task.add_done_callback(completions.put_nowait)
-                if not running or (errors and fail_fast):
-                    break
+            try:
+                if first:
+                    state.apply(scheduler.initialize(ir, state))
+                    _logger.debug(
+                        "Started workflow %s invocation %s", ir.workflow_id, self.id
+                    )
+                status = await _drive_segments(ir, state, drive)
+            except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    self._begin_cancellation(state)
+                try:
+                    await _cleanup(state, drive)
+                except asyncio.CancelledError:
+                    # The original defect or driver cancellation takes precedence.
+                    pass
+                raise
+            if status not in ("paused", "suspended"):
+                await _cleanup(state, drive)
+                if state.observation.status == "cancelling":
+                    status = "cancelled"
+            return self._finish(state, status)
+        except asyncio.CancelledError:
+            self._finish(state, "cancelled")
+            raise
+        except BaseException as exc:
+            self._finish(state, "failed", error=exc)
+            raise
 
-                task = await completions.get()
-                while task is not None and self._status != "cancelling":
-                    key = running.pop(task)
-                    node = ir.node(key[0])
-                    output = None
-                    try:
-                        output = task.result()
-                        selected = _finalize(
-                            node, output, ir, state, route=not errors or continue_branch
-                        )
-                    except ExecutionFailure as exc:
-                        _node_failed(ir, state, key, exc, running.values())
-                    else:
-                        delta = (
-                            scheduler.complete(ir, state, key, selected)
-                            if selected is not None
-                            else None
-                        )
-                        state.complete(state.occurrences[key], output, delta)
-                    finally:
-                        del task, output
-                    if (errors and fail_fast) or completions.empty():
+
+async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
+    def native_cancel() -> None:
+        state.observation.status = "cancelling"
+
+    try:
+        state.discard_execution()
+        state.context = EMPTY_CONTEXT
+    finally:
+        try:
+            await cancel_tasks(
+                drive.tasks, already_cancelled=drive.cancelled, on_cancel=native_cancel
+            )
+        finally:
+            drive.tasks.clear()
+            drive.maps.clear()
+            drive.cancelled.clear()
+            while not drive.completions.empty():
+                drive.completions.get_nowait()
+
+
+async def _drive_segments(
+    ir: WorkflowIR, state: RuntimeState, drive: _Drive
+) -> InvocationStatus:
+    errors = state.observation.errors
+    fail_fast = ir.failure_policy == "fail_fast"
+    clock = asyncio.get_running_loop().time
+    key: OccurrenceKey | None = None
+    try:
+        while state.observation.status != "cancelling" and not (errors and fail_fast):
+            if state.observation.status == "running":
+                if state.retries:
+                    now = clock()
+                    while state.retries and state.retries[0][0] <= now:
+                        _, _, key, unit = heappop(state.retries)
+                        execution = state.executions[key]
+                        execution.delayed -= 1
+                        execution.enqueue(unit)
+                        state.runnable[key] = None
+                # An empty Map can finalize during admission and ready new nodes.
+                for _ in range(len(state.ready)):
+                    if not state.ready or (errors and fail_fast):
                         break
-                    task = completions.get_nowait()
+                    key = state.ready.popleft()
+                    _start_node(ir, state, key)
+                if not (errors and fail_fast):
+                    _admit_segments(ir, state, drive)
+            if errors and fail_fast:
+                break
 
-            if self._status == "cancelling":
-                return "cancelled"
-            if state.ready:
-                return "paused"
-            if not errors or continue_branch:
-                _check_quiescence(state)
-            if not errors and not state.exit_outputs:
-                raise WorkflowNoOutput("No structural exit completed.")
-        except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
-            errors.append(_failure_info(exc, key))
-        return "failed" if errors else "completed"
+            if state.observation.status == "pausing" and not drive.tasks:
+                if state.ready or state.executions:
+                    return "paused"
+                break
+
+            if state.ready and state.observation.status == "running":
+                await asyncio.sleep(0)
+                if drive.completions.empty():
+                    continue
+            if not drive.completions.empty():
+                task = drive.completions.get_nowait()
+            elif state.retries and state.observation.status == "running":
+                try:
+                    async with asyncio.timeout_at(state.retries[0][0]):
+                        task = await drive.completions.get()
+                except TimeoutError:
+                    continue
+            elif drive.tasks:
+                task = await drive.completions.get()
+            else:
+                break
+
+            while True:
+                if state.observation.status == "cancelling":
+                    break
+                if task is not None:
+                    key = drive.tasks[task]
+                    _settle_slot(ir, state, drive, task)
+                    del task
+                if (errors and fail_fast) or drive.completions.empty():
+                    break
+                task = drive.completions.get_nowait()
+
+        if state.observation.status == "cancelling":
+            return "cancelled"
+        if not errors or ir.failure_policy == "continue_running_branch":
+            check_quiescence(ir, state)
+        if not (errors and fail_fast):
+            if any(
+                execution.remaining != len(execution.suspensions or ())
+                for execution in state.executions.values()
+            ):
+                raise WorkflowStalled(
+                    "An unfinished node has work without a runnable or suspended segment."
+                )
+            if state.suspensions:
+                return "suspended"
+        if not errors and not state.observation.outputs:
+            raise WorkflowNoOutput("No structural exit completed.")
+    except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
+        errors.append(_failure_info(exc, key))
+    return "failed" if errors else "completed"
+
+
+def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None:
+    node = ir.node(key[0])
+    try:
+        prepared, context = _prepare_node(ir, node, state.occurrences[key], state)
+    except ExecutionFailure as exc:
+        _node_failed(ir, state, key, exc)
+        return
+
+    if node.definition.map is None:
+        execution = NodeExecution(prepared, context, 1)
+    elif prepared:
+        execution = NodeExecution(
+            prepared, context, len(prepared), [None] * len(prepared)
+        )
+    else:
+        _complete_node(
+            ir, state, key, node, None, NodeExecution(prepared, context, 0, [])
+        )
+        return
+    state.executions[key] = execution
+    state.runnable[key] = None
+
+
+def _take_unit(node: NodeIR, execution: NodeExecution) -> Unit | None:
+    if execution.pending:
+        return execution.pending.popleft()
+    size = len(execution.inputs) if node.definition.map is not None else 1
+    if execution.next_index == size:
+        return None
+    timeout = node.definition.timeout
+    unit = Unit(
+        execution.next_index, budget=None if timeout is None else timeout.seconds
+    )
+    execution.next_index += 1
+    return unit
+
+
+def _admit_segments(ir: WorkflowIR, state: RuntimeState, drive: _Drive) -> None:
+    while state.runnable:
+        key, _ = state.runnable.popitem(last=False)
+        node, execution = ir.node(key[0]), state.executions[key]
+        options = node.definition.map
+        limit = options.max_concurrency if options is not None else 1
+        while (
+            not execution.abandoned
+            and execution.active < limit
+            and (unit := _take_unit(node, execution)) is not None
+        ):
+            drive.submit(state, node, key, execution, unit)
+
+
+async def _run_slot(
+    state: RuntimeState,
+    drive: _Drive,
+    key: OccurrenceKey,
+    node: NodeIR,
+    execution: NodeExecution,
+    unit: Unit,
+) -> None:
+    options = node.definition.map
+    steps = 0
+    while not execution.abandoned and state.observation.status != "cancelling":
+        segment = execute_segment(
+            node,
+            execution.inputs[unit.index] if options is not None else execution.inputs,
+            execution.context,
+            unit.budget,
+            unit.continuation,
+        )
+        unit.continuation = None
+        try:
+            output = await segment
+        except ExecutionFailure as exc:
+            exc.detach()
+            if (
+                execution.abandoned
+                or state.observation.status == "cancelling"
+                or asyncio.current_task().cancelling()
+            ):
+                return
+            delay = retry_delay(node, unit.attempt, exc)
+            if delay is None:
+                if options is not None:
+                    exc.unit_index = unit.index
+                execution.failure = exc
+                state.abandon_units(key, execution)
+                if options is not None:
+                    drive.cancel_map(key)
+                return
+            unit.attempt += 1
+            timeout = node.definition.timeout
+            unit.budget = None if timeout is None else timeout.seconds
+            if delay:
+                state.retry_order += 1
+                execution.delayed += 1
+                heappush(
+                    state.retries,
+                    (
+                        asyncio.get_running_loop().time() + delay,
+                        state.retry_order,
+                        key,
+                        unit,
+                    ),
+                )
+                drive.wake()
+            else:
+                execution.enqueue(unit)
+        else:
+            if execution.abandoned or state.observation.status == "cancelling":
+                return
+            if isinstance(output, SegmentSuspension):
+                _suspend(state, key, node, execution, unit, output)
+            else:
+                execution.remaining -= 1
+                if options is None:
+                    execution.output = output
+                    execution.inputs = UNSET
+                    execution.context = EMPTY_CONTEXT
+                else:
+                    execution.outputs[unit.index] = output
+                    if options.aggregate is None:
+                        execution.inputs[unit.index] = UNSET
+            del output
+        finally:
+            del segment
+
+        steps += 1
+        if steps % 64 == 0:
+            await asyncio.sleep(0)
+        if state.observation.status != "running" or execution.abandoned:
+            return
+        unit = _take_unit(node, execution)
+        if unit is None:
+            return
+
+
+def _settle_slot(
+    ir: WorkflowIR, state: RuntimeState, drive: _Drive, task: asyncio.Task[Any]
+) -> None:
+    key = drive.take(task)
+    execution = state.executions[key]
+    execution.active -= 1
+    if task.cancelled():
+        if execution.failure is None:
+            raise RuntimeError(
+                "Execution segment was cancelled before the invocation settled."
+            )
+    else:
+        task.result()
+    if execution.failure is not None:
+        if not execution.active:
+            del state.executions[key]
+            _node_failed(ir, state, key, execution.failure)
+    else:
+        node = ir.node(key[0])
+        if not execution.remaining and not execution.active:
+            del state.executions[key]
+            state.runnable.pop(key, None)
+            _complete_node(ir, state, key, node, execution.output, execution)
+        elif execution.pending or (
+            node.definition.map is not None
+            and execution.next_index < len(execution.inputs)
+        ):
+            state.runnable[key] = None
+
+
+def _suspend(
+    state: RuntimeState,
+    key: OccurrenceKey,
+    node: NodeIR,
+    execution: NodeExecution,
+    unit: Unit,
+    suspended: SegmentSuspension,
+) -> None:
+    suspension_id = uuid4().hex
+    unit.budget = suspended.budget
+    state.suspensions[suspension_id] = WaitingSegment(
+        key, unit, suspended.continuation, suspended.output
+    )
+    state.observation.suspensions[suspension_id] = SuspensionInfo(
+        suspension_id, suspended.request
+    )
+    if execution.suspensions is None:
+        execution.suspensions = set()
+    execution.suspensions.add(suspension_id)
+    definition = node.definition
+    options = definition.map
+    if not (
+        (definition.retry is not None and unit.attempt < definition.retry.max_attempts)
+        or definition.stream is not None
+        or (options is not None and options.aggregate is not None)
+    ):
+        if options is None:
+            execution.inputs = UNSET
+        else:
+            execution.inputs[unit.index] = UNSET
+
+
+def _complete_node(
+    ir: WorkflowIR,
+    state: RuntimeState,
+    key: OccurrenceKey,
+    node: NodeIR,
+    output: Any,
+    execution: NodeExecution,
+) -> None:
+    continue_branch = ir.failure_policy == "continue_running_branch"
+    try:
+        if node.definition.map is not None:
+            output = finish_map(
+                node, execution.inputs, execution.outputs, execution.context
+            )
+        selected = _finalize(
+            node,
+            output,
+            ir,
+            state,
+            route=not state.observation.errors or continue_branch,
+        )
+    except ExecutionFailure as exc:
+        _node_failed(ir, state, key, exc)
+        return
+    scheduler = loop if state.uses_loops else dag
+    delta = (
+        scheduler.complete(ir, state, key, selected) if selected is not None else None
+    )
+    state.complete(state.occurrences[key], output, delta)
 
 
 def _node_failed(
     workflow: WorkflowIR,
-    state: InvocationState,
+    state: RuntimeState,
     key: OccurrenceKey,
     error: ExecutionFailure,
-    running: Iterable[OccurrenceKey],
 ) -> None:
-    first_failure = not state.errors
-    state.errors.append(_failure_info(error, key))
+    errors = state.observation.errors
+    first_failure = not errors
+    errors.append(_failure_info(error, key))
     if workflow.failure_policy == "continue_running_branch":
         scheduler = loop if state.uses_loops else dag
         state.fail(state.occurrences[key], scheduler.fail(workflow, state, key))
     else:
         state.fail(state.occurrences[key], None)
         if first_failure:
-            state.stop_scheduling(running)
+            state.stop_scheduling()
 
 
 def _entry(workflow: WorkflowIR, entry: str | None) -> str:
@@ -383,7 +692,7 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
 
 
 def _prepare_node(
-    workflow: WorkflowIR, node: NodeIR, occurrence: Occurrence, state: InvocationState
+    workflow: WorkflowIR, node: NodeIR, occurrence: Occurrence, state: RuntimeState
 ) -> tuple[Any, Mapping[str, Any]]:
     occurrence.status = "running"
     context = state.context
@@ -393,7 +702,7 @@ def _prepare_node(
         occurrence.activations[0].edge_id
     ):
         snapshot = state.outputs[occurrence.activations[0].source_occurrence_id]
-        # Map workers own their slots and clear them as each unit finishes.
+        # A Map owns its input slots and releases them as each unit finishes.
         prepared = snapshot if node.definition.map is None else list(snapshot)
     else:
         prepared = prepare_input(
@@ -411,30 +720,11 @@ def _prepare_node(
     return prepared, execution_context
 
 
-def _check_quiescence(state: InvocationState) -> None:
-    # Skipped occurrences and unselected edge records may remain after loop
-    # revival. An activation still owns a consumer and has work to deliver.
-    if (
-        state.dag_failed_inputs
-        or state.loop_failed_entries
-        or any(item.selected or item.failed for item in state.resolutions.values())
-    ):
-        raise WorkflowStalled("An edge dependency is still waiting for other inputs.")
-    if (
-        state.activated_scopes
-        or state.failed_scopes
-        or any(item.selected for item in state.boundaries.values())
-    ):
-        raise WorkflowStalled(
-            "A loop scope settled with unresolved boundary dependencies."
-        )
-
-
 def _finalize(
     node: NodeIR,
     output: Any,
     workflow: WorkflowIR,
-    state: InvocationState,
+    state: RuntimeState,
     *,
     route: bool,
 ) -> set[str] | None:

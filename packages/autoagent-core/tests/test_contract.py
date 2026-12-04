@@ -68,7 +68,7 @@ async def test_nested_model_instances_are_revalidated_on_input_and_output(
         await Invocation(single(Operator("consume", consume)), input=unchecked).run()
 
     result = await Invocation(single(Operator("produce", produce)), input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == "output_contract"
 
 
@@ -102,7 +102,7 @@ async def test_direct_edge_checks_distinct_destination_constraints(
         (Edge("value", "source", "end"),),
     )
     result = await Invocation(workflow, input=-1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == "input_contract"
 
 
@@ -144,7 +144,7 @@ async def test_subclass_edge_requires_an_explicit_model_projection() -> None:
         edges,
     )
     result = await Invocation(explicit, input="tern").run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["target"] == "tern"
 
 
@@ -332,7 +332,7 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
         (Edge("next", "store", "restore", check),),
     )
     result = await Invocation(workflow, input=input_record).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert type(result.outputs["restore"]) is Packet
     assert result.outputs["restore"].data[0].count == 4
     assert result.outputs["restore"].note == "extra"
@@ -433,7 +433,7 @@ async def test_context_edit_cannot_hide_a_model_in_an_untyped_collection() -> No
     result = await Invocation(
         single(Operator("produce", produce), output_binding=bind), input=1
     ).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].phase == "output_binding"
     assert "untyped" in result.errors[0].message
 
@@ -566,7 +566,7 @@ async def test_tagged_values_pass_through_hooks_and_map_without_aliasing() -> No
         (Edge("next", "source", "map"),),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert type(result.outputs["map"][0]) is MessageItem
     assert [part.text for part in result.outputs["map"][0].content] == [
         "original",

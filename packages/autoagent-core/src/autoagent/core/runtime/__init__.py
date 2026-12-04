@@ -1,15 +1,19 @@
 """Invocation execution entry point."""
 
-from .runtime import (
-    Invocation,
+from .result import (
     InvocationResult,
-    InvocationResultStatus,
+    InvocationState,
     InvocationStatus,
+    SuspensionID,
+    SuspensionInfo,
 )
+from .runtime import Invocation
 
 __all__ = [
     "Invocation",
     "InvocationResult",
-    "InvocationResultStatus",
+    "InvocationState",
     "InvocationStatus",
+    "SuspensionID",
+    "SuspensionInfo",
 ]

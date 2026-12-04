@@ -1,6 +1,7 @@
 """Loop routing and workflow lifetime scenarios."""
 
 import asyncio
+from dataclasses import replace
 from itertools import pairwise
 
 import pytest
@@ -15,12 +16,14 @@ from autoagent.core import (
     Node,
     Operator,
     OutputBindingContext,
+    RuntimeAPI,
+    Suspension,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
 )
 from autoagent.core.runtime import runtime as runtime_module
-from autoagent.core.runtime.state import InvocationState
+from autoagent.core.runtime.state import RuntimeState
 from autoagent.core.scheduler import loop
 
 
@@ -141,7 +144,7 @@ async def test_failed_loop_finishes_independent_work_and_stops_at_its_boundary()
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
         "loop body failed",
@@ -163,12 +166,12 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
     observed = []
     seen = []
 
-    class ObservedState(InvocationState):
+    class ObservedState(RuntimeState):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
             observed.append(self)
 
-    monkeypatch.setattr(runtime_module, "InvocationState", ObservedState)
+    monkeypatch.setattr(runtime_module, "RuntimeState", ObservedState)
 
     def fail(value: int) -> int:
         raise ValueError("inner loop failed")
@@ -206,7 +209,7 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "work",
         "inner loop failed",
@@ -264,7 +267,7 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
         "failed loop input",
@@ -313,7 +316,7 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].node_id == ("header" if fail_at_header else "first")
     assert result.errors[0].message == "shared loop failure"
     assert seen == []
@@ -349,7 +352,7 @@ async def test_scheduler_failure_is_not_masked_by_an_independent_node_failure() 
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert len(result.errors) == 2
     assert result.errors[0].message == "independent node failed"
     assert (result.errors[1].phase, result.errors[1].code) == (
@@ -462,7 +465,7 @@ async def test_inner_iterations_defer_cross_scope_exits(direct: bool) -> None:
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == (5 if direct else 6)
     assert rounds == [0, 3]
     assert latch_visits == ([3] if direct else [3, 6])
@@ -532,7 +535,7 @@ async def test_repeated_inner_loops_can_select_an_outer_back_edge(shape: str) ->
         )
     )
     result = await Invocation(Workflow("ancestor-back", nodes, edges), input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == limit
     if shape == "serial-self-loops":
         assert rounds == [0, 6]
@@ -574,7 +577,7 @@ async def test_multiple_entries_can_feed_one_loop_header(entry: str) -> None:
         ),
     )
     result = await Invocation(workflow, entry=entry, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == 3
     assert seen == [{f"{entry}-entry": 0}, {"repeat": 1}, {"repeat": 2}]
 
@@ -623,7 +626,7 @@ async def test_parallel_diamond_join_receives_only_its_current_loop_round() -> N
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == 3
     assert joined == [
         {"left-input": 1, "right-input": 2},
@@ -684,13 +687,13 @@ async def test_shared_header_switches_sibling_regions_and_revives_exit(
     result = await Invocation(workflow, input=0).run()
     assert reached == [2]
     if independent_failure:
-        assert result.status == "failed"
+        assert result.state.status == "failed"
         assert (result.errors[0].node_id, result.errors[0].message) == (
             "bad",
             "independent failure",
         )
     else:
-        assert result.status == "completed", result.errors
+        assert result.state.status == "completed", result.errors
         assert result.outputs["end"] == 2
 
 
@@ -741,7 +744,7 @@ async def test_shared_header_can_visit_later_siblings_before_exiting_to_join(
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["join"] == count
     assert seen == list(range(count))
 
@@ -820,7 +823,7 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     ir = WorkflowCompiler().compile(workflow)
     assert len(ir.loop_regions) == siblings + 1
     result = await Invocation(ir, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == limit
     assert seen == list(range(limit))
 
@@ -866,7 +869,7 @@ async def test_join_waits_across_switch_away_from_a_sibling_and_back() -> None:
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["join"] == 3
     assert seen == [{"initial-input": 0, "right-exit": 3}]
 
@@ -883,7 +886,7 @@ async def test_loop_rejects_selecting_both_continue_and_exit() -> None:
         ),
     )
     result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].code == "LOOP_BACK_EXIT_CONFLICT"
 
 
@@ -899,7 +902,7 @@ async def test_activated_loop_requires_a_back_edge_or_exit() -> None:
         ),
     )
     result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].code == "LOOP_NO_ROUTE"
 
 
@@ -960,7 +963,7 @@ async def test_loop_control_error_terminates_independent_work_under_all_policies
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=5).run()
-    assert (result.status, result.outputs) == ("failed", {"exit": 5})
+    assert (result.state.status, result.outputs) == ("failed", {"exit": 5})
     assert [(error.type, error.phase, error.code) for error in result.errors] == [
         ("LoopControlError", "scheduler", code)
     ]
@@ -1005,7 +1008,7 @@ async def test_parallel_loop_branches_cannot_both_continue_and_exit() -> None:
     )
     result = await Invocation(workflow, input=1).run()
     assert sorted(seen) == ["left", "right"]
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].code == "LOOP_BACK_EXIT_CONFLICT"
 
 
@@ -1037,7 +1040,7 @@ async def test_nested_loop_rejects_exits_that_close_different_scope_sets() -> No
         ),
     )
     result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].code == "LOOP_CONTROL_CONFLICT"
     assert "different scopes" in result.errors[0].message
 
@@ -1070,7 +1073,7 @@ async def test_zero_argument_header_can_follow_a_control_back_edge() -> None:
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == 3
     assert rounds == [1, 2, 3]
 
@@ -1110,7 +1113,7 @@ async def test_skipped_entry_resolves_its_join_input_outside_loop(entry: str) ->
         ),
     )
     result = await Invocation(workflow, entry=entry, input=1).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     expected = {"done": 3} if entry == "primary" else {"outside": 1, "done": 3}
     assert seen == [expected]
     assert result.outputs["join"] == sum(expected.values())
@@ -1228,7 +1231,7 @@ async def test_nested_regions_can_share_a_header(direct: bool) -> None:
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == (5 if direct else 8)
 
 
@@ -1266,7 +1269,7 @@ async def test_skipped_inner_loop_leaves_outer_exit_to_outer_scope() -> None:
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == 3
 
 
@@ -1321,7 +1324,7 @@ async def test_inner_exit_selected_as_outer_back_starts_only_one_iteration() -> 
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["exit"] == 3
 
 
@@ -1356,13 +1359,13 @@ async def test_dormant_sibling_publishes_skipped_join_input(selected: bool) -> N
         ),
     )
     result = await Invocation(workflow, input=5).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs == ({"early": 5, "join": 5} if selected else {"early": 5})
 
 
 def test_closed_loop_iterations_release_scheduling_state() -> None:
     ir = WorkflowCompiler().compile(self_loop(10_000))
-    state = InvocationState(ir, "start", 0, {})
+    state = RuntimeState(ir, "start", 0, {})
     state.apply(loop.initialize(ir, state))
     value = 0
     while state.ready:
@@ -1382,7 +1385,7 @@ def test_closed_loop_iterations_release_scheduling_state() -> None:
         assert len(state.boundaries) <= 1
         assert len(state.by_scope) <= 1
         assert len(state.outputs) <= 1
-    assert state.exit_outputs == {"end": 10_000}
+    assert state.observation.outputs == {"end": 10_000}
 
 
 def test_completed_root_occurrences_are_released_around_a_loop() -> None:
@@ -1406,7 +1409,7 @@ def test_completed_root_occurrences_are_released_around_a_loop() -> None:
         ),
     )
     ir = WorkflowCompiler().compile(workflow)
-    state = InvocationState(ir, "start", 0, {})
+    state = RuntimeState(ir, "start", 0, {})
     state.apply(loop.initialize(ir, state))
     while state.ready:
         key = state.ready.popleft()
@@ -1422,7 +1425,7 @@ def test_completed_root_occurrences_are_released_around_a_loop() -> None:
         state.complete(occurrence, value, loop.complete(ir, state, key, choices))
         if not occurrence.scope:
             assert key not in state.occurrences
-    assert state.exit_outputs == {"end": 3}
+    assert state.observation.outputs == {"end": 3}
     assert state.occurrences == {}
 
 
@@ -1460,5 +1463,210 @@ async def test_sibling_switch_delays_a_join_until_the_selected_body_runs() -> No
         ),
     )
     result = await Invocation(workflow, input=0).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["join"] == 2
+
+
+async def test_suspended_loop_body_can_resolve_join_after_multiple_iterations() -> None:
+    visits = []
+
+    def suspend(value: int) -> Suspension:
+        visits.append(value)
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def finish(value: int, response: int) -> int:
+        return value + response
+
+    def again(ctx: ConditionContext) -> bool:
+        return ctx.output < 5
+
+    def leave(ctx: ConditionContext) -> bool:
+        return ctx.output >= 5
+
+    def join(ctx: InputMappingContext) -> int:
+        return ctx.incoming["direct"] + ctx.incoming["exit"]
+
+    echo = Operator("identity", identity)
+    workflow = Workflow(
+        "suspended-loop-join",
+        (
+            Node("start", echo),
+            Node("header", echo),
+            Node(
+                "body", Operator("suspend", suspend, continuations={"finish": finish})
+            ),
+            Node("join", echo, input_mapping=join),
+        ),
+        (
+            Edge("enter", "start", "header"),
+            Edge("direct", "start", "join"),
+            Edge("body", "header", "body"),
+            Edge("back", "body", "header", again),
+            Edge("exit", "body", "join", leave),
+        ),
+    )
+    inv = Invocation(workflow, input=1)
+    first = await inv.run()
+    assert (
+        first.state.status == "suspended" and first.outputs == {} and first.errors == ()
+    )
+    second = await inv.resume({next(iter(first.state.suspensions)): 2})
+    assert (
+        second.state.status == "suspended"
+        and second.outputs == {}
+        and second.errors == ()
+    )
+    result = await inv.resume({next(iter(second.state.suspensions)): 2})
+    assert result.outputs == {"join": 6} and visits == [1, 3]
+
+
+async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration() -> (
+    None
+):
+    def suspend(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def route_again(value: int, response: int) -> int:
+        return value + response
+
+    def fail(value: int) -> int:
+        raise ValueError("loop body failed")
+
+    def join() -> int:
+        pytest.fail("The failed branch must prevent the join from executing.")
+
+    echo = Operator("echo", identity)
+    op = Operator("request", suspend, continuations={"finish": route_again})
+    inv = Invocation(
+        Workflow(
+            "failed-loop",
+            (
+                Node("start", echo),
+                Node("header", echo),
+                Node("peer", op),
+                Node("bad", Operator("bad", fail)),
+                Node("join", Operator("join", join)),
+                Node("exit", echo),
+            ),
+            (
+                Edge("enter", "start", "header"),
+                Edge("peer", "header", "peer"),
+                Edge("bad", "header", "bad"),
+                Edge("after-peer", "peer", "join"),
+                Edge("after-bad", "bad", "join"),
+                Edge("retry", "join", "header", route),
+                Edge("leave", "join", "exit", reject),
+            ),
+            failure_policy="continue_running_branch",
+        ),
+        input=1,
+    )
+    pending = await inv.run()
+    assert pending.state.status == "suspended"
+    assert [(error.node_id, error.message) for error in pending.errors] == [
+        ("bad", "loop body failed"),
+    ]
+    finished = await inv.resume({next(iter(pending.state.suspensions)): 3})
+    assert finished.state.status == "failed" and finished.errors == pending.errors
+    assert finished.state.suspensions == {} and finished.outputs == {}
+
+
+async def test_inner_suspension_preserves_self_and_outer_back_edges() -> None:
+    visited = []
+
+    def suspend(value: int) -> Suspension:
+        visited.append(value)
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def respond(value: int, step: int) -> int:
+        return value + step
+
+    def inner(ctx: ConditionContext) -> bool:
+        return ctx.output % 3 != 0
+
+    def outer(ctx: ConditionContext) -> bool:
+        return ctx.output % 3 == 0 and ctx.output < 6
+
+    def done(ctx: ConditionContext) -> bool:
+        return ctx.output == 6
+
+    echo = Operator("echo", identity)
+    workflow = Workflow(
+        "nested-suspensions",
+        (
+            Node("start", echo),
+            Node("outer", echo),
+            Node(
+                "inner", Operator("wait", suspend, continuations={"respond": respond})
+            ),
+            Node("end", echo),
+        ),
+        (
+            Edge("enter", "start", "outer"),
+            Edge("inner", "outer", "inner"),
+            Edge("repeat-inner", "inner", "inner", inner),
+            Edge("repeat-outer", "inner", "outer", outer),
+            Edge("end", "inner", "end", done),
+        ),
+    )
+    inv = Invocation(workflow, input=0)
+    result = await inv.run()
+    requests = []
+    for _ in range(6):
+        assert result.state.status == "suspended" and not result.errors
+        [key] = result.state.suspensions
+        requests.append(key)
+        result = await inv.resume({key: 1})
+    assert len(set(requests)) == 6
+    assert result.outputs == {"end": 6} and visited == list(range(6))
+
+
+async def test_suspended_loop_does_not_hide_an_unresolvable_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    complete = loop.complete
+
+    def lose_header_exit(workflow, state, key, selected):
+        delta = complete(workflow, state, key, selected)
+        return replace(
+            delta,
+            boundary_resolutions=tuple(
+                record
+                for record in delta.boundary_resolutions
+                if record.edge_id != "header-exit"
+            ),
+        )
+
+    monkeypatch.setattr(loop, "complete", lose_header_exit)
+
+    def suspend(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def finish(value: int, reply: int) -> int:
+        return value + reply
+
+    def end() -> int:
+        return 7
+
+    echo = Operator("echo", identity)
+    workflow = Workflow(
+        "loop-boundary-stall",
+        (
+            Node("start", echo),
+            Node("header", echo),
+            Node(
+                "body", Operator("suspend", suspend, continuations={"finish": finish})
+            ),
+            Node("exit", Operator("end", end)),
+        ),
+        (
+            Edge("enter", "start", "header"),
+            Edge("body", "header", "body"),
+            Edge("header-exit", "header", "exit", reject),
+            Edge("back", "body", "header", reject),
+            Edge("exit", "body", "exit", route),
+        ),
+    )
+    result = await Invocation(workflow, input=1).run()
+    assert result.state.status == "failed" and result.state.suspensions == {}
+    assert [error.type for error in result.errors] == ["WorkflowStalled"]

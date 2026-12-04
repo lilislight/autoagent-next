@@ -1,9 +1,7 @@
-"""Take ownership of node inputs and coordinate bounded Map execution."""
+"""Take ownership of node inputs and finish completed Maps."""
 
 from __future__ import annotations
 
-import asyncio
-from collections import deque
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any
@@ -12,15 +10,9 @@ from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
 from ..values import _FrozenList
-from ..workflow import AggregationContext, InputMappingContext, Map
+from ..workflow import AggregationContext, InputMappingContext
 from .hooks import call_hook
-from .unit import (
-    ExecutionFailure,
-    cancel_tasks,
-    execute_attempt,
-    execute_unit,
-    retry_delay,
-)
+from .unit import ExecutionFailure
 
 
 def prepare_input(
@@ -65,16 +57,15 @@ def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
     return [contract.capture_hook_value(item) for item in value]
 
 
-async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) -> Any:
-    options = node.definition.map
-    if options is None:
-        return await execute_unit(node, prepared, context)
-    outputs = await _map_units(node, prepared, context, options)
-    if options.aggregate is None:
+def finish_map(
+    node: NodeIR, prepared: list[Any], outputs: list[Any], context: Mapping[str, Any]
+) -> Any:
+    aggregate = node.definition.map.aggregate
+    if aggregate is None:
         return _FrozenList(outputs, typed=True)
     try:
         result = call_hook(
-            options.aggregate,
+            aggregate,
             AggregationContext(context, tuple(prepared), tuple(outputs)),
         )
     except Exception as exc:
@@ -84,106 +75,3 @@ async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) 
         return node.output_contract.capture_hook_value(result)
     except ContractError as exc:
         raise ExecutionFailure("output_contract", exc) from exc
-
-
-async def _map_units(
-    node: NodeIR,
-    inputs: list[Any],
-    context: Mapping[str, Any],
-    options: Map,
-) -> list[Any]:
-    if not inputs:
-        return []
-
-    loop = asyncio.get_running_loop()
-    outcome: asyncio.Future[None] = loop.create_future()
-    available = asyncio.Event()
-    retries: deque[tuple[int, int]] = deque()
-    timers: set[asyncio.TimerHandle] = set()
-    outputs: list[Any] = [None] * len(inputs)
-    next_index = 0
-    remaining = len(inputs)
-
-    def schedule_retry(index: int, attempt: int, delay: float) -> None:
-        def ready() -> None:
-            timers.remove(timer)
-            retries.append((index, attempt + 1))
-            available.set()
-
-        if delay:
-            timer = loop.call_later(delay, ready)
-            timers.add(timer)
-        else:
-            retries.append((index, attempt + 1))
-            available.set()
-
-    async def worker() -> None:
-        nonlocal next_index, remaining
-        steps = 0
-        while not outcome.done():
-            if retries:
-                index, attempt = retries.popleft()
-            elif next_index < len(inputs):
-                index = next_index
-                attempt = 1
-                next_index += 1
-            else:
-                available.clear()
-                await available.wait()
-                continue
-
-            try:
-                result = await execute_attempt(node, inputs[index], context)
-            except ExecutionFailure as failure:
-                failure.detach()
-                if outcome.done():
-                    return
-                delay = retry_delay(node, attempt, failure)
-                if delay is None:
-                    failure.unit_index = index
-                    outcome.set_exception(failure)
-                    return
-                schedule_retry(index, attempt, delay)
-            else:
-                if outcome.done():
-                    return
-                outputs[index] = result
-                del result
-                if options.aggregate is None:
-                    inputs[index] = UNSET
-                remaining -= 1
-                if remaining == 0:
-                    outcome.set_result(None)
-
-            steps += 1
-            if steps % 64 == 0:
-                await asyncio.sleep(0)
-
-    def worker_finished(task: asyncio.Task[None]) -> None:
-        if not outcome.done():
-            error = None if task.cancelled() else task.exception()
-            outcome.set_exception(
-                error
-                if error is not None
-                else RuntimeError("Map worker stopped before the Map settled.")
-            )
-
-    workers = [
-        asyncio.create_task(worker())
-        for _ in range(min(options.max_concurrency, len(inputs)))
-    ]
-    for worker_task in workers:
-        worker_task.add_done_callback(worker_finished)
-    try:
-        await outcome
-        return outputs
-    finally:
-        # The awaiting task can be cancelled after a worker reports a failure.
-        if outcome.done() and not outcome.cancelled():
-            outcome.exception()
-        for timer in timers:
-            timer.cancel()
-        if remaining:
-            inputs.clear()
-            outputs.clear()
-        await cancel_tasks(workers)

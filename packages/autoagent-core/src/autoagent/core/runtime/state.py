@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Mapping
+from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
+from heapq import heapify
 from typing import Any, Literal
 
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
-from ..errors import ErrorInfo
+from ..executor.unit import ExecutionFailure
 from ..scheduler.models import (
     Activation,
     BoundaryKey,
@@ -21,6 +22,8 @@ from ..scheduler.models import (
     ResolutionKey,
     SchedulerDelta,
 )
+from ..values import EMPTY_CONTEXT
+from .result import Observation, SuspensionID
 
 OccurrenceStatus = Literal[
     "ready", "running", "completed", "skipped", "failed", "cancelled"
@@ -39,7 +42,53 @@ class Occurrence:
         return (self.node_id, self.scope)
 
 
-class InvocationState:
+@dataclass(slots=True)
+class Unit:
+    index: int
+    attempt: int = 1
+    continuation: tuple[str, Any, Any] | None = None
+    budget: float | None = None
+
+
+@dataclass(slots=True)
+class NodeExecution:
+    inputs: Any
+    context: Mapping[str, Any]
+    remaining: int
+    outputs: list[Any] | None = None
+    next_index: int = 0
+    active: int = 0
+    delayed: int = 0
+    pending: deque[Unit] | None = None
+    suspensions: set[SuspensionID] | None = None
+    failure: ExecutionFailure | None = None
+    output: Any = UNSET
+    abandoned: bool = False
+
+    def enqueue(self, unit: Unit) -> None:
+        if self.pending is None:
+            self.pending = deque()
+        self.pending.append(unit)
+
+    def abandon(self) -> None:
+        self.abandoned = True
+        self.inputs = UNSET
+        self.context = EMPTY_CONTEXT
+        self.outputs = None
+        self.output = UNSET
+        self.pending = None
+        self.suspensions = None
+
+
+@dataclass(slots=True)
+class WaitingSegment:
+    occurrence: OccurrenceKey
+    unit: Unit
+    continuation: str
+    output: Any
+
+
+class RuntimeState:
     def __init__(
         self,
         workflow: WorkflowIR,
@@ -48,9 +97,15 @@ class InvocationState:
         context: Mapping[str, Any],
     ) -> None:
         self.entry = entry
+        self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
         self.context = context
         self.ready: deque[OccurrenceKey] = deque()
+        self.executions: dict[OccurrenceKey, NodeExecution] = {}
+        self.runnable: OrderedDict[OccurrenceKey, None] = OrderedDict()
+        self.suspensions: dict[SuspensionID, WaitingSegment] = {}
+        self.retries: list[tuple[float, int, OccurrenceKey, Unit]] = []
+        self.retry_order = 0
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
         self.completed_root_nodes: set[str] = set()
         self.failed_loop_roots: set[str] = set()
@@ -66,8 +121,6 @@ class InvocationState:
         self.failed_scopes: set[ExecutionScope] = set()
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
-        self.exit_outputs: dict[str, Any] = {}
-        self.errors: list[ErrorInfo] = []
         self.exit_ids = frozenset(workflow.exit_node_ids)
         self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
@@ -96,7 +149,7 @@ class InvocationState:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
         if occurrence.node_id in self.exit_ids:
-            self.exit_outputs[occurrence.node_id] = output
+            self.observation.outputs[occurrence.node_id] = output
         if delta is not None:
             self.outputs[key] = output
             self.apply(delta)
@@ -128,13 +181,44 @@ class InvocationState:
         while self.ready:
             self.cancel(self.occurrences[self.ready.popleft()])
 
-    def stop_scheduling(self, running: Iterable[OccurrenceKey]) -> None:
+    def stop_scheduling(self) -> None:
         self.cancel_ready()
-        self.occurrences = {key: self.occurrences[key] for key in running}
+        self.occurrences = {key: self.occurrences[key] for key in self.executions}
         self.by_scope.clear()
         self.activated_scopes.clear()
         self.completed_root_nodes.clear()
         self.discard_dependencies()
+
+    def abandon_units(self, key: OccurrenceKey, execution: NodeExecution) -> None:
+        self.runnable.pop(key, None)
+        if execution.suspensions is not None:
+            for suspension_id in execution.suspensions:
+                del self.suspensions[suspension_id]
+                del self.observation.suspensions[suspension_id]
+        if execution.delayed:
+            self.retries = [retry for retry in self.retries if retry[2] != key]
+            heapify(self.retries)
+            execution.delayed = 0
+        execution.abandon()
+
+    def discard_execution(self) -> None:
+        self.cancel_ready()
+        for key, execution in self.executions.items():
+            self.cancel(self.occurrences[key])
+            execution.abandon()
+        self.executions.clear()
+        self.runnable.clear()
+        self.suspensions.clear()
+        self.observation.suspensions.clear()
+        self.retries.clear()
+        self.discard_dependencies()
+        self.occurrences.clear()
+        self.completed_root_nodes.clear()
+        self.failed_loop_roots.clear()
+        self.by_scope.clear()
+        self.active_by_scope.clear()
+        self.activated_scopes.clear()
+        self.failed_scopes.clear()
 
     def discard_dependencies(self) -> None:
         """Release inputs and unconsumed data after admission stops."""

@@ -19,7 +19,7 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 from autoagent.core.runtime import runtime as runtime_module
-from autoagent.core.runtime.state import InvocationState, Occurrence, OccurrenceStatus
+from autoagent.core.runtime.state import Occurrence, OccurrenceStatus, RuntimeState
 from autoagent.core.scheduler.models import OccurrencePlan
 
 
@@ -59,16 +59,13 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
     release = asyncio.Event()
     events = []
     observed: dict[str, Occurrence] = {}
-    peer_state: list[InvocationState] = []
 
-    class ObservedState(InvocationState):
+    class ObservedState(RuntimeState):
         def _add(self, plan: OccurrencePlan, status: OccurrenceStatus) -> None:
             super()._add(plan, status)
             observed[plan.node_id] = self.occurrences[plan.id]
-            if plan.node_id == "peer":
-                peer_state.append(self)
 
-    monkeypatch.setattr(runtime_module, "InvocationState", ObservedState)
+    monkeypatch.setattr(runtime_module, "RuntimeState", ObservedState)
 
     async def peer(value: int) -> int:
         started.set()
@@ -143,7 +140,7 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
             else:
                 release.set()
     result = run.result()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.outputs == (
         {"peer-tail": 7} if policy == "continue_running_branch" else {}
     )
@@ -151,14 +148,11 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
         "failing",
         "condition",
     )
-    [state] = peer_state
     if policy == "fail_fast":
         assert events == ["peer-cleaned"]
         assert observed["peer"].status == "cancelled"
-        assert "peer-output" not in state.context
     else:
         assert observed["peer"].status == "completed"
-        assert state.context["peer-output"] == 7
         assert events == ["peer-returned", "peer-cleaned", "peer-committed"] + (
             ["peer-condition", "successor"]
             if policy == "continue_running_branch"
@@ -178,12 +172,12 @@ async def test_completion_batch_respects_commit_order_and_terminal_occurrences(
     returned = []
     committed = []
 
-    class ObservedState(InvocationState):
+    class ObservedState(RuntimeState):
         def _add(self, plan: OccurrencePlan, status: OccurrenceStatus) -> None:
             super()._add(plan, status)
             observed[plan.node_id] = self.occurrences[plan.id]
 
-    monkeypatch.setattr(runtime_module, "InvocationState", ObservedState)
+    monkeypatch.setattr(runtime_module, "RuntimeState", ObservedState)
 
     def succeed(value: int) -> int:
         returned.append("success")
@@ -219,7 +213,7 @@ async def test_completion_batch_respects_commit_order_and_terminal_occurrences(
         failure_policy=policy,
     )
     result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "first-failure",
         "first",
@@ -302,7 +296,7 @@ async def test_failed_input_mapping_blocks_its_route_and_control_join() -> None:
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].phase) == (
         "failed",
         "input_mapping",
@@ -343,7 +337,7 @@ async def test_join_waits_for_selected_predecessors_and_ignores_skips(
         ),
     )
     result = await Invocation(workflow, input=2).run()
-    assert result.status == "completed"
+    assert result.state.status == "completed"
     assert result.outputs["join"] == (23 if selected else 3)
 
 
@@ -399,12 +393,12 @@ async def test_isolated_entry_appears_in_outputs_only_when_selected() -> None:
         (Edge("connected", "start", "end"),),
     )
     connected = await Invocation(workflow, entry="start", input=3).run()
-    assert connected.status == "completed", connected.errors
+    assert connected.state.status == "completed", connected.errors
     assert connected.outputs == {"end": 3}
     assert visited == []
 
     standalone = await Invocation(workflow, entry="isolated", input=5).run()
-    assert standalone.status == "completed", standalone.errors
+    assert standalone.state.status == "completed", standalone.errors
     assert standalone.outputs == {"isolated": 5}
     assert visited == [5]
 
@@ -417,7 +411,7 @@ async def test_no_selected_exit_is_a_runtime_failure() -> None:
         (Edge("route", "start", "end", choose_never),),
     )
     result = await Invocation(workflow, input=4).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert result.errors[0].type == "WorkflowNoOutput"
 
 
@@ -488,7 +482,7 @@ async def test_binding_failure_and_condition_failure_do_not_run_successors() -> 
             (Edge("guard", "start", "end", broken_condition),),
         )
         result = await Invocation(workflow, input=5).run()
-        assert result.status == "failed"
+        assert result.state.status == "failed"
         assert result.errors[0].phase == phase
     assert [dict(item) for item in seen] == [{"value": 5}]
 
@@ -551,7 +545,7 @@ async def test_parallel_finalization_failure_waits_for_sibling_cleanup(
     )
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=1).run()
-    assert result.status == "failed"
+    assert result.state.status == "failed"
     assert (
         result.errors[0].node_id,
         result.errors[0].phase,

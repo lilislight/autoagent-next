@@ -263,7 +263,7 @@ async def main() -> None:
 
         async def run() -> None:
             result = await Invocation(ir, input=value, context=context).run()
-            assert result.status == "completed" and result.outputs == {
+            assert result.state.status == "completed" and result.outputs == {
                 ir.exit_node_ids[0]: expected
             }, (
                 name,

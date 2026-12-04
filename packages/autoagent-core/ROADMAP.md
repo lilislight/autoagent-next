@@ -21,7 +21,7 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 | 1 | Basic execution kernel | Complete |
 | 2 | Invocation Control | Complete (accepted baseline `18567ff`) |
 | 3 | Runtime API & Interaction | Design in progress |
-| 3.1 | Suspend & Resumable Execution | Requirements agreed; implementation pending |
+| 3.1 | Suspend & Resumable Execution | Implemented and verified |
 | 4 | Event & State Recovery | Planned |
 | 5 | Execution Extensibility | Planned |
 
@@ -118,7 +118,7 @@ The agreed functional requirements are in [PHASE3.1.md](../../PHASE3.1.md). They
 - Internal RuntimeState, public read-only InvocationState and unified InvocationResult observation/control returns. Cumulative committed exit outputs and confirmed errors persist through all boundaries. Terminal Invocation retains its final result, not execution state.
 - Minimal necessary residency, no live tasks at safe boundaries, no unnecessary history or payload copies. Establish the foundation for future durable load/unload, not actual persistence.
 
-Status: requirements agreed; implementation and verification pending. Baseline: `c68593dd4f417a8d4809659f4200af120fbc0f6a`.
+The [verification report](REPORT-RESUMABLE-EXECUTION.md) records the implementation and measurements against the accepted Phase 2 baseline. Full and isolated suites each passed 329 tests.
 
 #### Remaining Phase 3 interaction design
 
@@ -165,4 +165,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Implement and verify Phase 3.1 against [PHASE3.1.md](../../PHASE3.1.md) before closing this milestone. Then continue Phase 3 interaction design, building on the agreed resumable execution model. Do not treat remaining candidate capabilities as approved APIs. Record further decisions only after agreement.
+Review the Phase 3.1 verification results and continue Phase 3 interaction design on the resumable execution model. Record further decisions after agreement.

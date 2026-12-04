@@ -17,9 +17,12 @@ from .operator import Operator
 from .runtime import (
     Invocation,
     InvocationResult,
-    InvocationResultStatus,
+    InvocationState,
     InvocationStatus,
+    SuspensionID,
+    SuspensionInfo,
 )
+from .suspension import RuntimeAPI, Suspension
 from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
@@ -61,7 +64,7 @@ __all__ = [
     "InvocationContext",
     "InvocationControlError",
     "InvocationResult",
-    "InvocationResultStatus",
+    "InvocationState",
     "InvocationStatus",
     "JsonValue",
     "LoopControlError",
@@ -72,9 +75,13 @@ __all__ = [
     "OutputBinding",
     "OutputBindingContext",
     "RetryPolicy",
+    "RuntimeAPI",
     "Stream",
     "StreamContext",
     "StreamReducer",
+    "Suspension",
+    "SuspensionID",
+    "SuspensionInfo",
     "TimeoutPolicy",
     "UnitTimeoutError",
     "ValueContract",

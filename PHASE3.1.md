@@ -50,6 +50,7 @@ def execute(input):
     runtime = RuntimeAPI.current()
     return runtime.suspend(request=request, output=prepared_output)
 
+
 def execute_next(output, response):
     return final_result
 ```
@@ -57,7 +58,7 @@ def execute_next(output, response):
 The exact public access spelling may be chosen consistently during implementation.
 
 - Runtime API is bound to the currently executing segment/Attempt and cannot expose mutable RuntimeState. Independent invocations and parallel attempts have isolated execution capabilities.
-- Ordinary nested methods may obtain the current API or receive it from their caller, including across normal awaits within the segment. An API retained after its segment ends, or used in a different Attempt, cannot operate on stale or unrelated state. A continuation obtains its own active execution capability. Do not treat context propagation to unrelated/background tasks as indefinite authorization.
+- Ordinary nested methods may obtain the current API or receive it from their caller, including across normal awaits within the segment's asyncio Task. A separate Task does not inherit the capability. An API retained after its segment ends cannot operate, and each continuation obtains its own active capability.
 - Suspend takes a request, the current segment's output, and a declared continuation target. When exactly one continuation is registered, the target may be omitted; with multiple continuations a target is mandatory; with none, suspension is invalid. An unknown target is invalid. Static declarations must be checked at compilation; target choice and actual values from handler execution must be validated at runtime.
 - Suspend uses an explicit returned control result, not a control-flow exception or an awaitable retaining the original function stack. Constructing that result alone does not register a suspension. The handler must return it to the Executor; nested helpers must propagate it as a return value. Normal Python cleanup executes normally.
 - The request is the externally visible waiting message. The output is the data passed automatically to the next handler, not an Invocation or Node output. The external response is supplied by Resume. No additional business concept called continuation state is required.
@@ -73,12 +74,14 @@ Reuse the existing business-value validation, ownership, isolation and serializa
 | --- | --- |
 | Entry input | Existing Operator input contract |
 | Segment output | First parameter of the selected continuation |
-| External request | Supported serializable business value |
+| External request | `JsonValue`, following the existing untyped record contract |
 | Resume response | Second parameter of the selected continuation |
 | Normal terminal output | Operator's declared/inferred final output contract |
 | Stream chunks and reduced output | Existing Stream and Node output contracts |
 
 The compiler must validate declared handler signatures and static contract compatibility. Normal return annotations of handlers that can finish must agree with the Operator's final contract; a handler that only suspends need not produce a final business result. A suspension-capable return type can express a control result separately from its business result (for example a union). The control result must not be treated as a serializable business output. Inference and explicit contracts must support the case where entry only suspends and a continuation provides the final output or stream. Do not require static proof of dynamic suspension target selection or branch termination. Validate dynamic outputs and requests at suspension acceptance, and responses before resumption acceptance. Invalid handler-generated control results are execution/contract errors, not valid waiting records; external invalid responses are API errors and do not trigger Workflow Failure Policy.
+
+An explicit final Contract can accept narrower compatible terminal annotations. Without an explicit contract, the compiler infers a common final contract only when terminal business annotations agree. A returned suspension with an invalid target, request or segment output fails at the suspension contract boundary without retry. An unused suspension value has no execution effect.
 
 ## 5. Attempt, Unit and Occurrence progress
 
@@ -176,10 +179,12 @@ Accept indicates lifecycle admission only, not guaranteed operation success. Val
 Conceptual usage:
 
 ```python
-result = await invocation.resume({
-    "suspension_a": response_a,
-    "suspension_c": response_c,
-})
+result = await invocation.resume(
+    {
+        "suspension_a": response_a,
+        "suspension_c": response_c,
+    }
+)
 ```
 
 - A non-empty mapping from Suspension ID to response may satisfy any subset of the current valid suspensions. No implicit response for omitted IDs. Explicit None is a valid response only if the target contract permits it; omission is not a response.
@@ -233,6 +238,7 @@ Keep the existing TimeoutPolicy attached to the Attempt. Its budget is the sum o
 | Retry Backoff | No |
 
 - Preserve existing Timeout execution scope (including stream reduction, existing validation boundaries and cooperative interruption constraints). An execution budget exhausted before a valid suspension/result can be accepted is a timeout, not a successful suspend/complete. No budget reset on Resume. The next segment receives the remaining budget; a new Retry Attempt receives a fresh full budget. Use elapsed time accounting that can eventually be restored without depending on a prior live task or timer.
+- Suspension request and segment-output validation consume the segment budget. Ordinary final output validation keeps its existing position after the execution deadline check.
 - pausing does not freeze a still-running segment's timeout; when a segment ends or suspends it no longer consumes time. A paused invocation retains the budget necessary for continuation. Do not keep timing unused policies or retain full timing histories merely to enforce a budget.
 - Preserve existing timeout error and Retry semantics. A timeout is not an Invocation cancellation, and synchronous Python cannot be preempted arbitrarily.
 

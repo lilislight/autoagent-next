@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from ..contract import OperatorContract, ValueContract
 from ..workflow import Edge, FailurePolicy, Node
@@ -16,13 +16,21 @@ EdgeIR = Edge
 
 
 @dataclass(frozen=True, slots=True)
+class HandlerIR:
+    handler: Callable[..., Any]
+    is_async: bool
+    stream_kind: StreamKind | None
+    inputs: tuple[ValueContract, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class NodeIR:
     definition: Node
     contract: OperatorContract
     unit_output_contract: ValueContract
     output_contract: ValueContract
-    is_async: bool
-    stream_kind: StreamKind | None
+    entry: HandlerIR
+    continuations: Mapping[str, HandlerIR]
 
     @property
     def id(self) -> str:

@@ -70,11 +70,11 @@ async def test_retry_matches_exception_subclasses(matches: bool) -> None:
     )
     result = await Invocation(Workflow("retry", (node,), ()), input=4).run()
     if matches:
-        assert result.status == "completed", result.errors
+        assert result.state.status == "completed", result.errors
         assert result.outputs["work"] == 4
         assert calls == [4, 4]
     else:
-        assert result.status == "failed"
+        assert result.state.status == "failed"
         assert (result.errors[0].phase, result.errors[0].type) == (
             "operator",
             "Transient",
@@ -97,7 +97,7 @@ async def test_single_node_waits_for_its_retry_backoff() -> None:
         "work", Operator("work", work), retry=RetryPolicy(2, backoff_seconds=backoff)
     )
     result = await Invocation(Workflow("backoff", (node,), ()), input=1).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["work"] == 1
     assert len(started) == 2
     assert started[1] - started[0] >= backoff - 0.001
@@ -131,11 +131,11 @@ async def test_attempt_timeout_uses_retry_exception_filter(
     async with asyncio.timeout(2):
         result = await Invocation(Workflow("timeout-retry", (node,), ()), input=4).run()
     if retry_on is UnitTimeoutError:
-        assert result.status == "completed", result.errors
+        assert result.state.status == "completed", result.errors
         assert result.outputs["work"] == 4
         assert calls == [4, 4]
     else:
-        assert result.status == "failed"
+        assert result.state.status == "failed"
         assert (result.errors[0].phase, result.errors[0].type) == (
             "timeout",
             "UnitTimeoutError",
@@ -157,6 +157,6 @@ async def test_map_timeout_applies_to_each_unit() -> None:
     result = await Invocation(
         Workflow("map-timeout", (node,), ()), input=list(range(7))
     ).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     assert result.outputs["map"] == [0, 2, 4, 6, 8, 10, 12]
     assert clock() - started > timeout

@@ -152,7 +152,7 @@ async def test_list_reads_and_local_edits_preserve_previous_context_snapshots() 
     )
     initial = [{"values": [1]}, {"values": [9]}]
     result = await Invocation(workflow, input=1, context={"items": initial}).run()
-    assert result.status == "completed", result.errors
+    assert result.state.status == "completed", result.errors
     before, after_read, after_write = snapshots
     assert before is after_read
     assert before[1] is after_write[1]

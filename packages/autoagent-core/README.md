@@ -37,20 +37,48 @@ assert result.outputs == {"second": 42}
 - `WorkflowCompiler().compile(workflow)` validates definitions and returns a reusable `WorkflowIR`. `Invocation` accepts a definition or compiled IR. Workflows support DAGs, joins, conditionally routed edges and reducible nested loops.
 - A single-input node can take the upstream output directly. A data-consuming Join with multiple forward predecessors uses `InputMapping` to read selected outputs by edge ID. A zero-argument control node can join paths without retaining their payloads. Multiple structural entries require an explicit `entry`.
 - Hooks are synchronous. `OutputBinding` edits `ctx.context` directly and returns `None`. Successful writes are visible to subsequent edge conditions. Failed bindings discard their edits, and other hooks receive read-only snapshots.
-- Core schedules ready nodes with asyncio tasks. Synchronous operators run in the node's task and can block the event loop until they return. Async operators are awaited, and streams use native sync or async iteration. Timeout checks reject expired results at operator completion and stream chunk boundaries.
+- Core schedules segments with asyncio tasks. Synchronous handlers run directly and can block the event loop until they return. Async handlers are awaited, and streams use native sync or async iteration.
 - `Map` takes a list, runs bounded units and returns results in input order. `Aggregation` can consume the prepared inputs and outputs. `RetryPolicy.max_attempts` includes the first attempt. Each attempt receives an independent business value.
 - A stream reducer owns its state for one attempt. `initial()` must return fresh state each time it runs, including on retry. `add()` can update that state in place or return replacement state. Core validates and captures each chunk and the final result. Intermediate state can use lists, dictionaries, `TypedDict` values or data-only Pydantic models, and Core passes it directly between reducer callbacks. Use an explicit `ValueContract` if that state needs to be encoded.
 
 ## Invocation control
 
-Construct an `Invocation(workflow, input=…, context=…, entry=…, invocation_id=…)` on the caller's side. The optional ID defaults to a generated string. Creation validates and owns the input and Context before any operators execute. The first `run()` binds the invocation to its event loop until termination.
+Construct an `Invocation(workflow, input=…, context=…, entry=…, invocation_id=…)` on the caller's side. The optional ID defaults to a generated string. Creation validates and owns the input and Context. The first drive binds the invocation to its event loop until termination.
 
-- `run()` drives a created or paused invocation to a stable boundary. The caller can await or schedule it. Another `run()` resumes the same paused invocation.
-- `pause()` during a drive stops admitting nodes and waits for running occurrences to finish. It returns the actual boundary status, including a terminal status if all eligible work has settled.
-- `cancel()` on a created, running, pausing or paused invocation waits for cleanup and returns the terminal result. Cancellation can override an in-progress pause. A cancellation of the driving asyncio task still propagates `CancelledError` after cleanup. Cancelling an accepted control's waiter leaves the operation active.
-- The synchronous `id` and `status` properties remain available after termination. Illegal or duplicate operations raise `InvocationControlError`.
+- `run()` drives a created or paused invocation to its next stable boundary.
+- `pause()` stops admission of new segments and lets active segments settle. An invocation that is already suspended can be paused directly. Pause returns the actual boundary, which can be terminal when no legal work remains.
+- `resume(responses)` atomically accepts a nonempty mapping from suspension IDs to responses. It joins the current drive or starts a drive from paused or suspended. It returns the next stable boundary.
+- `cancel()` terminates unfinished work and waits for cleanup. It can override an in-progress pause. Cancelling the driving asyncio task propagates `CancelledError` after cleanup. Cancelling a caller that only waits for an accepted control leaves the operation active.
+- Illegal controls, unknown suspension IDs and invalid batch responses raise `InvocationControlError`.
 
-Every result has `invocation_id`, `status`, `outputs` and `errors`. Terminal `outputs` contains successfully committed structural exits in declaration order, including partial success on failure or cancellation. `errors` contains genuine failures in confirmation order as detached `ErrorInfo` values. A node error's `scope` identifies its loop regions and iterations. A paused result carries empty outputs and errors while the invocation retains both for final delivery.
+Each control returns an `InvocationResult` with `invocation_id`, `state`, `outputs` and `errors`. Read `result.state.status` and `result.state.suspensions` for lifecycle and waiting requests. `outputs` contains committed structural exits in declaration order, and `errors` contains confirmed `ErrorInfo` in confirmation order. Both remain cumulative across drives. `invocation.result` provides a read-only live observation while execution is unfinished. Control results describe their own stable boundary, and the final result remains available through `invocation.result` after termination. Output and request lookups return detached business values.
+
+### Operator suspension
+
+```python
+from autoagent.core import Invocation, Node, Operator, RuntimeAPI, Suspension, Workflow
+
+
+def prepare(value: int) -> Suspension:
+    return RuntimeAPI.current().suspend(request={"action": "confirm"}, output=value)
+
+
+def confirm(value: int, accepted: bool) -> int:
+    return value if accepted else 0
+
+
+op = Operator("prepare", prepare, continuations={"confirm": confirm})
+invocation = Invocation(Workflow("confirm", (Node("step", op),), ()), input=42)
+waiting = await invocation.run()
+assert waiting.state.status == "suspended"
+[request_id] = waiting.state.suspensions
+result = await invocation.resume({request_id: True})
+assert result.outputs == {"step": 42}
+```
+
+Return the `Suspension` value from the handler. Core accepts it after the handler exits and releases the segment's resources. A handler that can also finish declares a return such as `int | Suspension`. Select a continuation by name when more than one is declared. Its first parameter describes the segment output and its second describes the response. Requests use `JsonValue`. Runtime API access is confined to the segment's asyncio task and works across ordinary awaits.
+
+Map units release their concurrency slots when they suspend and reacquire capacity on resumption. Retry restarts the Operator entry with the original Unit input. Backoff continues to elapse while paused. Timeout adds the elapsed time of active segments within a single Attempt, including stream consumption and suspension validation. An ordinary terminal output follows the existing output-validation boundary. External waiting and paused intervals consume no Attempt budget. A stream may be the final continuation, and its reducer receives the original Unit input and Context snapshot.
 
 ## Failure policy
 
@@ -59,7 +87,7 @@ Set `Workflow.failure_policy` to one of these values. The policy applies when a 
 | Policy | On the first final node failure |
 | --- | --- |
 | `fail_fast` (default) | Cancel ready nodes and outstanding tasks, then await their cleanup. A task whose result is still awaiting commit is cancelled at the node level. |
-| `continue_running_node` | Cancel ready nodes and let the tasks already submitted finish and commit their `OutputBinding`. Edge evaluation and downstream scheduling stop after the failure. |
+| `continue_running_node` | Cancel ready nodes and let already admitted nodes finish their units, retries and continuations, subject to pause. Successful bindings still commit. Edge evaluation and downstream scheduling stop after the failure. |
 | `continue_running_branch` | Keep scheduling independent paths. A failed input fails its dependent node or Join without invoking its operator. An affected loop finishes independent work within its current iteration, then closes with failure and propagates failure through its exits. |
 
 A node completes when Core commits its result. Routing skips and policy cancellations have separate occurrence states. Successful Context bindings publish before edge conditions run, so their changes remain visible if a later condition fails. Genuine scheduler stalls report `WORKFLOW_STALLED` alongside earlier node errors. Core defects terminate the invocation and propagate as exceptions to the driver and accepted controls still awaiting their outcomes.
