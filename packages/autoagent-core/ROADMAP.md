@@ -18,9 +18,9 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 
 | Phase | Name | Status |
 | --- | --- | --- |
-| 1 | Basic execution kernel | Substantially complete |
-| 2 | Invocation Control | Implemented |
-| 3 | System Command & Interaction | Next: design discussion |
+| 1 | Basic execution kernel | Complete |
+| 2 | Invocation Control | Complete (accepted baseline `18567ff`) |
+| 3 | System Command & Interaction | Design in progress |
 | 4 | Event & State Recovery | Planned |
 | 5 | Execution Extensibility | Planned |
 
@@ -96,6 +96,8 @@ Evaluate admission and failure confirmation in the owning execution environment'
 - Accepted cancellation preserves committed outputs and recorded errors. Cancelling a control waiter leaves its accepted operation active. Native drive cancellation propagates after shared cleanup.
 - Core defects close execution, publish the failed lifecycle state and propagate to the driver and accepted controls. A genuine scheduler stall is recorded alongside earlier failures. A normal run with no successful exit and no earlier error reports `WorkflowNoOutput`.
 
+**Acceptance:** Phase 2 is complete at `18567ffd8d5e88ac9a8f6870ee826eb17cef3da7`, which also establishes the accepted Phase 1 + 2 baseline. The final review addressed Map worker failure propagation, early release of abandoned dependencies, discarded Map results during cancellation, and prevention of retry after cancellation. `LoopControlError` is an invocation-level scheduling error outside node failure policy. The [implementation and verification report](REPORT-INVOCATION-CONTROL.md) records 308 passing tests (both full and isolated suites), successful lint/format/build checks, and a +0.34% median change across 30 quick benchmark cases for the final fix relative to `6fc98c0`. These are reported verification results, not a guarantee of defect-free execution. The existing public API, execution semantics and module boundaries are the baseline for Phase 3; future bug fixes remain permitted.
+
 Waiting and durable suspension are deferred to Phases 3 and 4.
 
 ### Phase 3 — System Command & Interaction
@@ -150,4 +152,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Start Phase 3 design discussion at the Invocation Control boundary. Define how waiting and inter-invocation interaction compose with the existing execution and ownership rules.
+Phase 3 design is now in progress. Start at the Invocation Control boundary: define the distinction between Operator and System Command, waiting and resumption semantics, and interaction with the external execution environment. Then settle inter-invocation calls, signals and timers/select. The listed capabilities are design scope, not approved concrete APIs or implementation contracts. Record new decisions only after agreement.
