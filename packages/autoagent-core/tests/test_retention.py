@@ -149,6 +149,92 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     assert refs[0]() is None
 
 
+async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() -> None:
+    buffered, committed, error_ready, cleaning, release = (
+        asyncio.Event() for _ in range(5)
+    )
+    intermediate, exits = [], []
+
+    def identity(value: int) -> int:
+        return value
+
+    def produce(value: int) -> dict[str, str]:
+        return {"payload": "x" * 4_000_000}
+
+    def buffer(ctx: OutputBindingContext) -> None:
+        intermediate.append(weakref.ref(ctx.output))
+        buffered.set()
+
+    def commit(ctx: OutputBindingContext) -> None:
+        exits.append(weakref.ref(ctx.output))
+        committed.set()
+
+    async def fail_after_publication(value: int) -> int:
+        await buffered.wait()
+        await committed.wait()
+        return value
+
+    def fail(ctx: OutputBindingContext) -> None:
+        error_ready.set()
+        raise ValueError("confirmed branch failure")
+
+    async def late(value: int) -> int:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+        return value
+
+    def join(ctx: InputMappingContext) -> int:
+        raise AssertionError("the Join never receives its late input")
+
+    echo = Operator("echo", identity)
+    payload = Operator("produce", produce)
+    workflow = Workflow(
+        "cancel-unresolved-join",
+        (
+            Node("start", echo),
+            Node("produce", payload, output_binding=buffer),
+            Node("exit", payload, output_binding=commit),
+            Node(
+                "error", Operator("fail", fail_after_publication), output_binding=fail
+            ),
+            Node("late", Operator("late", late)),
+            Node("join", echo, input_mapping=join),
+        ),
+        (
+            Edge("produce", "start", "produce"),
+            Edge("exit", "start", "exit"),
+            Edge("error", "start", "error"),
+            Edge("late", "start", "late"),
+            Edge("payload", "produce", "join"),
+            Edge("pending", "late", "join"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=0)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await error_ready.wait()
+        assert intermediate[0]() is not None and exits[0]() is not None
+        cancel = tasks.create_task(invocation.cancel())
+        try:
+            await cleaning.wait()
+            assert invocation.status == "cancelling"
+            assert not cancel.done() and not drive.done()
+            assert intermediate[0]() is None
+            assert exits[0]() is not None
+        finally:
+            release.set()
+    result = cancel.result()
+    assert drive.result() is result
+    assert result.status == "cancelled"
+    assert tuple(result.outputs) == ("exit",)
+    assert len(result.outputs["exit"]["payload"]) == 4_000_000
+    assert [error.message for error in result.errors] == ["confirmed branch failure"]
+
+
 class Payload(BaseModel):
     content: str
 

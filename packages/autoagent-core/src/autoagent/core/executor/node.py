@@ -135,18 +135,15 @@ async def _map_units(
             try:
                 outputs[index] = await execute_attempt(node, inputs[index], context)
             except ExecutionFailure as failure:
-                delay = retry_delay(node, attempt, failure)
                 failure.detach()
+                if outcome.done():
+                    return
+                delay = retry_delay(node, attempt, failure)
                 if delay is None:
                     failure.unit_index = index
-                    if not outcome.done():
-                        outcome.set_exception(failure)
+                    outcome.set_exception(failure)
                     return
                 schedule_retry(index, attempt, delay)
-            except Exception as exc:  # noqa: BLE001 - propagate worker failure to its owner
-                if not outcome.done():
-                    outcome.set_exception(exc)
-                return
             else:
                 if options.aggregate is None:
                     inputs[index] = UNSET
@@ -158,14 +155,28 @@ async def _map_units(
             if steps % 64 == 0:
                 await asyncio.sleep(0)
 
+    def worker_finished(task: asyncio.Task[None]) -> None:
+        if not outcome.done():
+            error = None if task.cancelled() else task.exception()
+            outcome.set_exception(
+                error
+                if error is not None
+                else RuntimeError("Map worker stopped before the Map settled.")
+            )
+
     workers = [
         asyncio.create_task(worker())
         for _ in range(min(options.max_concurrency, len(inputs)))
     ]
+    for worker_task in workers:
+        worker_task.add_done_callback(worker_finished)
     try:
         await outcome
         return outputs
     finally:
+        # The awaiting task can be cancelled after a worker reports a failure.
+        if outcome.done() and not outcome.cancelled():
+            outcome.exception()
         for timer in timers:
             timer.cancel()
         if remaining:

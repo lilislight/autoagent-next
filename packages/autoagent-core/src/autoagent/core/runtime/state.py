@@ -134,11 +134,17 @@ class InvocationState:
         self.by_scope.clear()
         self.activated_scopes.clear()
         self.completed_root_nodes.clear()
+        self.discard_dependencies()
+
+    def discard_dependencies(self) -> None:
+        """Release inputs and unconsumed data after admission stops."""
         self.input = UNSET
         self.resolutions.clear()
         self.boundaries.clear()
         self.dag_inputs.clear()
+        self.dag_failed_inputs.clear()
         self.loop_inputs.clear()
+        self.loop_failed_entries.clear()
         self.consumers.clear()
         self.outputs.clear()
 

@@ -9,10 +9,12 @@ from autoagent.core import (
     Condition,
     ConditionContext,
     Edge,
+    FailurePolicy,
     InputMappingContext,
     Invocation,
     Node,
     Operator,
+    OutputBindingContext,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -899,6 +901,71 @@ async def test_activated_loop_requires_a_back_edge_or_exit() -> None:
     result = await Invocation(workflow, input=1).run()
     assert result.status == "failed"
     assert result.errors[0].code == "LOOP_NO_ROUTE"
+
+
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+@pytest.mark.parametrize(
+    ("condition", "code"),
+    [(reject, "LOOP_NO_ROUTE"), (route, "LOOP_BACK_EXIT_CONFLICT")],
+)
+async def test_loop_control_error_terminates_independent_work_under_all_policies(
+    policy: FailurePolicy, condition: Condition, code: str
+) -> None:
+    entered, published, cleaned = (asyncio.Event() for _ in range(3))
+    rerouted = []
+
+    async def healthy(value: int) -> int:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            cleaned.set()
+        return value
+
+    def publish(ctx: OutputBindingContext) -> None:
+        published.set()
+
+    async def head(value: int) -> int:
+        await entered.wait()
+        await published.wait()
+        return value
+
+    def tail(value: int) -> int:
+        rerouted.append(value)
+        return value
+
+    op = Operator("echo", identity)
+    workflow = Workflow(
+        "loop-control-failure",
+        (
+            Node("start", op),
+            Node("exit", op, output_binding=publish),
+            Node("healthy", Operator("healthy", healthy)),
+            Node("tail", Operator("tail", tail)),
+            Node("head", Operator("head", head)),
+            Node("loop-exit", op),
+        ),
+        (
+            Edge("early-exit", "start", "exit"),
+            Edge("healthy", "start", "healthy"),
+            Edge("tail", "healthy", "tail"),
+            Edge("loop", "start", "head"),
+            Edge("back", "head", "head", condition),
+            Edge("out", "head", "loop-exit", condition),
+        ),
+        failure_policy=policy,
+    )
+    async with asyncio.timeout(2):
+        result = await Invocation(workflow, input=5).run()
+    assert (result.status, result.outputs) == ("failed", {"exit": 5})
+    assert [(error.type, error.phase, error.code) for error in result.errors] == [
+        ("LoopControlError", "scheduler", code)
+    ]
+    assert cleaned.is_set()
+    assert rerouted == []
 
 
 async def test_parallel_loop_branches_cannot_both_continue_and_exit() -> None:

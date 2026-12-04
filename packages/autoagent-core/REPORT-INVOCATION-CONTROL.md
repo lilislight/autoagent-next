@@ -36,3 +36,34 @@ The independent failure workload recorded all 10,000 genuine errors, with about 
 A paused, partially failed invocation retained a 100 MB committed payload. Cancellation returned it alongside the original failure. Peak traced memory was 100,047,949 B. With the invocation still reachable and its returned result released, traced memory was 7,237 B. These figures describe Python allocations in the measured workloads.
 
 Controls are cooperative and bound to the owning loop. Synchronous operators can delay control admission, and pause waits for the complete node occurrence. Cross-environment migration and durable suspension remain deferred.
+
+## Final review follow-up
+
+Compared with `ee5c88b`. The existing public control and result contracts still apply.
+
+### Map worker defects
+
+The baseline could strand the Map when a worker failed in retry bookkeeping or exited with an unexpected cancellation. A worker defect during cleanup could also be lost behind a unit failure or native cancellation. Worker task completion now wakes an unsettled Map, and shared task cleanup propagates internal faults after the remaining tasks settle. Abandoned operator failures still leave cancellation intact, and a retryable cleanup error no longer installs a new retry timer. Regressions cover attempt and retry faults, failure of another unit, explicit cancellation, repeated native cancellation, and delivery of the defect to the driver and accepted controls. [Invocation tests](tests/test_invocation.py)
+
+### Cancellation retention
+
+Terminal cleanup releases buffered activations and their intermediate outputs before waiting for tasks to finish. A gated cancellation exercise used an unresolved Join with a 100 MB input, a separate committed 100 MB exit and one confirmed branch failure. The cleanup gate remained closed for 50 ms before sampling. Both versions returned the committed exit and original error.
+
+| Traced allocation | Baseline | Follow-up |
+| --- | ---: | ---: |
+| Before cancellation | 200,050,954 B | 200,050,954 B |
+| While cleanup is still blocked | 200,053,634 B | 100,052,865 B |
+| With the terminal result held | 100,030,653 B | 100,030,661 B |
+| After releasing the result while Invocation remains live | 9,729 B | 9,729 B |
+
+Peak allocation occurred before cancellation. The regression test checks the two snapshot lifetimes directly using weak references. [Retention tests](tests/test_retention.py)
+
+### Loop control errors
+
+Both `LOOP_NO_ROUTE` and `LOOP_BACK_EXIT_CONFLICT` produce an invocation-level `LoopControlError` with phase `scheduler` under `fail_fast`, `continue_running_node` and `continue_running_branch`. In all six cases the invocation failed, cancelled and awaited the independent running branch, and kept the already committed exit. The healthy branch's successor never ran. This matches the baseline behavior for these scheduler errors. [Loop tests](tests/test_loops.py)
+
+### Verification and timing
+
+Full and isolated pytest each passed **294 tests**, with runtime warnings and unraisable exceptions treated as errors. Ruff lint and formatting passed, and the wheel and source distribution built successfully.
+
+The existing quick Core benchmark ran seven samples per case on Python 3.12.16 with Pydantic 2.14.4. Its median relative change across cases was **−0.36%**. One synchronous 100-item Map took 0.399 → 0.424 ms. Alternating baseline and follow-up rechecks showed an extra 0.016–0.023 ms for that small Map and changes between −1.25% and +0.32% across the 100,000-item synchronous and yielding Maps. The added completion callback runs once per worker. [Core benchmark](benchmarks/run_phase11.py)

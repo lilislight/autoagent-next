@@ -26,6 +26,7 @@ from autoagent.core import (
     WorkflowCompiler,
     WorkflowStalled,
 )
+from autoagent.core.executor import node as map_executor
 from autoagent.core.runtime import runtime as runtime_module
 
 
@@ -635,6 +636,157 @@ async def test_core_defect_propagates_to_drive_and_accepted_controls(
         (RuntimeError, "core defect")
     ] * len(waiters)
     await rejects(invocation, "run", "pause", "cancel")
+
+
+@pytest.mark.parametrize(
+    "scenario", ["attempt", "retry", "other_failed", "explicit_cancel", "native_cancel"]
+)
+async def test_map_worker_defect_reaches_drive_and_accepted_controls(
+    scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, trigger, cleaning, release, cleaned = (asyncio.Event() for _ in range(5))
+    original_attempt = map_executor.execute_attempt
+
+    def operator(value: int) -> int:
+        raise ValueError("ordinary unit failure")
+
+    async def attempt(node: Any, value: int, context: Any) -> int:
+        if value == 0:
+            await trigger.wait()
+            if scenario == "attempt":
+                raise RuntimeError("Map worker defect")
+            return await original_attempt(node, value, context)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+            cleaned.set()
+            if scenario not in ("attempt", "retry"):
+                raise RuntimeError("Map worker defect") from None
+            raise
+        return value
+
+    def retry_delay(*args: Any) -> None:
+        raise RuntimeError("Map worker defect")
+
+    monkeypatch.setattr(map_executor, "execute_attempt", attempt)
+    if scenario == "retry":
+        monkeypatch.setattr(map_executor, "retry_delay", retry_delay)
+    workflow = Workflow(
+        "map-worker-defect",
+        (Node("exit", Operator("map", operator), map=Map(2)),),
+        (),
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=[0, 1])
+    drive = asyncio.create_task(invocation.run())
+    calls: list[asyncio.Task[Any]] = [drive]
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            calls.append(await request(invocation, invocation.pause(), "pausing"))
+            if scenario == "explicit_cancel":
+                calls.append(
+                    await request(invocation, invocation.cancel(), "cancelling")
+                )
+            elif scenario == "native_cancel":
+                drive.cancel()
+            else:
+                trigger.set()
+            await cleaning.wait()
+            assert all(not call.done() for call in calls)
+            if scenario == "native_cancel":
+                drive.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            results = await asyncio.gather(*calls, return_exceptions=True)
+    finally:
+        release.set()
+        for call in calls:
+            if not call.done():
+                call.cancel()
+        await asyncio.gather(*calls, return_exceptions=True)
+
+    assert cleaned.is_set()
+    assert invocation.status == "failed"
+    assert [(type(result), str(result)) for result in results] == [
+        (RuntimeError, "Map worker defect")
+    ] * len(calls)
+    await rejects(invocation, "run", "pause", "cancel")
+
+
+async def test_unexpected_map_worker_cancellation_does_not_strand_the_drive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def cancelled_attempt(*args: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(map_executor, "execute_attempt", cancelled_attempt)
+    invocation = Invocation(
+        Workflow(
+            "worker-cancelled",
+            (Node("exit", Operator("echo", identity), map=Map(1)),),
+            (),
+        ),
+        input=[1],
+    )
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError, match="Map worker .* before"):
+            await invocation.run()
+    assert invocation.status == "failed"
+
+
+async def test_cancelled_map_does_not_schedule_a_retry_for_cleanup_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    backoff = 60.0
+    timers = []
+    schedule = asyncio.get_running_loop().call_later
+
+    def call_later(delay: float, *args: Any, **kwargs: Any) -> asyncio.TimerHandle:
+        timer = schedule(delay, *args, **kwargs)
+        if delay == backoff:
+            timers.append(timer)
+        return timer
+
+    async def operator(value: int) -> int:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ValueError("retryable error during abandoned work") from None
+        return value
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "call_later", call_later)
+    invocation = Invocation(
+        Workflow(
+            "cancelled-retry",
+            (
+                Node(
+                    "exit",
+                    Operator("map", operator),
+                    map=Map(1),
+                    retry=RetryPolicy(2, backoff),
+                ),
+            ),
+            (),
+        ),
+        input=[1],
+    )
+    try:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            drive = tasks.create_task(invocation.run())
+            await entered.wait()
+            result = await invocation.cancel()
+        assert result is drive.result()
+        assert (result.status, result.errors) == ("cancelled", ())
+        assert not timers
+    finally:
+        for timer in timers:
+            timer.cancel()
 
 
 async def test_genuine_stall_is_appended_after_recorded_node_failure(

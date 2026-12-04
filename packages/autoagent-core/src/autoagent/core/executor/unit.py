@@ -210,7 +210,7 @@ def _reducer_call(handler: Callable[..., Any], *args: Any) -> Any:
 async def cancel_tasks(
     tasks: Iterable[asyncio.Task[Any]], *, on_cancel: Callable[[], None] | None = None
 ) -> None:
-    """Cancel children once and let cleanup finish across repeated parent cancels."""
+    """Settle cancelled children and surface internal defects after cleanup."""
     tasks = tuple(tasks)
     if not tasks:
         return
@@ -225,5 +225,10 @@ async def cancel_tasks(
             cancellation = exc
             if on_cancel is not None:
                 on_cancel()
+    for task in tasks:
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None and not isinstance(error, ExecutionFailure):
+                raise error
     if cancellation is not None:
         raise cancellation

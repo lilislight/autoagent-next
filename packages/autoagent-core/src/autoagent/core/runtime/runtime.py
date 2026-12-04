@@ -170,7 +170,9 @@ class Invocation:
             self._begin_cancellation()
             assert self._execution is not None
             try:
-                self._execution[1].cancel_ready()
+                state = self._execution[1]
+                state.cancel_ready()
+                state.discard_dependencies()
                 return self._finish("cancelled")
             except BaseException as exc:
                 self._publish_defect(exc)
@@ -211,17 +213,9 @@ class Invocation:
             state.cancel_ready()
             for key in running.values():
                 state.cancel(state.occurrences[key])
+            state.discard_dependencies()
         finally:
-            try:
-                await cancel_tasks(running, on_cancel=self._begin_cancellation)
-            finally:
-                for task in running:
-                    if not task.cancelled():
-                        error = task.exception()
-                        if error is not None and not isinstance(
-                            error, ExecutionFailure
-                        ):
-                            raise error
+            await cancel_tasks(running, on_cancel=self._begin_cancellation)
 
     def _finish(self, status: InvocationResultStatus) -> InvocationResult:
         if status == "paused":
