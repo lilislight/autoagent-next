@@ -19,7 +19,7 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 | Phase | Name | Status |
 | --- | --- | --- |
 | 1 | Basic execution kernel | Substantially complete |
-| 2 | Invocation Control | Next: design discussion |
+| 2 | Invocation Control | Design in progress |
 | 3 | System Command & Interaction | Planned |
 | 4 | Event & State Recovery | Planned |
 | 5 | Execution Extensibility | Planned |
@@ -43,12 +43,59 @@ The failure policy follow-up adds terminal failed and cancelled node occurrences
 
 **Goal:** Make a single invocation independently observable and controllable while it executes.
 
-- Runtime and invocation relationship, stable invocation identity and control handle.
-- Explicit invocation lifecycle and status transitions.
-- External status, cancellation, pause and resume.
-- Suspend and waiting semantics that do not depend on a permanently live coroutine.
+#### Agreed execution model
 
-Design questions: distinguish pause, suspension, external waiting and resumption; define safe execution boundaries, cancellation behavior and the minimal public control interface. Do not introduce a global invocation registry.
+- Invocation is the independent public execution entity. Runtime is an internal execution mechanism, not a public multi-invocation manager. An Invocation has a stable identity (caller-supplied or generated) and owns its own execution state.
+- The initial public control surface is `run()`, `pause()`, `cancel()` and the lightweight read-only `status` property. Resume is another call to `run()`, not a separate operation.
+- The caller drives the invocation. Run returns at a stable boundary; no Core-owned invocation-level background task, global registry, submit API, thread management or worker routing. One owning event loop and one active drive per invocation. External managers can implement submit, result retention and cross-thread/process/remote dispatch.
+- Lifecycle states: created, running, pausing, paused, cancelling, completed, failed, cancelled. Waiting is deferred to Phase 3. No settling or failing state. Fail-fast cleanup does not require a public intermediate failure state.
+- Pause and cancel wait for their actual outcome. Pause stops new Node admission and lets running Node Occurrences finish their normal execution and publication (including Map, Stream, Retry and aggregation). Pause granularity is the entire Node Occurrence; finer boundaries are deferred.
+- Keep resumable execution state across pause boundaries. Release unnecessary live tasks and terminal execution state; the caller owns the returned result. Status remains O(1) and does not materialize a full state snapshot.
+- Node Occurrence adds failed and cancelled; waiting is deferred to Phase 3. Preserve the edge-resolution approach and existing data retention mechanisms. No generic internal transition validation framework.
+- Use one shared cancellation/cleanup implementation for explicit cancellation and cancellation of the driving asyncio task. Preserve native asyncio cancellation propagation at the task boundary.
+
+#### Failure policy and control
+
+Workflow failure modes are `fail_fast` (default), `continue_running_node`, and `continue_running_branch`. Failure is a final Node failure confirmed by Runtime (not an attempt that can still retry). Do not confuse failed, cancelled and normally skipped work.
+
+Control must not change the semantics of the failure policy or invent a resumable boundary when no legal work remains. If a failure is confirmed while processing an accepted pause:
+
+| Failure mode | Remaining work | Boundary |
+| --- | --- | --- |
+| fail_fast | Cancel unfinished work according to the policy | failed |
+| continue_running_node | Finish already-running nodes; do not dispatch more | failed |
+| continue_running_branch | Finish already-running nodes, propagate failed dependencies, retain healthy eligible work without dispatching it | paused only if legal resumable work remains; otherwise failed |
+
+A normal completion with no work left returns completed rather than paused. For continue_running_branch, an eligible continuation, not merely the presence or absence of a completed exit, determines whether pause is meaningful. Join depending on a failed path fails without executing its Operator. An affected Loop Scope finishes healthy work in its current iteration but cannot start another iteration or switch to a sibling Loop via the failed boundary. Propagate failure to enclosing scopes; independent scopes may continue.
+
+A new pause or cancel request during an already-confirmed failure-handling path is rejected under the current design. This includes continue_running_branch, even when healthy branches still execute. This restriction may be revisited if concrete use cases require stopping such work. No new public intermediate failure status.
+
+#### Strict control admission
+
+Only three admission outcomes: Accept (begin a legal operation), Reject (raise a control error without mutating execution), Override (replace an in-progress control operation). No Merge or No-op behavior. The base matrix below applies in the absence of the failure-handling restriction above.
+
+| Current status | run | pause | cancel |
+| --- | --- | --- | --- |
+| created | Accept | Reject | Accept |
+| running | Reject | Accept | Accept |
+| pausing | Reject | Reject | Override |
+| paused | Accept | Reject | Accept |
+| cancelling | Reject | Reject | Reject |
+| completed | Reject | Reject | Reject |
+| failed | Reject | Reject | Reject |
+| cancelled | Reject | Reject | Reject |
+
+Status can always be read. Duplicate controls are rejected, as are controls against terminal invocations. Cancel may override an active pause before failure handling takes precedence. The precise control exception class and return contract for an overridden operation still need final confirmation.
+
+Evaluate admission and failure confirmation in the owning execution environment's serialized order, rather than network send time. Strict Core admission is independent of remote request delivery. Request deduplication, idempotency keys, retrying lost acknowledgements, ordering/fencing and result storage belong to external management/transport. Do not implement these in Core now.
+
+#### Result and remaining design questions
+
+- Run results describe stable execution boundaries, not mutable live status. Keep the existing lightweight result shape provisionally; a failed result may include successfully committed exit outputs, including partial results of continue_running_branch. Do not include arbitrary intermediate outputs. Retain the existing single-exit versus multiple-exit shape provisionally. Multiple error retention is to be evaluated with real workloads.
+- Proposed cancellation refinement for confirmation: if cancel is accepted before a final failure is confirmed, stop normal publication and complete cancellation; later errors during cancellation cleanup do not change the outcome to failed. If a failure is confirmed before a new control request, the failure path takes precedence. Do not retroactively relabel committed Node outcomes. Clarify the interaction with genuine failures observed after cancellation admission and with native cancellation of the driving task.
+- Confirm whether a paused invocation with retained failure information can be explicitly cancelled (recommended: allow cancellation of this stable boundary without resuming work), and the behavior when a control waiter itself is cancelled. Clarify the exact result/status types and operation return contract before implementation.
+
+Waiting and durable suspension are deferred to Phases 3 and 4.
 
 ### Phase 3 — System Command & Interaction
 
@@ -102,4 +149,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Start Phase 2: Runtime versus Invocation, lifecycle states, external control handle, and the distinction between Pause, Suspend, Wait and Resume. Consider Phase 3 interaction semantics at the same time. Do not treat undecided API names or architectural suggestions in this roadmap as approved implementation contracts.
+Continue Phase 2: confirm the remaining cancellation/admission edge cases and result/status return contracts, then prepare the implementation prompt. Consider Phase 3 interaction semantics without implementing them early. Do not treat explicitly provisional or proposed items as approved implementation contracts.
