@@ -68,11 +68,11 @@ Control must not change the semantics of the failure policy or invent a resumabl
 
 A normal completion with no work left returns completed rather than paused. For continue_running_branch, an eligible continuation, not merely the presence or absence of a completed exit, determines whether pause is meaningful. Join depending on a failed path fails without executing its Operator. An affected Loop Scope finishes healthy work in its current iteration but cannot start another iteration or switch to a sibling Loop via the failed boundary. Propagate failure to enclosing scopes; independent scopes may continue.
 
-A new pause or cancel request during an already-confirmed failure-handling path is rejected under the current design. This includes continue_running_branch, even when healthy branches still execute. This restriction may be revisited if concrete use cases require stopping such work. No new public intermediate failure status.
+Failure policy governs remaining work, not control admission. Do not introduce a distinct failure-handling or cleanup lifecycle phase, or reject controls merely because a Node has failed. A running Invocation remains controllable, including when healthy branches continue after failure. Pause cannot create a resumable boundary if the policy leaves no legal continuation. Cancel may stop unfinished work and must preserve already committed completed and failed Node outcomes. A paused Invocation with retained failure information can be cancelled directly. Resolve competing events in actual execution order according to these principles and the control matrix; verify with behavioral tests rather than a separate failure/control matrix.
 
 #### Strict control admission
 
-Only three admission outcomes: Accept (begin a legal operation), Reject (raise a control error without mutating execution), Override (replace an in-progress control operation). No Merge or No-op behavior. The base matrix below applies in the absence of the failure-handling restriction above.
+Only three admission outcomes: Accept (begin a legal operation), Reject (raise a control error without mutating execution), Override (replace an in-progress control operation). No Merge or No-op behavior. The matrix applies regardless of previously recorded Node failures.
 
 | Current status | run | pause | cancel |
 | --- | --- | --- | --- |
@@ -85,15 +85,15 @@ Only three admission outcomes: Accept (begin a legal operation), Reject (raise a
 | failed | Reject | Reject | Reject |
 | cancelled | Reject | Reject | Reject |
 
-Status can always be read. Duplicate controls are rejected, as are controls against terminal invocations. Cancel may override an active pause before failure handling takes precedence. The precise control exception class and return contract for an overridden operation still need final confirmation.
+Status can always be read. Duplicate controls are rejected, as are controls against terminal invocations. Cancel may override an active pause. The precise control exception class and return contract for an overridden operation still need final confirmation.
 
 Evaluate admission and failure confirmation in the owning execution environment's serialized order, rather than network send time. Strict Core admission is independent of remote request delivery. Request deduplication, idempotency keys, retrying lost acknowledgements, ordering/fencing and result storage belong to external management/transport. Do not implement these in Core now.
 
 #### Result and remaining design questions
 
 - Run results describe stable execution boundaries, not mutable live status. Keep the existing lightweight result shape provisionally; a failed result may include successfully committed exit outputs, including partial results of continue_running_branch. Do not include arbitrary intermediate outputs. Retain the existing single-exit versus multiple-exit shape provisionally. Multiple error retention is to be evaluated with real workloads.
-- Proposed cancellation refinement for confirmation: if cancel is accepted before a final failure is confirmed, stop normal publication and complete cancellation; later errors during cancellation cleanup do not change the outcome to failed. If a failure is confirmed before a new control request, the failure path takes precedence. Do not retroactively relabel committed Node outcomes. Clarify the interaction with genuine failures observed after cancellation admission and with native cancellation of the driving task.
-- Confirm whether a paused invocation with retained failure information can be explicitly cancelled (recommended: allow cancellation of this stable boundary without resuming work), and the behavior when a control waiter itself is cancelled. Clarify the exact result/status types and operation return contract before implementation.
+- Remaining cancellation detail: determine the InvocationResult status and output/error retention when an accepted cancellation stops a partially failed execution; do not retroactively relabel committed Node outcomes. Reuse cancellation cleanup and preserve native cancellation propagation.
+- Confirm the exact result/status types, the return contract of an accepted but overridden pause, and whether cancellation of a control waiter leaves its accepted operation active. Use behavioral tests to establish ordering and cleanup correctness without introducing a separate failure phase or speculative control framework.
 
 Waiting and durable suspension are deferred to Phases 3 and 4.
 
@@ -149,4 +149,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Continue Phase 2: confirm the remaining cancellation/admission edge cases and result/status return contracts, then prepare the implementation prompt. Consider Phase 3 interaction semantics without implementing them early. Do not treat explicitly provisional or proposed items as approved implementation contracts.
+Continue Phase 2: finalize the remaining result/status and control return contracts, then prepare the implementation prompt. Consider Phase 3 interaction semantics without implementing them early. Do not treat explicitly provisional or proposed items as approved implementation contracts.
