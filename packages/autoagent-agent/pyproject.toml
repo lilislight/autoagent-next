@@ -1,0 +1,13 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "autoagent-agent"
+version = "0.1.0"
+description = "Agent infrastructure for AutoAgent"
+requires-python = ">=3.12"
+dependencies = ["autoagent-core"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/autoagent"]
