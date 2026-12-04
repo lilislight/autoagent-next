@@ -55,3 +55,18 @@ uv build --package <pkg>
   - **Write tests for**: public API contracts, non-trivial logic and edge cases, regression tests for bug fixes, and packaging/namespace invariants.
   - **Skip tests for**: trivial pass-throughs, framework/Pydantic built-in behavior, or mock-heavy tests that assert implementation details rather than behavior.
   - **Isolation**: Unit tests live in `packages/<pkg>/tests/` and must not make real network or LLM calls; cross-package tests live in root `tests/`.
+
+## 5. Design Semantics Preservation
+
+These rules apply across the project, including Core, higher-level SDKs, bug fixes, refactoring, performance work, and code review.
+
+- **Design before implementation**: Implement the agreed functional semantics. Implementation convenience, internal consistency, simplicity, performance, and current usage patterns are not sufficient reasons to change a public contract.
+- **Do not silently narrow supported usage**: Uncommon, seemingly pointless, currently unused, or difficult combinations are not inherently invalid. Do not prohibit them, require artificial termination paths or execution patterns, add mandatory declarations, or remove capabilities merely to simplify the implementation. Preserve supported combinations of existing features.
+- **Distinguish invalid from unknown**: Static validation may enforce established definition and type contracts; inability to statically prove a dynamic behavior is not proof of invalidity. When the established contract permits dynamic behavior, validate the actual value or operation at the proper runtime boundary. Do not require static proof of termination or future control flow.
+- **Behavior-preserving optimization**: Optimize internal representations, allocation, scheduling and data ownership without changing legal calls, accepted inputs, results, error classification, control admission, lifecycle transitions, or other agreed observable behavior. An unused feature should not impose unnecessary cost, but avoiding that cost must not disable a supported capability.
+- **Keep validation proportional**: Enforce established correctness, safety, ownership, serialization, and resource invariants. Do not invent stricter invariants, speculative guards, redundant validations, or restrictions to make the current implementation easier to reason about. This rule does not remove existing mandatory checks or authorize undefined behavior.
+- **Preserve behavioral tests**: Refactoring may replace tests of obsolete implementation details or explicitly superseded contracts. Keep coverage of still-valid behavior, including unusual but supported cases. Do not remove or weaken tests merely to make a new implementation pass.
+- **Explicit approval for semantic changes**: If supporting an agreed behavior appears impractical, ambiguous, excessively expensive, or inconsistent, explain the concrete issue, affected behavior, alternatives and trade-offs to the project owner. Obtain approval before changing the functional contract. Review suggestions are not automatic authorization to introduce new restrictions.
+- **Requirements are not a retrofit**: Do not edit requirements to make a divergent implementation appear compliant. Record approved semantic changes explicitly, distinguish them from implementation decisions, and report deviations or unresolved ambiguities honestly.
+
+The goal is the simplest and most efficient implementation of the agreed design, not a simpler design obtained by silently reducing its capabilities.
