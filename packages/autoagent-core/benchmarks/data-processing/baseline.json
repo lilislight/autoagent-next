@@ -1,0 +1,65 @@
+{
+  "revision": "9ea658a55cdb7c3c5308ed1eb39582f4f99271ac",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "pydantic": "2.14.4",
+  "warmups": 1,
+  "samples": 3,
+  "cases": [
+    {
+      "workload": "growing_stream",
+      "size": 1000,
+      "samples_ms": [
+        232.095,
+        232.852,
+        231.341
+      ],
+      "median_ms": 232.095,
+      "peak_bytes": 61553
+    },
+    {
+      "workload": "growing_stream",
+      "size": 2000,
+      "samples_ms": [
+        914.082,
+        943.483,
+        922.208
+      ],
+      "median_ms": 922.208,
+      "peak_bytes": 116065
+    },
+    {
+      "workload": "growing_stream",
+      "size": 4000,
+      "samples_ms": [
+        3649.755,
+        3645.617,
+        3634.312
+      ],
+      "median_ms": 3645.617,
+      "peak_bytes": 229705
+    },
+    {
+      "workload": "typed_map",
+      "size": 1000,
+      "samples_ms": [
+        65.621,
+        57.87,
+        58.136
+      ],
+      "median_ms": 58.136,
+      "peak_bytes": 2266961
+    },
+    {
+      "workload": "typed_map",
+      "size": 4000,
+      "samples_ms": [
+        241.318,
+        243.89,
+        242.684
+      ],
+      "median_ms": 242.684,
+      "peak_bytes": 9088757
+    }
+  ]
+}
