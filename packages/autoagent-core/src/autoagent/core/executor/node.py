@@ -11,7 +11,7 @@ from typing import Any
 from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
-from ..values import _FrozenList, freeze
+from ..values import _FrozenList
 from ..workflow import AggregationContext, InputMappingContext, Map
 from .hooks import call_hook
 from .unit import (
@@ -28,8 +28,6 @@ def prepare_input(
 ) -> Any:
     """Return an owned input that can outlive incoming activation references."""
     contract = node.contract.input
-    if contract is None:
-        return UNSET
 
     try:
         mapping = node.definition.input_mapping
@@ -73,7 +71,7 @@ async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) 
         return await execute_unit(node, prepared, context)
     outputs = await _map_units(node, prepared, context, options)
     if options.aggregate is None:
-        return freeze(outputs, typed=True)
+        return _FrozenList(outputs, typed=True)
     try:
         result = call_hook(
             options.aggregate,
@@ -81,6 +79,7 @@ async def execute_node(node: NodeIR, prepared: Any, context: Mapping[str, Any]) 
         )
     except Exception as exc:
         raise ExecutionFailure("aggregation", exc) from exc
+    del prepared, outputs
     try:
         return node.output_contract.capture_hook_value(result)
     except ContractError as exc:

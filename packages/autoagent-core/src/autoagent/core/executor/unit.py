@@ -10,7 +10,7 @@ from typing import Any
 from ..compiler.ir import NodeIR
 from ..contract import UNSET
 from ..errors import ContractError, UnitTimeoutError
-from ..values import freeze, materialize
+from ..values import materialize
 from ..workflow import StreamContext
 from .hooks import call_hook
 
@@ -91,13 +91,12 @@ async def execute_attempt(
             ) from exc
         _check_deadline(deadline)
 
+    del args
     try:
         contract = node.unit_output_contract
-        return (
-            contract.capture(output)
-            if node.stream_kind is None
-            else contract.capture_hook_value(output)
-        )
+        if node.stream_kind is not None:
+            return contract.capture_hook_value(output)
+        return contract.capture(output)
     except ContractError as exc:
         raise ExecutionFailure("output_contract", exc) from exc
 
@@ -163,12 +162,12 @@ async def _reduce(
             captured = node.contract.chunk.capture(chunk)
         except ContractError as exc:
             raise ExecutionFailure("chunk_contract", exc) from exc
-        return _reducer_state(_reducer_call(reducer.add, ctx, state, captured))
+        return _reducer_call(reducer.add, ctx, state, captured)
 
     failed = True
     try:
         _check_deadline(deadline)
-        state = _reducer_state(_reducer_call(reducer.initial, ctx))
+        state = _reducer_call(reducer.initial, ctx)
         try:
             if node.stream_kind == "async":
                 async for chunk in source:
@@ -205,13 +204,6 @@ def _reducer_call(handler: Callable[..., Any], *args: Any) -> Any:
         return call_hook(handler, *args)
     except Exception as exc:
         raise ExecutionFailure("stream_reducer", exc) from exc
-
-
-def _reducer_state(value: Any) -> Any:
-    try:
-        return materialize(freeze(value))
-    except ContractError as exc:
-        raise ExecutionFailure("reducer_state", exc) from exc
 
 
 async def cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:

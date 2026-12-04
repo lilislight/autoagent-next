@@ -191,7 +191,9 @@ def _prepare_node(
     elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
         occurrence.activations[0].edge_id
     ):
-        prepared = state.outputs[occurrence.activations[0].source_occurrence_id]
+        snapshot = state.outputs[occurrence.activations[0].source_occurrence_id]
+        # Map workers own their slots and clear them as each unit finishes.
+        prepared = snapshot if node.definition.map is None else list(snapshot)
     else:
         prepared = prepare_input(
             node,
@@ -235,11 +237,13 @@ def _finalize(
             raise ExecutionFailure("output_binding", exc) from exc
 
     selected = set()
-    ctx = ConditionContext(state.context, node.id, output)
+    ctx = None
     for edge in workflow.outgoing(node.id):
         if edge.condition is None:
             selected.add(edge.id)
             continue
+        if ctx is None:
+            ctx = ConditionContext(state.context, node.id, output)
         try:
             decision = call_hook(edge.condition, ctx)
             if type(decision) is not bool:

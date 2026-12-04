@@ -328,3 +328,29 @@ async def test_swallowed_timeout_is_retried_as_timeout(change_error: bool) -> No
         input=7,
     )
     assert (result.output, attempts) == (7, 2)
+
+
+async def test_parallel_maps_with_matching_contracts_have_independent_units() -> None:
+    def provide(value: int) -> list[Payload]:
+        return [
+            Payload(parts=[{"value": value}]),
+            Payload(parts=[{"value": value + 1}]),
+        ]
+
+    async def update(value: Payload) -> int:
+        await asyncio.sleep(0)
+        value.parts[0]["value"] += 10
+        return value.parts[0]["value"]
+
+    workflow = Workflow(
+        "parallel_maps",
+        (
+            Node("source", Operator("provide", provide)),
+            Node("left", Operator("update", update), map=Map(2)),
+            Node("right", Operator("update", update), map=Map(2)),
+        ),
+        (Edge("to_left", "source", "left"), Edge("to_right", "source", "right")),
+    )
+    result = await Runtime().run(workflow, input=5)
+    assert result.status == "completed", result.error
+    assert result.output == {"left": [15, 16], "right": [15, 16]}

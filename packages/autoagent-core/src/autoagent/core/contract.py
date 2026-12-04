@@ -18,8 +18,18 @@ from typing import (
     get_type_hints,
 )
 
-from pydantic import BaseModel, RootModel, TypeAdapter, ValidationError
-from pydantic.errors import PydanticSchemaGenerationError
+from pydantic import (
+    BaseModel,
+    Discriminator,
+    PydanticUserError,
+    RootModel,
+    TypeAdapter,
+    ValidationError,
+)
+from pydantic import (
+    JsonValue as PydanticJsonValue,
+)
+from pydantic.fields import FieldInfo
 from typing_extensions import is_typeddict
 
 from .errors import ContractError
@@ -54,12 +64,14 @@ class ValueContract:
         try:
             adapter = (
                 None
-                if annotation is Any or annotation is JsonValue
+                if annotation is Any
+                or annotation is JsonValue
+                or annotation is PydanticJsonValue
                 else TypeAdapter(annotation)
             )
-        except (PydanticSchemaGenerationError, TypeError) as exc:
+        except (PydanticUserError, TypeError) as exc:
             raise ContractError(
-                f"Unsupported workflow value annotation {annotation!r}."
+                f"Unsupported workflow value annotation {annotation!r}: {exc}"
             ) from exc
         if adapter is not None:
             _check_schema(adapter.core_schema)
@@ -72,17 +84,12 @@ class ValueContract:
 
     def capture(self, value: Any) -> Any:
         """Validate and take an immutable snapshot of an operator value."""
-        return self._capture(value, expand=bool(self._models))
-
-    def capture_hook_value(self, value: Any) -> Any:
-        """Capture a hook result that may contain nested read-only views."""
-        return self._capture(value, expand=True)
-
-    def _capture(self, value: Any, *, expand: bool) -> Any:
         if self._adapter is None:
             return freeze(value)
+        if isinstance(value, _FrozenModel) and value._model_type is self.annotation:
+            return value
         try:
-            if expand and type(value) not in _SCALAR_TYPES:
+            if self._models and type(value) not in _SCALAR_TYPES:
                 value = _validation_input(value, self._models, set())
             if self._models and type(value) is self.annotation:
                 # A concrete DTO instance was checked against this same
@@ -95,6 +102,16 @@ class ValueContract:
             return freeze(validated, typed=bool(self._models))
         except ValidationError as exc:
             raise _validation_error(self.annotation, exc) from None
+
+    def capture_hook_value(self, value: Any) -> Any:
+        """Capture a hook value that may embed read-only input views."""
+        if (
+            self._adapter is not None
+            and not self._models
+            and type(value) not in _SCALAR_TYPES
+        ):
+            value = _validation_input(value, self._models, set())
+        return self.capture(value)
 
     def materialize(self, value: Any) -> Any:
         """Return a fresh business value from its snapshot."""
@@ -128,32 +145,37 @@ def _check_annotation(annotation: Any) -> frozenset[type[BaseModel]]:
     visited: set[type] = set()
     untyped = False
 
-    def shapes(value: Any) -> set[type]:
+    def shapes(value: Any, *, tagged: bool = False) -> set[type]:
         nonlocal untyped
         origin = get_origin(value)
         args = get_args(value)
-        if value is Any or value is JsonValue:
+        if value is Any or value is JsonValue or value is PydanticJsonValue:
             untyped = untyped or value is Any
             return _JSON_TYPES
         if value is None or value is type(None):
             return {type(None)}
         if isinstance(value, type) and value in _SCALAR_TYPES:
             return {value}
-        if origin in (Annotated, Required, NotRequired):
-            return shapes(args[0])
+        if origin is Annotated:
+            for metadata in args[1:]:
+                if isinstance(metadata, (FieldInfo, Discriminator)):
+                    tagged = _field_tag(metadata.discriminator) or tagged
+            return shapes(args[0], tagged=tagged)
+        if origin in (Required, NotRequired):
+            return shapes(args[0], tagged=tagged)
         if origin is Literal:
             kinds = {type(item) for item in args}
-            if kinds <= _SCALAR_TYPES and all(
-                type(item) is not float or freeze(item) == item for item in args
-            ):
+            if kinds <= _SCALAR_TYPES:
+                for item in args:
+                    freeze(item)
                 return kinds
         if origin in (Union, UnionType):
             result: set[type] = set()
             for member in args:
                 member_shapes = shapes(member)
-                if result & member_shapes & {list, dict}:
+                if not tagged and result & member_shapes & {list, dict}:
                     raise ContractError(
-                        "Union alternatives must have distinct JSON container shapes."
+                        "Union alternatives with the same JSON container shape require a field discriminator."
                     )
                 result.update(member_shapes)
             return result
@@ -174,7 +196,7 @@ def _check_annotation(annotation: Any) -> frozenset[type[BaseModel]]:
                 models.add(value)
                 _check_model(value)
                 for info in value.model_fields.values():
-                    shapes(info.annotation)
+                    shapes(info.annotation, tagged=_field_tag(info.discriminator))
             return {dict}
         if is_typeddict(value):
             if value not in visited:
@@ -190,6 +212,16 @@ def _check_annotation(annotation: Any) -> frozenset[type[BaseModel]]:
             "Use JsonValue instead of Any in a contract that contains DTO models."
         )
     return frozenset(models)
+
+
+def _field_tag(discriminator: Any) -> bool:
+    if isinstance(discriminator, Discriminator):
+        discriminator = discriminator.discriminator
+    if discriminator is not None and (
+        not isinstance(discriminator, str) or not discriminator
+    ):
+        raise ContractError("Workflow discriminators must name a record field.")
+    return discriminator is not None
 
 
 def _check_model(model: type[BaseModel]) -> None:
@@ -251,10 +283,12 @@ def _check_schema(schema: Any) -> None:
 def _validation_input(
     value: Any, models: frozenset[type[BaseModel]], active: set[int]
 ) -> Any:
-    # Keep model identity while revalidating their canonical data. The outer
-    # adapter still chooses the correct declared type for each position.
     if isinstance(value, _FrozenModel):
-        value = materialize(value)
+        if value._model_type not in models:
+            raise ContractError("Model snapshot has no model type in this contract.")
+        # A Core snapshot already passed the concrete DTO contract. The outer
+        # adapter still checks its position and any surrounding constraints.
+        return materialize(value)
     identity = id(value)
     if isinstance(value, (BaseModel, Mapping, list, _FrozenList)):
         if identity in active:
@@ -274,11 +308,22 @@ def _validation_input(
                 checked.model_fields_set.intersection_update(value.model_fields_set)
                 return checked
             if isinstance(value, Mapping):
-                return {
-                    key: _validation_input(item, models, active)
-                    for key, item in value.items()
-                }
-            return [_validation_input(item, models, active) for item in value]
+                data = value if type(value) is dict else dict(value)
+                for key, item in value.items():
+                    checked = _validation_input(item, models, active)
+                    if checked is not item:
+                        if data is value:
+                            data = value.copy()
+                        data[key] = checked
+                return data
+            data = value if type(value) is list else list(value)
+            for index, item in enumerate(value):
+                checked = _validation_input(item, models, active)
+                if checked is not item:
+                    if data is value:
+                        data = value.copy()
+                    data[index] = checked
+            return data
         finally:
             active.remove(identity)
     return value

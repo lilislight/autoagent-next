@@ -89,12 +89,12 @@ class WorkflowIR:
             target = nodes[edge.target]
             if not target.contract.accepts_input:
                 control_edges.add(edge.id)
-            elif (
-                target.definition.input_mapping is None
-                and target.definition.map is None
-                and target.contract.input == nodes[edge.source].output_contract
-            ):
-                shared_input_edges.add(edge.id)
+            elif target.definition.input_mapping is None:
+                expected = target.contract.input.annotation
+                if target.definition.map is not None:
+                    expected = list[expected]
+                if expected == nodes[edge.source].output_contract.annotation:
+                    shared_input_edges.add(edge.id)
         object.__setattr__(self, "_shared_input_edges", frozenset(shared_input_edges))
         object.__setattr__(self, "control_edges", frozenset(control_edges))
         for region in sorted(

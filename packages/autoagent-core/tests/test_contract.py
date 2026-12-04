@@ -1,7 +1,7 @@
 """Typed validation and record restoration across a workflow boundary."""
 
 import json
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import pytest
 from pydantic import (
@@ -12,13 +12,19 @@ from pydantic import (
     field_serializer,
     field_validator,
 )
+from pydantic import (
+    JsonValue as PydanticJsonValue,
+)
 from typing_extensions import TypedDict
 
 from autoagent.core import (
+    AggregationContext,
+    ConditionContext,
     ContractError,
     Edge,
     InputMappingContext,
     JsonValue,
+    Map,
     Node,
     Operator,
     OutputBindingContext,
@@ -75,15 +81,21 @@ async def test_nested_existing_models_in_raw_container_are_checked() -> None:
         )
 
 
-async def test_direct_edge_checks_distinct_destination_constraints() -> None:
+@pytest.mark.parametrize("mapped", [False, True])
+async def test_direct_edge_checks_distinct_destination_constraints(
+    mapped: bool,
+) -> None:
     def positive(value: Annotated[int, Field(gt=0)]) -> int:
         return value
+
+    def many(value: int) -> list[int]:
+        return [value]
 
     workflow = Workflow(
         "destination-constraint",
         (
-            Node("source", Operator("identity", identity)),
-            Node("end", Operator("positive", positive)),
+            Node("source", Operator("source", many if mapped else identity)),
+            Node("end", Operator("positive", positive), map=Map(2) if mapped else None),
         ),
         (Edge("value", "source", "end"),),
     )
@@ -151,7 +163,12 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
 
     def bind(ctx: OutputBindingContext) -> None:
         ctx.context["packet"] = contract.serialize(ctx.output)
+        ctx.context["metadata"] = ctx.output.metadata
         assert ctx.output.model_dump(by_alias=True)["exportedName"] == "sample"
+
+    def check(ctx: ConditionContext) -> bool:
+        assert ctx.context["metadata"] is ctx.output.metadata
+        return True
 
     def load(ctx: InputMappingContext) -> Packet:
         assert ctx.context["packet"]["data"][0]["count"] == 3
@@ -163,7 +180,7 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
             Node("store", Operator("increment", increment), output_binding=bind),
             Node("restore", Operator("increment", increment), input_mapping=load),
         ),
-        (Edge("next", "store", "restore"),),
+        (Edge("next", "store", "restore", check),),
     )
     result = await Runtime().run(workflow, input=input_record)
     assert result.status == "completed", result.error
@@ -270,3 +287,139 @@ async def test_context_edit_cannot_hide_a_model_in_an_untyped_collection() -> No
     assert result.status == "failed"
     assert result.error.phase == "output_binding"
     assert "untyped" in result.error.message
+
+
+class TextPart(BaseModel):
+    kind: Literal["text"]
+    text: str
+
+
+class RemoteImage(BaseModel):
+    kind: Literal["image"]
+    source: Literal["url"]
+    url: str
+
+
+class InlineImage(BaseModel):
+    kind: Literal["image"]
+    source: Literal["data"]
+    data: str
+
+
+ImagePart = Annotated[RemoteImage | InlineImage, Field(discriminator="source")]
+ContentPart = Annotated[TextPart | ImagePart, Field(discriminator="kind")]
+
+
+class MessageItem(BaseModel):
+    type: Literal["message"] = Field(alias="tag")
+    content: list[ContentPart]
+
+
+class CallItem(BaseModel):
+    type: Literal["tool_call"] = Field(alias="tag")
+    arguments: str
+
+
+class ResultItem(BaseModel):
+    type: Literal["tool_result"] = Field(alias="tag")
+    content: list[ContentPart]
+    result: PydanticJsonValue
+
+
+Item = Annotated[MessageItem | CallItem | ResultItem, Field(discriminator="type")]
+OutputItem = Annotated[MessageItem | CallItem, Field(discriminator="type")]
+
+
+def test_agent_shaped_tagged_records_restore_nested_models_and_aliases() -> None:
+    contract = ValueContract(list[Item])
+    raw = [
+        {
+            "tag": "message",
+            "content": [
+                {"kind": "text", "text": "hello"},
+                {"kind": "image", "source": "url", "url": "https://example.test/image"},
+                {"kind": "image", "source": "data", "data": "AA=="},
+            ],
+        },
+        {"tag": "tool_call", "arguments": "{possibly invalid JSON"},
+        {"tag": "tool_result", "content": [], "result": {"ok": True}},
+    ]
+
+    record = contract.serialize(raw)
+    restored = contract.deserialize(json.loads(json.dumps(record)))
+    assert [type(item) for item in restored] == [MessageItem, CallItem, ResultItem]
+    assert [type(part) for part in restored[0].content] == [
+        TextPart,
+        RemoteImage,
+        InlineImage,
+    ]
+    assert restored[1].arguments == raw[1]["arguments"]
+    assert record[0]["type"] == "message"
+    assert "tag" not in record[0]
+    assert ValueContract(list[OutputItem]).deserialize(record[:2]) == restored[:2]
+    with pytest.raises(ContractError):
+        ValueContract(OutputItem).deserialize(record[2])
+    with pytest.raises(ContractError):
+        contract.deserialize([{"type": "message", "content": [{"kind": "unknown"}]}])
+
+
+class Envelope(BaseModel):
+    item: MessageItem | CallItem = Field(discriminator="type")
+
+
+def test_discriminator_declared_on_model_field_survives_restoration() -> None:
+    contract = ValueContract(Envelope)
+    record = contract.serialize({"item": {"tag": "tool_call", "arguments": "{}"}})
+    assert record == {"item": {"type": "tool_call", "arguments": "{}"}}
+    assert type(contract.deserialize(record).item) is CallItem
+
+
+def test_tagged_contract_revalidates_untrusted_existing_models() -> None:
+    contract = ValueContract(Item)
+    value = CallItem.model_construct(type="message", arguments="{}")
+    with pytest.raises(ContractError):
+        contract.serialize(value)
+    with pytest.raises(ContractError, match="discriminator"):
+        ValueContract(MessageItem | CallItem)
+
+
+async def test_tagged_values_pass_through_hooks_and_map_without_aliasing() -> None:
+    def produce(value: int) -> list[Item]:
+        return [
+            MessageItem(tag="message", content=[TextPart(kind="text", text="original")])
+        ]
+
+    def select(ctx: InputMappingContext) -> list[Item]:
+        return list(ctx.incoming["next"])
+
+    def mutate(item: Item) -> Item:
+        assert isinstance(item, MessageItem)
+        item.content.append(TextPart(kind="text", text="changed"))
+        return item
+
+    inputs = []
+
+    def aggregate(ctx: AggregationContext) -> list[Item]:
+        inputs.append(ValueContract(Item).serialize(ctx.inputs[0]))
+        return list(ctx.outputs)
+
+    workflow = Workflow(
+        "tagged-map",
+        (
+            Node("source", Operator("produce", produce)),
+            Node(
+                "map",
+                Operator("mutate", mutate),
+                input_mapping=select,
+                map=Map(2, aggregate),
+            ),
+        ),
+        (Edge("next", "source", "map"),),
+    )
+    result = await Runtime().run(workflow, input=0)
+    assert result.status == "completed", result.error
+    assert type(result.output[0]) is MessageItem
+    assert [part.text for part in result.output[0].content] == ["original", "changed"]
+    assert inputs == [
+        {"type": "message", "content": [{"kind": "text", "text": "original"}]}
+    ]

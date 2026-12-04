@@ -1,6 +1,7 @@
 """Iterator execution, stream contracts, and cancellation cleanup."""
 
 import asyncio
+import weakref
 from collections.abc import AsyncIterator, Iterable
 from typing import Any
 
@@ -12,6 +13,7 @@ from autoagent.core import (
     Map,
     Node,
     Operator,
+    RetryPolicy,
     Runtime,
     Stream,
     StreamContext,
@@ -126,7 +128,7 @@ async def test_map_of_streams_restores_contract_typed_chunks_and_outputs() -> No
     assert type(result.output[1][0]) is Chunk
 
 
-async def test_reducer_state_cannot_carry_a_runtime_object() -> None:
+async def test_reducer_result_still_rejects_runtime_objects() -> None:
     finished = []
 
     def produce(value: int) -> Iterable[int]:
@@ -139,9 +141,87 @@ async def test_reducer_state_cannot_carry_a_runtime_object() -> None:
         def add(self, ctx: StreamContext, state: int, chunk: int) -> Any:
             return asyncio.Event()
 
+        def finish(self, ctx: StreamContext, state: Any) -> Any:
+            return state
+
     result = await Runtime().run(
         single(Operator("produce", produce), stream=Stream(InvalidState())), input=1
     )
     assert result.status == "failed"
-    assert result.error.phase == "reducer_state"
+    assert result.error.phase == "output_contract"
     assert finished == [True]
+
+
+class Accumulator(BaseModel):
+    items: list[int]
+
+
+async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
+    attempts = []
+    states = []
+    chunk_views = []
+
+    async def produce(value: list[int]) -> AsyncIterator[list[int]]:
+        attempts.append(list(value))
+        value.append(99)
+        chunk = [value[0]]
+        yield chunk
+        chunk[0] += 1
+        if len(attempts) == 1:
+            raise ValueError("retry")
+        yield chunk
+
+    class Collect:
+        def initial(self, ctx: StreamContext) -> Accumulator:
+            state = Accumulator(items=[])
+            states.append(state)
+            return state
+
+        def add(
+            self, ctx: StreamContext, state: Accumulator, chunk: list[int]
+        ) -> Accumulator:
+            assert state is states[-1]
+            with pytest.raises(TypeError):
+                chunk[0] = -1
+            chunk_views.append(chunk)
+            state.items.append(chunk[0])
+            return state
+
+        def finish(self, ctx: StreamContext, state: Accumulator) -> list[int]:
+            assert state is states[-1]
+            return state.items
+
+    original = [3]
+    result = await Runtime().run(
+        single(
+            Operator("produce", produce), stream=Stream(Collect()), retry=RetryPolicy(2)
+        ),
+        input=original,
+    )
+    assert result.status == "completed", result.error
+    assert attempts == [[3], [3]]
+    assert states[0] is not states[1]
+    assert [state.items for state in states] == [[3], [3, 4]]
+    assert [list(chunk) for chunk in chunk_views] == [[3], [3], [4]]
+    assert result.output == [3, 4]
+    assert original == [3]
+
+
+async def test_unretained_chunk_is_released_before_next_async_read() -> None:
+    references = []
+
+    async def send(value: int) -> AsyncIterator[Chunk]:
+        yield Chunk(number=value)
+        await asyncio.sleep(0)
+        assert references[0]() is None
+        yield Chunk(number=value + 1)
+
+    class Remember(Last):
+        def add(self, ctx: StreamContext, state: int, chunk: Chunk) -> int:
+            references.append(weakref.ref(chunk))
+            return chunk.number
+
+    result = await Runtime().run(
+        single(Operator("send", send), stream=Stream(Remember())), input=2
+    )
+    assert result.output == 3

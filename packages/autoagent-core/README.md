@@ -31,13 +31,14 @@ assert result.output == 42
 - Hooks are synchronous. `OutputBinding` edits `ctx.context` directly and returns `None`. Successful writes are visible to subsequent edge conditions. Failed bindings discard their edits, and other hooks receive read-only snapshots.
 - Runtime schedules ready nodes with asyncio tasks. Synchronous operators run in the node's task and can block the event loop until they return. Async operators are awaited, and streams use native sync or async iteration. Timeout checks reject expired results at operator completion and stream chunk boundaries. External cancellation propagates after task and iterator cleanup.
 - `Map` takes a list, runs bounded units and returns results in input order. `Aggregation` can consume the prepared inputs and outputs. `RetryPolicy.max_attempts` includes the first attempt. Each attempt receives an independent business value.
+- A stream reducer owns its state for one attempt. `initial()` must return fresh state each time it runs, including on retry. `add()` can update that state in place or return replacement state. Core validates and captures each chunk and the final result. Intermediate state can use lists, dictionaries, `TypedDict` values or data-only Pydantic models, and Core passes it directly between reducer callbacks. Use an explicit `ValueContract` if that state needs to be encoded.
 - A single structural exit returns its output directly. Multiple structural exits return a dictionary of reached outputs in declaration order. Invalid submissions raise an exception. Runtime failures return lightweight error information, and genuine scheduler stalls report `WORKFLOW_STALLED`.
 
 ## Business values and records
 
-Core supports `None`, booleans, integers, finite floats, strings, lists and string-keyed dictionaries. Contracts also support `TypedDict` (from `typing_extensions` on Python 3.12), data-only Pydantic models, nested types and unions with unambiguous JSON container shapes. Enums, tuples, sets, binary data, date/time objects, arbitrary Python instances and cyclic values are outside this value model. Explicit `Any` represents a JSON-compatible value. Use `JsonValue` in fields of typed contracts that also contain DTOs.
+Core supports `None`, booleans, integers, finite floats, strings, lists and string-keyed dictionaries. Contracts also support `TypedDict` (from `typing_extensions` on Python 3.12), data-only Pydantic models and their nested combinations. Union branches that share a JSON container shape require an explicit field discriminator. Pydantic supports nested tags through `Annotated` and `Field(discriminator="type")`. Callable discriminators, enums, tuples, sets, binary data, date/time objects, arbitrary Python instances and cyclic values are outside this value model. Explicit `Any` represents a JSON-compatible value. Use `JsonValue` from Core or Pydantic for JSON-valued fields in contracts that also contain DTOs. [Pydantic discriminated unions](https://pydantic.dev/docs/validation/latest/concepts/unions/#discriminated-unions)
 
-`serialize_value` and `deserialize_value` validate and detach plain JSON records. Context, reducer state and raw input to an entry with `InputMapping` use this format. To store a DTO in Context, encode it with its `ValueContract` and restore it with that same contract. Plain records contain field data and carry no Python class identity.
+`serialize_value` and `deserialize_value` validate and detach plain JSON records. Context and raw input to an entry with `InputMapping` use this format. To store a DTO in Context, encode it with its `ValueContract` and restore it with that same contract. Plain records contain field data and carry no Python class identity.
 
 ```python
 import json
@@ -60,9 +61,9 @@ assert restored == [Payload(displayName="demo")]
 
 Operator annotations or explicit `OperatorContract` declarations determine validation. A typed record uses canonical field names, and the caller supplies the original contract to restore model types. Alias keys are accepted on raw business input. Extra values allowed by a DTO must be JSON values with names distinct from its fields and aliases. For compiled output, use `ir.node(exit_id).output_contract` for each reached exit.
 
-Core revalidates existing Pydantic instances and uses public Pydantic construction to materialize captured fields without rerunning validation. DTOs support distinct string aliases, field constraints and validated defaults. Custom validators and serializers, custom initialization and post-init behavior, private attributes, computed fields, excluded fields and root models are outside the DTO contract. Records preserve field values rather than mutable alias identity or Pydantic's set of explicitly supplied fields. [Pydantic model construction](https://pydantic.dev/docs/validation/latest/concepts/models/#creating-models-without-validation)
+Core revalidates Pydantic instances supplied by callers or operators and uses public Pydantic construction to materialize validated snapshots without rerunning validation. DTOs support distinct string aliases, field constraints and validated defaults. Custom validators and serializers, custom initialization and post-init behavior, private attributes, computed fields, excluded fields and root models are outside the DTO contract. Records preserve field values rather than mutable alias identity or Pydantic's set of explicitly supplied fields. [Pydantic model construction](https://pydantic.dev/docs/validation/latest/concepts/models/#creating-models-without-validation)
 
-In-memory execution shares immutable snapshots and materializes independent operator values. Record conversion is explicit. Core has no durable execution state.
+In-memory execution shares immutable snapshots and materializes independent operator values. Direct edges with matching contracts reuse validated snapshots, including individual inputs on a matching list-valued edge into a Map. Hooks read captured values, and Context edits are staged until the binding succeeds. Invocation results are independent business values. Record conversion is explicit. Core has no durable execution state.
 
 ## Development
 
@@ -74,6 +75,7 @@ uv run ruff format --check .
 uv run python packages/autoagent-core/examples/queue_workflow.py
 uv run python packages/autoagent-core/benchmarks/run_phase1.py
 uv run python packages/autoagent-core/benchmarks/run_phase11.py --revision LOCAL --output /tmp/core-benchmark.json
+uv run python packages/autoagent-core/benchmarks/run_data_processing.py --revision LOCAL --output /tmp/core-data-processing.json
 ```
 
 The compiler builds the immutable graph. The scheduler plans transitions, the executor runs operators and execution policies, and the runtime coordinates both over one invocation state.

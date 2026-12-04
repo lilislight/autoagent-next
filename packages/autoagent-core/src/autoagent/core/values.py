@@ -34,8 +34,11 @@ class _FrozenList(Sequence[Any]):
     __slots__ = ("_items", "_typed")
 
     def __init__(self, items: Iterable[Any], *, typed: bool = False) -> None:
-        object.__setattr__(self, "_items", tuple(items))
-        object.__setattr__(self, "_typed", typed)
+        values = tuple(items)
+        object.__setattr__(self, "_items", values)
+        object.__setattr__(
+            self, "_typed", typed and any(_contains_model(item) for item in values)
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("Workflow snapshots are read-only.")
@@ -70,7 +73,11 @@ class _OwnedMap(Mapping[str, Any]):
 
     def __init__(self, items: dict[str, Any], *, typed: bool = False) -> None:
         object.__setattr__(self, "_items", MappingProxyType(items))
-        object.__setattr__(self, "_typed", typed)
+        object.__setattr__(
+            self,
+            "_typed",
+            typed and any(_contains_model(item) for item in items.values()),
+        )
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("Workflow snapshots are read-only.")
@@ -125,6 +132,12 @@ class _FrozenModel:
     def model_dump(self, **options: Any) -> dict[str, Any]:
         """Dump a detached copy using the DTO's ordinary Pydantic options."""
         return BaseModel.model_dump(materialize(self), **options)
+
+
+def _contains_model(value: Any) -> bool:
+    return isinstance(value, _FrozenModel) or (
+        isinstance(value, (_OwnedMap, _FrozenList)) and value._typed
+    )
 
 
 def model_values(value: BaseModel) -> dict[str, Any]:
