@@ -6,10 +6,10 @@ from autoagent.core import (
     ConditionContext,
     Edge,
     InputMappingContext,
+    Invocation,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     Workflow,
 )
 
@@ -53,12 +53,13 @@ async def main() -> None:
         ),
     )
 
-    invocation = asyncio.create_task(Runtime().run(workflow, context={"total": 0}))
+    invocation = Invocation(workflow, context={"total": 0})
+    drive = asyncio.create_task(invocation.run())
     for value in (3, 5, None):
         await messages.put(value)
-    result = await invocation
-    assert result.output == 8, result
-    print(result.output)
+    result = await drive
+    assert result.outputs["finish"] == 8, result
+    print(result.outputs["finish"])
 
 
 if __name__ == "__main__":

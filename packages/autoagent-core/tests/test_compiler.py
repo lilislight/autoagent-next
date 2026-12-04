@@ -13,13 +13,13 @@ from autoagent.core import (
     ConditionContext,
     Edge,
     InputMappingContext,
+    Invocation,
     JsonValue,
     Map,
     Node,
     Operator,
     OperatorContract,
     OutputBindingContext,
-    Runtime,
     Stream,
     StreamContext,
     ValueContract,
@@ -295,9 +295,9 @@ async def test_direct_edge_accepts_compatible_contracts(
     source: Any, target: Any, value: Any
 ) -> None:
     ir = WorkflowCompiler().compile(direct_connection(source, target))
-    result = await Runtime().run(ir, input=value)
-    assert result.status == "completed", result.error
-    assert result.output == value
+    result = await Invocation(ir, input=value).run()
+    assert result.status == "completed", result.errors
+    assert result.outputs["end"] == value
 
 
 @pytest.mark.parametrize(

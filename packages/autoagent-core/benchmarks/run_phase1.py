@@ -22,11 +22,11 @@ from autoagent.core import (
     ConditionContext,
     Edge,
     InputMappingContext,
+    Invocation,
     Map,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     Workflow,
     WorkflowCompiler,
     WorkflowIR,
@@ -164,10 +164,13 @@ async def retained_output(size: int) -> dict[str, int | bool]:
     ir = WorkflowCompiler().compile(graph)
     tracemalloc.start()
     try:
-        result = await Runtime().run(ir, input=0)
+        result = await Invocation(ir, input=0).run()
     finally:
         tracemalloc.stop()
-    if result.output != 1024 or not observed["collected_before_downstream_return"]:
+    if (
+        result.outputs != {"consumer": 1024}
+        or not observed["collected_before_downstream_return"]
+    ):
         raise RuntimeError(f"Payload release did not hold: {result!r}, {observed!r}")
     return {"input_payload_bytes": size, **observed}
 
@@ -182,7 +185,6 @@ async def main() -> None:
         parser.error("--repeats must be positive")
 
     logging.basicConfig(level=logging.WARNING)
-    runtime = Runtime()
     compiler = WorkflowCompiler()
     data = {
         "environment": {
@@ -207,8 +209,8 @@ async def main() -> None:
         compiler.compile(workflow)
 
     async def run_chain(ir: WorkflowIR) -> None:
-        result = await runtime.run(ir, input=1)
-        assert result.output == 1
+        result = await Invocation(ir, input=1).run()
+        assert result.outputs == {ir.exit_node_ids[0]: 1}
 
     for size in (100, 1000) if args.quick else (1000, 10_000):
         workflow = chain(size)
@@ -222,8 +224,8 @@ async def main() -> None:
         )
 
     async def run_loop(ir: WorkflowIR, size: int) -> None:
-        result = await runtime.run(ir, input=0, context={"count": 0})
-        assert result.output == size
+        result = await Invocation(ir, input=0, context={"count": 0}).run()
+        assert result.outputs == {"leave": size}
 
     for size in (100, 1000) if args.quick else (1000, 10_000, 100_000):
         workflow = counter(size)
@@ -264,8 +266,8 @@ async def main() -> None:
     )
 
     async def run_map(inputs: list[int]) -> None:
-        result = await runtime.run(map_graph, input=inputs)
-        assert result.output == inputs
+        result = await Invocation(map_graph, input=inputs).run()
+        assert result.outputs == {"map": inputs}
 
     for size in (100, 1000) if args.quick else (1000, 10_000, 100_000):
         inputs = list(range(size))
@@ -295,8 +297,8 @@ async def main() -> None:
     async def run_context() -> None:
         nonlocal previous_snapshot
         previous_snapshot = None
-        result = await runtime.run(context_graph, input=0, context=large_context)
-        assert result.output == 500
+        result = await Invocation(context_graph, input=0, context=large_context).run()
+        assert result.outputs == {"leave": 500}
 
     data["large_context"] = {
         "nested_keys": context_size,

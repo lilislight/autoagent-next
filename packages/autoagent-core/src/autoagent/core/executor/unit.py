@@ -207,7 +207,9 @@ def _reducer_call(handler: Callable[..., Any], *args: Any) -> Any:
         raise ExecutionFailure("stream_reducer", exc) from exc
 
 
-async def cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
+async def cancel_tasks(
+    tasks: Iterable[asyncio.Task[Any]], *, on_cancel: Callable[[], None] | None = None
+) -> None:
     """Cancel children once and let cleanup finish across repeated parent cancels."""
     tasks = tuple(tasks)
     if not tasks:
@@ -221,5 +223,7 @@ async def cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
             await asyncio.shield(settled)
         except asyncio.CancelledError as exc:
             cancellation = exc
+            if on_cancel is not None:
+                on_cancel()
     if cancellation is not None:
         raise cancellation

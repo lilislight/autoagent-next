@@ -19,8 +19,8 @@ Keep the implementation simple: one consistent execution path, synchronous hooks
 | Phase | Name | Status |
 | --- | --- | --- |
 | 1 | Basic execution kernel | Substantially complete |
-| 2 | Invocation Control | Design in progress |
-| 3 | System Command & Interaction | Planned |
+| 2 | Invocation Control | Implemented |
+| 3 | System Command & Interaction | Next: design discussion |
 | 4 | Event & State Recovery | Planned |
 | 5 | Execution Extensibility | Planned |
 
@@ -85,15 +85,16 @@ Only three admission outcomes: Accept (begin a legal operation), Reject (raise a
 | failed | Reject | Reject | Reject |
 | cancelled | Reject | Reject | Reject |
 
-Status can always be read. Duplicate controls are rejected, as are controls against terminal invocations. Cancel may override an active pause. The precise control exception class and return contract for an overridden operation still need final confirmation.
+Status can always be read. Duplicate controls and controls against terminal invocations raise `InvocationControlError`. Cancel may override an active pause, whose caller receives the actual boundary status.
 
 Evaluate admission and failure confirmation in the owning execution environment's serialized order, rather than network send time. Strict Core admission is independent of remote request delivery. Request deduplication, idempotency keys, retrying lost acknowledgements, ordering/fencing and result storage belong to external management/transport. Do not implement these in Core now.
 
-#### Result and remaining design questions
+#### Result and ownership
 
-- Run results describe stable execution boundaries, not mutable live status. Keep the existing lightweight result shape provisionally; a failed result may include successfully committed exit outputs, including partial results of continue_running_branch. Do not include arbitrary intermediate outputs. Retain the existing single-exit versus multiple-exit shape provisionally. Multiple error retention is to be evaluated with real workloads.
-- Remaining cancellation detail: determine the InvocationResult status and output/error retention when an accepted cancellation stops a partially failed execution; do not retroactively relabel committed Node outcomes. Reuse cancellation cleanup and preserve native cancellation propagation.
-- Confirm the exact result/status types, the return contract of an accepted but overridden pause, and whether cancellation of a control waiter leaves its accepted operation active. Use behavioral tests to establish ordering and cleanup correctness without introducing a separate failure phase or speculative control framework.
+- Results describe stable boundaries. Terminal results contain committed structural exit outputs in declaration order and all genuine confirmed errors in execution order. Paused results carry only the boundary status and identity, while the invocation retains outputs and errors for terminal delivery.
+- The first drive fixes the owning event loop for subsequent drives and controls, including while paused. A created invocation can be cancelled directly.
+- Accepted cancellation preserves committed outputs and recorded errors. Cancelling a control waiter leaves its accepted operation active. Native drive cancellation propagates after shared cleanup.
+- Core defects close execution, publish the failed lifecycle state and propagate to the driver and accepted controls. A genuine scheduler stall is recorded alongside earlier failures. A normal run with no successful exit and no earlier error reports `WorkflowNoOutput`.
 
 Waiting and durable suspension are deferred to Phases 3 and 4.
 
@@ -149,4 +150,4 @@ Core may carry stable identities or references needed for execution and restorat
 
 ## Next discussion
 
-Continue Phase 2: finalize the remaining result/status and control return contracts, then prepare the implementation prompt. Consider Phase 3 interaction semantics without implementing them early. Do not treat explicitly provisional or proposed items as approved implementation contracts.
+Start Phase 3 design discussion at the Invocation Control boundary. Define how waiting and inter-invocation interaction compose with the existing execution and ownership rules.

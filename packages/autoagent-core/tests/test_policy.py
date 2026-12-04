@@ -5,11 +5,11 @@ import asyncio
 import pytest
 
 from autoagent.core import (
+    Invocation,
     Map,
     Node,
     Operator,
     RetryPolicy,
-    Runtime,
     TimeoutPolicy,
     UnitTimeoutError,
     Workflow,
@@ -68,14 +68,17 @@ async def test_retry_matches_exception_subclasses(matches: bool) -> None:
         Operator("work", work),
         retry=RetryPolicy(3, retry_on=(ValueError if matches else TypeError,)),
     )
-    result = await Runtime().run(Workflow("retry", (node,), ()), input=4)
+    result = await Invocation(Workflow("retry", (node,), ()), input=4).run()
     if matches:
-        assert result.status == "completed", result.error
-        assert result.output == 4
+        assert result.status == "completed", result.errors
+        assert result.outputs["work"] == 4
         assert calls == [4, 4]
     else:
         assert result.status == "failed"
-        assert (result.error.phase, result.error.type) == ("operator", "Transient")
+        assert (result.errors[0].phase, result.errors[0].type) == (
+            "operator",
+            "Transient",
+        )
         assert calls == [4]
 
 
@@ -93,9 +96,9 @@ async def test_single_node_waits_for_its_retry_backoff() -> None:
     node = Node(
         "work", Operator("work", work), retry=RetryPolicy(2, backoff_seconds=backoff)
     )
-    result = await Runtime().run(Workflow("backoff", (node,), ()), input=1)
-    assert result.status == "completed", result.error
-    assert result.output == 1
+    result = await Invocation(Workflow("backoff", (node,), ()), input=1).run()
+    assert result.status == "completed", result.errors
+    assert result.outputs["work"] == 1
     assert len(started) == 2
     assert started[1] - started[0] >= backoff - 0.001
 
@@ -119,14 +122,14 @@ async def test_attempt_timeout_uses_retry_exception_filter(
         retry=RetryPolicy(3, retry_on=(retry_on,)),
     )
     async with asyncio.timeout(2):
-        result = await Runtime().run(Workflow("timeout-retry", (node,), ()), input=4)
+        result = await Invocation(Workflow("timeout-retry", (node,), ()), input=4).run()
     if retry_on is UnitTimeoutError:
-        assert result.status == "completed", result.error
-        assert result.output == 4
+        assert result.status == "completed", result.errors
+        assert result.outputs["work"] == 4
         assert calls == [4, 4]
     else:
         assert result.status == "failed"
-        assert (result.error.phase, result.error.type) == (
+        assert (result.errors[0].phase, result.errors[0].type) == (
             "timeout",
             "UnitTimeoutError",
         )
@@ -144,9 +147,9 @@ async def test_map_timeout_applies_to_each_unit() -> None:
     )
     clock = asyncio.get_running_loop().time
     started = clock()
-    result = await Runtime().run(
+    result = await Invocation(
         Workflow("map-timeout", (node,), ()), input=list(range(7))
-    )
-    assert result.status == "completed", result.error
-    assert result.output == [0, 2, 4, 6, 8, 10, 12]
+    ).run()
+    assert result.status == "completed", result.errors
+    assert result.outputs["map"] == [0, 2, 4, 6, 8, 10, 12]
     assert clock() - started > timeout

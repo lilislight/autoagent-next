@@ -10,10 +10,10 @@ from autoagent.core import (
     Edge,
     FailurePolicy,
     InputMappingContext,
+    Invocation,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -136,7 +136,7 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
     assert ir.failure_policy == policy
     async with asyncio.timeout(2):
         async with asyncio.TaskGroup() as tasks:
-            run = tasks.create_task(Runtime().run(ir, input=7))
+            run = tasks.create_task(Invocation(ir, input=7).run())
             await failure_seen.wait()
             if policy == "fail_fast":
                 await cancelled.wait()
@@ -144,8 +144,13 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
                 release.set()
     result = run.result()
     assert result.status == "failed"
-    assert result.output is None
-    assert (result.error.node_id, result.error.phase) == ("failing", "condition")
+    assert result.outputs == (
+        {"peer-tail": 7} if policy == "continue_running_branch" else {}
+    )
+    assert (result.errors[0].node_id, result.errors[0].phase) == (
+        "failing",
+        "condition",
+    )
     [state] = peer_state
     if policy == "fail_fast":
         assert events == ["peer-cleaned"]
@@ -213,9 +218,25 @@ async def test_completion_batch_respects_commit_order_and_terminal_occurrences(
         ),
         failure_policy=policy,
     )
-    result = await Runtime().run(workflow, input=1)
+    result = await Invocation(workflow, input=1).run()
     assert result.status == "failed"
-    assert (result.error.node_id, result.error.message) == ("first-failure", "first")
+    assert (result.errors[0].node_id, result.errors[0].message) == (
+        "first-failure",
+        "first",
+    )
+    assert [error.node_id for error in result.errors] == (
+        ["first-failure"]
+        if policy == "fail_fast"
+        else ["first-failure", "second-failure"]
+    )
+    assert (
+        result.outputs
+        == {
+            "fail_fast": {},
+            "continue_running_node": {"last-success": 1},
+            "continue_running_branch": {"last-success": 1, "newly-ready": 1},
+        }[policy]
+    )
     assert observed["start"].status == observed["first-success"].status == "completed"
     assert observed["first-failure"].status == "failed"
     assert observed["second-failure"].status == (
@@ -280,9 +301,12 @@ async def test_failed_input_mapping_blocks_its_route_and_control_join() -> None:
         failure_policy="continue_running_branch",
     )
     async with asyncio.timeout(2):
-        result = await Runtime().run(workflow, input=1)
+        result = await Invocation(workflow, input=1).run()
     assert result.status == "failed"
-    assert (result.error.node_id, result.error.phase) == ("failed", "input_mapping")
+    assert (result.errors[0].node_id, result.errors[0].phase) == (
+        "failed",
+        "input_mapping",
+    )
     assert visited == [1]
 
 
@@ -318,9 +342,9 @@ async def test_join_waits_for_selected_predecessors_and_ignores_skips(
             Edge("right-join", "right", "join"),
         ),
     )
-    result = await Runtime().run(workflow, input=2)
+    result = await Invocation(workflow, input=2).run()
     assert result.status == "completed"
-    assert result.output == (23 if selected else 3)
+    assert result.outputs["join"] == (23 if selected else 3)
 
 
 async def test_multi_entry_and_multi_exit_distinguish_skips_and_none() -> None:
@@ -345,15 +369,16 @@ async def test_multi_entry_and_multi_exit_distinguish_skips_and_none() -> None:
             Edge("second-c", "second", "c"),
         ),
     )
-    runtime = Runtime()
     with pytest.raises(ValueError, match="explicit entry"):
-        await runtime.run(workflow, input=3)
+        await Invocation(workflow, input=3).run()
     with pytest.raises(ValueError, match="structural entry"):
-        await runtime.run(workflow, input=3, entry="a")
-    result = await runtime.run(workflow, entry="first", input=3)
-    assert result.output == {"a": None, "b": 4}
-    assert list(result.output) == ["a", "b"]
-    assert (await runtime.run(workflow, entry="second", input=6)).output == {"c": 6}
+        await Invocation(workflow, input=3, entry="a").run()
+    result = await Invocation(workflow, entry="first", input=3).run()
+    assert result.outputs == {"a": None, "b": 4}
+    assert list(result.outputs) == ["a", "b"]
+    assert (await Invocation(workflow, entry="second", input=6).run()).outputs == {
+        "c": 6
+    }
 
 
 async def test_isolated_entry_appears_in_outputs_only_when_selected() -> None:
@@ -373,15 +398,14 @@ async def test_isolated_entry_appears_in_outputs_only_when_selected() -> None:
         ),
         (Edge("connected", "start", "end"),),
     )
-    runtime = Runtime()
-    connected = await runtime.run(workflow, entry="start", input=3)
-    assert connected.status == "completed", connected.error
-    assert connected.output == {"end": 3}
+    connected = await Invocation(workflow, entry="start", input=3).run()
+    assert connected.status == "completed", connected.errors
+    assert connected.outputs == {"end": 3}
     assert visited == []
 
-    standalone = await runtime.run(workflow, entry="isolated", input=5)
-    assert standalone.status == "completed", standalone.error
-    assert standalone.output == {"isolated": 5}
+    standalone = await Invocation(workflow, entry="isolated", input=5).run()
+    assert standalone.status == "completed", standalone.errors
+    assert standalone.outputs == {"isolated": 5}
     assert visited == [5]
 
 
@@ -392,9 +416,9 @@ async def test_no_selected_exit_is_a_runtime_failure() -> None:
         (Node("start", operator), Node("end", operator)),
         (Edge("route", "start", "end", choose_never),),
     )
-    result = await Runtime().run(workflow, input=4)
+    result = await Invocation(workflow, input=4).run()
     assert result.status == "failed"
-    assert result.error.type == "WorkflowNoOutput"
+    assert result.errors[0].type == "WorkflowNoOutput"
 
 
 async def test_direct_binding_updates_nested_values_for_conditions_and_mappers() -> (
@@ -427,8 +451,8 @@ async def test_direct_binding_updates_nested_values_for_conditions_and_mappers()
         ),
         (Edge("route", "start", "end", condition),),
     )
-    result = await Runtime().run(workflow, input=3, context=original)
-    assert result.output == 4
+    result = await Invocation(workflow, input=3, context=original).run()
+    assert result.outputs["end"] == 4
     assert original == {"settings": {"items": [1], "old": True}}
     retained[0]["settings"]["items"].append(9)
     assert original["settings"]["items"] == [1]
@@ -463,9 +487,9 @@ async def test_binding_failure_and_condition_failure_do_not_run_successors() -> 
             ),
             (Edge("guard", "start", "end", broken_condition),),
         )
-        result = await Runtime().run(workflow, input=5)
+        result = await Invocation(workflow, input=5).run()
         assert result.status == "failed"
-        assert result.error.phase == phase
+        assert result.errors[0].phase == phase
     assert [dict(item) for item in seen] == [{"value": 5}]
 
 
@@ -526,9 +550,13 @@ async def test_parallel_finalization_failure_waits_for_sibling_cleanup(
         ),
     )
     async with asyncio.timeout(2):
-        result = await Runtime().run(workflow, input=1)
+        result = await Invocation(workflow, input=1).run()
     assert result.status == "failed"
-    assert (result.error.node_id, result.error.phase, result.error.type) == (
+    assert (
+        result.errors[0].node_id,
+        result.errors[0].phase,
+        result.errors[0].type,
+    ) == (
         "broken",
         phase,
         "ValueError",
@@ -572,8 +600,8 @@ async def test_parallel_bindings_read_latest_context_in_completion_order() -> No
             Edge("fj", "fast", "join"),
         ),
     )
-    result = await Runtime().run(workflow, input=0)
-    assert result.output == [1, 2]
+    result = await Invocation(workflow, input=0).run()
+    assert result.outputs["join"] == [1, 2]
 
 
 async def test_zero_argument_entry_is_distinct_from_explicit_none() -> None:
@@ -581,9 +609,9 @@ async def test_zero_argument_entry_is_distinct_from_explicit_none() -> None:
         return 1
 
     workflow = Workflow("zero", (Node("start", Operator("start", start)),), ())
-    assert (await Runtime().run(workflow)).output == 1
+    assert (await Invocation(workflow).run()).outputs["start"] == 1
     with pytest.raises(ContractError, match="zero-argument"):
-        await Runtime().run(workflow, input=None)
+        await Invocation(workflow, input=None).run()
 
 
 def test_compile_rejects_incompatible_connection_and_async_hooks() -> None:
@@ -628,5 +656,5 @@ async def test_zero_argument_control_node_joins_multiple_predecessors() -> None:
             Edge("r", "right", "end"),
         ),
     )
-    result = await Runtime().run(workflow, input=0)
-    assert result.output == 42
+    result = await Invocation(workflow, input=0).run()
+    assert result.outputs["end"] == 42

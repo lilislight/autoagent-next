@@ -25,11 +25,11 @@ from autoagent.core import (
     ConditionContext,
     Edge,
     InputMappingContext,
+    Invocation,
     Map,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     Workflow,
     WorkflowCompiler,
 )
@@ -196,8 +196,8 @@ async def retention(size: int, *, map_input: bool) -> dict[str, int]:
     ir = WorkflowCompiler().compile(workflow)
     tracemalloc.start()
     try:
-        result = await Runtime().run(ir, input=0)
-        assert result.output == expected, result
+        result = await Invocation(ir, input=0).run()
+        assert result.outputs == {ir.exit_node_ids[0]: expected}, result
     finally:
         tracemalloc.stop()
     return {"payload_bytes": size, **samples}
@@ -214,7 +214,6 @@ async def main() -> None:
         parser.error("--repeats must be positive")
     logging.basicConfig(level=logging.WARNING)
     compiler = WorkflowCompiler()
-    runtime = Runtime()
     data: dict[str, Any] = {
         "environment": {
             "revision": args.revision,
@@ -263,8 +262,10 @@ async def main() -> None:
         ir = compiler.compile(workflow)
 
         async def run() -> None:
-            result = await runtime.run(ir, input=value, context=context)
-            assert result.status == "completed" and result.output == expected, (
+            result = await Invocation(ir, input=value, context=context).run()
+            assert result.status == "completed" and result.outputs == {
+                ir.exit_node_ids[0]: expected
+            }, (
                 name,
                 result,
             )
@@ -352,9 +353,9 @@ async def main() -> None:
         monitor = asyncio.create_task(pulse())
         try:
             results = await asyncio.gather(
-                *(runtime.run(ir, input=1) for _ in range(8))
+                *(Invocation(ir, input=1).run() for _ in range(8))
             )
-            assert all(result.output == 1 for result in results)
+            assert all(result.outputs == {ir.exit_node_ids[0]: 1} for result in results)
         finally:
             stop.set()
             await monitor

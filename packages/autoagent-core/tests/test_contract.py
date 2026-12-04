@@ -23,12 +23,12 @@ from autoagent.core import (
     ContractError,
     Edge,
     InputMappingContext,
+    Invocation,
     JsonValue,
     Map,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     ValueContract,
     Workflow,
     WorkflowCompileError,
@@ -65,11 +65,11 @@ async def test_nested_model_instances_are_revalidated_on_input_and_output(
 
     unchecked = Parent.model_construct(children=[Child.model_construct(count=invalid)])
     with pytest.raises(ContractError):
-        await Runtime().run(single(Operator("consume", consume)), input=unchecked)
+        await Invocation(single(Operator("consume", consume)), input=unchecked).run()
 
-    result = await Runtime().run(single(Operator("produce", produce)), input=1)
+    result = await Invocation(single(Operator("produce", produce)), input=1).run()
     assert result.status == "failed"
-    assert result.error.phase == "output_contract"
+    assert result.errors[0].phase == "output_contract"
 
 
 async def test_nested_existing_models_in_raw_container_are_checked() -> None:
@@ -77,10 +77,10 @@ async def test_nested_existing_models_in_raw_container_are_checked() -> None:
         return value[0].count
 
     with pytest.raises(ContractError, match="count"):
-        await Runtime().run(
+        await Invocation(
             single(Operator("consume", consume)),
             input=[Child.model_construct(count="bad")],
-        )
+        ).run()
 
 
 @pytest.mark.parametrize("mapped", [False, True])
@@ -101,9 +101,9 @@ async def test_direct_edge_checks_distinct_destination_constraints(
         ),
         (Edge("value", "source", "end"),),
     )
-    result = await Runtime().run(workflow, input=-1)
+    result = await Invocation(workflow, input=-1).run()
     assert result.status == "failed"
-    assert result.error.phase == "input_contract"
+    assert result.errors[0].phase == "input_contract"
 
 
 class Animal(BaseModel):
@@ -135,7 +135,7 @@ async def test_subclass_edge_requires_an_explicit_model_projection() -> None:
         WorkflowCompiler().compile(direct)
     assert caught.value.code == "EDGE_CONTRACT_INVALID"
     with pytest.raises(WorkflowCompileError) as runtime_error:
-        await Runtime().run(direct, input="tern")
+        await Invocation(direct, input="tern").run()
     assert runtime_error.value.code == caught.value.code
 
     explicit = Workflow(
@@ -143,9 +143,9 @@ async def test_subclass_edge_requires_an_explicit_model_projection() -> None:
         (upstream, Node("target", downstream, input_mapping=project)),
         edges,
     )
-    result = await Runtime().run(explicit, input="tern")
-    assert result.status == "completed", result.error
-    assert result.output == "tern"
+    result = await Invocation(explicit, input="tern").run()
+    assert result.status == "completed", result.errors
+    assert result.outputs["target"] == "tern"
 
 
 def test_model_contract_requires_the_declared_concrete_type() -> None:
@@ -331,13 +331,13 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
         ),
         (Edge("next", "store", "restore", check),),
     )
-    result = await Runtime().run(workflow, input=input_record)
-    assert result.status == "completed", result.error
-    assert type(result.output) is Packet
-    assert result.output.data[0].count == 4
-    assert result.output.note == "extra"
+    result = await Invocation(workflow, input=input_record).run()
+    assert result.status == "completed", result.errors
+    assert type(result.outputs["restore"]) is Packet
+    assert result.outputs["restore"].data[0].count == 4
+    assert result.outputs["restore"].note == "extra"
     assert input_record["data"] == [{"count": 2}]
-    assert contract.serialize(result.output)["data"] == [{"count": 4}]
+    assert contract.serialize(result.outputs["restore"])["data"] == [{"count": 4}]
 
 
 def test_dto_materialization_does_not_call_default_factory_again() -> None:
@@ -430,12 +430,12 @@ async def test_context_edit_cannot_hide_a_model_in_an_untyped_collection() -> No
         ctx.context["copy"] = ctx.output
         ctx.context["copy"].append({"count": 2})
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(Operator("produce", produce), output_binding=bind), input=1
-    )
+    ).run()
     assert result.status == "failed"
-    assert result.error.phase == "output_binding"
-    assert "untyped" in result.error.message
+    assert result.errors[0].phase == "output_binding"
+    assert "untyped" in result.errors[0].message
 
 
 class TextPart(BaseModel):
@@ -565,10 +565,13 @@ async def test_tagged_values_pass_through_hooks_and_map_without_aliasing() -> No
         ),
         (Edge("next", "source", "map"),),
     )
-    result = await Runtime().run(workflow, input=0)
-    assert result.status == "completed", result.error
-    assert type(result.output[0]) is MessageItem
-    assert [part.text for part in result.output[0].content] == ["original", "changed"]
+    result = await Invocation(workflow, input=0).run()
+    assert result.status == "completed", result.errors
+    assert type(result.outputs["map"][0]) is MessageItem
+    assert [part.text for part in result.outputs["map"][0].content] == [
+        "original",
+        "changed",
+    ]
     assert inputs == [
         {"type": "message", "content": [{"kind": "text", "text": "original"}]}
     ]

@@ -15,10 +15,10 @@ from pydantic import BaseModel
 
 from autoagent.core import (
     Edge,
+    Invocation,
     Map,
     Node,
     Operator,
-    Runtime,
     Stream,
     StreamContext,
     Workflow,
@@ -78,7 +78,6 @@ async def main() -> None:
         )
     )
     results = []
-    runtime = Runtime()
     for name, graph, sizes in (
         ("growing_stream", stream, (1000, 2000, 4000)),
         ("typed_map", mapped, (1000, 4000)),
@@ -87,21 +86,24 @@ async def main() -> None:
             expected = (
                 size * (size - 1) // 2 if name == "growing_stream" else [120] * size
             )
-            assert (await runtime.run(graph, input=size)).output == expected
+            expected_outputs = {graph.exit_node_ids[0]: expected}
+            assert (
+                await Invocation(graph, input=size).run()
+            ).outputs == expected_outputs
             samples = []
             for _ in range(3):
                 started = perf_counter()
-                result = await runtime.run(graph, input=size)
+                result = await Invocation(graph, input=size).run()
                 samples.append(round((perf_counter() - started) * 1000, 3))
-                assert result.output == expected
+                assert result.outputs == expected_outputs
                 del result
             tracemalloc.start()
             try:
-                traced = await runtime.run(graph, input=size)
+                traced = await Invocation(graph, input=size).run()
                 _, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
-            assert traced.output == expected
+            assert traced.outputs == expected_outputs
             del traced
             results.append(
                 {

@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
+from ..errors import ErrorInfo
 from ..scheduler.models import (
     Activation,
     BoundaryKey,
@@ -66,6 +67,7 @@ class InvocationState:
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_outputs: dict[str, Any] = {}
+        self.errors: list[ErrorInfo] = []
         self.exit_ids = frozenset(workflow.exit_node_ids)
         self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
@@ -88,16 +90,14 @@ class InvocationState:
         occurrence: Occurrence,
         output: Any,
         delta: SchedulerDelta | None,
-        *,
-        record_exit: bool = True,
     ) -> None:
         occurrence.status = "completed"
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
+        if occurrence.node_id in self.exit_ids:
+            self.exit_outputs[occurrence.node_id] = output
         if delta is not None:
-            if record_exit and occurrence.node_id in self.exit_ids:
-                self.exit_outputs[occurrence.node_id] = output
             self.outputs[key] = output
             self.apply(delta)
             if key not in self.consumers:
@@ -141,7 +141,6 @@ class InvocationState:
         self.loop_inputs.clear()
         self.consumers.clear()
         self.outputs.clear()
-        self.exit_outputs.clear()
 
     def _leave_scope(self, scope: ExecutionScope) -> None:
         for length in range(1, len(scope) + 1):

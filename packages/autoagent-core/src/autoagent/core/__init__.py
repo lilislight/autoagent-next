@@ -6,6 +6,7 @@ from .errors import (
     AutoAgentError,
     ContractError,
     ErrorInfo,
+    InvocationControlError,
     LoopControlError,
     UnitTimeoutError,
     WorkflowCompileError,
@@ -13,7 +14,12 @@ from .errors import (
     WorkflowStalled,
 )
 from .operator import Operator
-from .runtime import InvocationResult, Runtime
+from .runtime import (
+    Invocation,
+    InvocationResult,
+    InvocationResultStatus,
+    InvocationStatus,
+)
 from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
@@ -51,8 +57,12 @@ __all__ = [
     "FailurePolicy",
     "InputMapping",
     "InputMappingContext",
+    "Invocation",
     "InvocationContext",
+    "InvocationControlError",
     "InvocationResult",
+    "InvocationResultStatus",
+    "InvocationStatus",
     "JsonValue",
     "LoopControlError",
     "Map",
@@ -62,7 +72,6 @@ __all__ = [
     "OutputBinding",
     "OutputBindingContext",
     "RetryPolicy",
-    "Runtime",
     "Stream",
     "StreamContext",
     "StreamReducer",

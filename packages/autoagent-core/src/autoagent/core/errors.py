@@ -17,6 +17,10 @@ class ContractError(AutoAgentError, ValueError):
     """A value or callable failed its declared contract."""
 
 
+class InvocationControlError(AutoAgentError, RuntimeError):
+    """An invocation control is invalid in its current state or event loop."""
+
+
 class LoopControlError(AutoAgentError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -45,3 +49,4 @@ class ErrorInfo:
     phase: str | None = None
     unit_index: int | None = None
     code: str | None = None
+    scope: tuple[tuple[str, int], ...] | None = None

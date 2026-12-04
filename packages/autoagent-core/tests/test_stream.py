@@ -11,11 +11,11 @@ from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
+    Invocation,
     Map,
     Node,
     Operator,
     RetryPolicy,
-    Runtime,
     Stream,
     StreamContext,
     TimeoutPolicy,
@@ -70,16 +70,19 @@ async def test_empty_stream_does_not_finish_after_attempt_deadline(mode: str) ->
             events.append("finish")
             return state
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(
             Operator("empty", sync_stream if mode == "sync" else async_stream),
             stream=Stream(TrackFinish()),
             timeout=TimeoutPolicy(0.02),
         ),
         input=0,
-    )
+    ).run()
     assert result.status == "failed"
-    assert (result.error.phase, result.error.type) == ("timeout", "UnitTimeoutError")
+    assert (result.errors[0].phase, result.errors[0].type) == (
+        "timeout",
+        "UnitTimeoutError",
+    )
     assert events == ["iterate", "closed"]
 
 
@@ -121,21 +124,21 @@ async def test_stream_chunk_or_reducer_failure_closes_without_retry(
             events.append("finish")
             return state
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(
             Operator("produce", async_stream if asynchronous else sync_stream),
             stream=Stream(RejectChunk()),
             retry=RetryPolicy(3),
         ),
         input=1,
-    )
+    ).run()
     assert result.status == "failed"
-    assert result.error.phase == failure_phase
+    assert result.errors[0].phase == failure_phase
     if failure_phase == "chunk_contract":
-        assert result.error.type == "ContractError"
+        assert result.errors[0].type == "ContractError"
         assert events == ["opened", "closed"]
     else:
-        assert result.error.type == "ValueError"
+        assert result.errors[0].type == "ValueError"
         assert events == ["opened", "add", "closed"]
 
 
@@ -188,23 +191,23 @@ async def test_stream_close_error_respects_the_original_failure(
             events.append("finish")
             return state
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(
             Operator("produce", async_stream if asynchronous else sync_stream),
             stream=Stream(TrackFinish()),
         ),
         input=1,
-    )
+    ).run()
     assert result.status == "failed"
-    assert result.error.phase == "operator"
+    assert result.errors[0].phase == "operator"
     if iteration_fails:
-        assert (result.error.type, result.error.message) == (
+        assert (result.errors[0].type, result.errors[0].message) == (
             "ValueError",
             "iteration failed",
         )
         assert events == ["read", "close"]
     else:
-        assert (result.error.type, result.error.message) == (
+        assert (result.errors[0].type, result.errors[0].message) == (
             "RuntimeError",
             "close failed",
         )
@@ -224,7 +227,7 @@ async def test_stream_iterable_factory_and_final_aggregation_contract() -> None:
     )
     assert ir.nodes[0].unit_output_contract.annotation is int
     assert ir.nodes[0].output_contract.annotation is str
-    assert (await Runtime().run(ir, input=[1, 2])).output == "5"
+    assert (await Invocation(ir, input=[1, 2]).run()).outputs["work"] == "5"
 
 
 async def test_repeated_external_cancellation_waits_for_stream_cleanup() -> None:
@@ -244,10 +247,10 @@ async def test_repeated_external_cancellation_waits_for_stream_cleanup() -> None
             closed.set()
 
     task = asyncio.create_task(
-        Runtime().run(
+        Invocation(
             single(Operator("stream", values), stream=Stream(Last()), map=Map(1)),
             input=[1],
-        )
+        ).run()
     )
     async with asyncio.timeout(2):
         await started.wait()
@@ -290,15 +293,15 @@ async def test_map_of_streams_restores_contract_typed_chunks_and_outputs() -> No
         ) -> list[Chunk]:
             return [chunk_contract.deserialize(item) for item in state]
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(Operator("send", send), map=Map(2), stream=Stream(Collect())),
         input=[4, 9],
-    )
-    assert result.status == "completed", result.error
-    saved = output_contract.serialize(result.output)
+    ).run()
+    assert result.status == "completed", result.errors
+    saved = output_contract.serialize(result.outputs["work"])
     assert saved == [[{"number": 4}, {"number": 5}], [{"number": 9}, {"number": 10}]]
-    assert output_contract.deserialize(saved) == result.output
-    assert type(result.output[1][0]) is Chunk
+    assert output_contract.deserialize(saved) == result.outputs["work"]
+    assert type(result.outputs["work"][1][0]) is Chunk
 
 
 async def test_reducer_result_still_rejects_runtime_objects() -> None:
@@ -317,11 +320,11 @@ async def test_reducer_result_still_rejects_runtime_objects() -> None:
         def finish(self, ctx: StreamContext, state: Any) -> Any:
             return state
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(Operator("produce", produce), stream=Stream(InvalidState())), input=1
-    )
+    ).run()
     assert result.status == "failed"
-    assert result.error.phase == "output_contract"
+    assert result.errors[0].phase == "output_contract"
     assert finished == [True]
 
 
@@ -365,18 +368,18 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
             return state.items
 
     original = [3]
-    result = await Runtime().run(
+    result = await Invocation(
         single(
             Operator("produce", produce), stream=Stream(Collect()), retry=RetryPolicy(2)
         ),
         input=original,
-    )
-    assert result.status == "completed", result.error
+    ).run()
+    assert result.status == "completed", result.errors
     assert attempts == [[3], [3]]
     assert states[0] is not states[1]
     assert [state.items for state in states] == [[3], [3, 4]]
     assert [list(chunk) for chunk in chunk_views] == [[3], [3], [4]]
-    assert result.output == [3, 4]
+    assert result.outputs["work"] == [3, 4]
     assert original == [3]
 
 
@@ -394,7 +397,7 @@ async def test_unretained_chunk_is_released_before_next_async_read() -> None:
             references.append(weakref.ref(chunk))
             return chunk.number
 
-    result = await Runtime().run(
+    result = await Invocation(
         single(Operator("send", send), stream=Stream(Remember())), input=2
-    )
-    assert result.output == 3
+    ).run()
+    assert result.outputs["work"] == 3

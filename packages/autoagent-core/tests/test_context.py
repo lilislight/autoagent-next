@@ -6,10 +6,10 @@ from autoagent.core import (
     ConditionContext,
     Edge,
     InputMappingContext,
+    Invocation,
     Node,
     Operator,
     OutputBindingContext,
-    Runtime,
     Workflow,
 )
 from autoagent.core.values import commit_context, edit_context, prepare_context
@@ -108,8 +108,8 @@ async def test_binding_can_assign_frozen_output_then_edit_without_aliasing() -> 
         ),
         (Edge("next", "produce", "done", verify),),
     )
-    result = await Runtime().run(workflow, input=1)
-    assert result.output == [1, 5, 5]
+    result = await Invocation(workflow, input=1).run()
+    assert result.outputs["done"] == [1, 5, 5]
 
 
 def copy_result(ctx: InputMappingContext) -> list[int]:
@@ -151,8 +151,8 @@ async def test_list_reads_and_local_edits_preserve_previous_context_snapshots() 
         ),
     )
     initial = [{"values": [1]}, {"values": [9]}]
-    result = await Runtime().run(workflow, input=1, context={"items": initial})
-    assert result.status == "completed", result.error
+    result = await Invocation(workflow, input=1, context={"items": initial}).run()
+    assert result.status == "completed", result.errors
     before, after_read, after_write = snapshots
     assert before is after_read
     assert before[1] is after_write[1]

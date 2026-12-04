@@ -290,8 +290,7 @@ class _LoopPlanner:
         )
         existing = self.boundaries.get(item.id)
         if existing is not None and existing != item:
-            raise LoopControlError(
-                "LOOP_CONTROL_CONFLICT",
+            raise RuntimeError(
                 f"Loop boundary Resolution {item.id!r} resolved twice.",
             )
         if existing is None:
@@ -331,8 +330,7 @@ class _LoopPlanner:
             if existing == item or (existing.failed and not item.selected):
                 return
             if not (failed and not existing.selected):
-                raise LoopControlError(
-                    "LOOP_CONTROL_CONFLICT",
+                raise RuntimeError(
                     f"Edge Resolution {item.id!r} resolved twice.",
                 )
         else:
@@ -381,8 +379,7 @@ class _LoopPlanner:
                     else any(plan.id == occurrence_id for plan in self.skipped)
                 )
                 if not skipped:
-                    raise LoopControlError(
-                        "LOOP_CONTROL_CONFLICT",
+                    raise RuntimeError(
                         f"Occurrence {occurrence_id!r} received a failure after activation.",
                     )
             expected = self._expected_incoming(node_id, scope)
@@ -690,8 +687,7 @@ def _target_scope(
     if back is not None:
         index = _scope_index(source_scope, back.id)
         if index is None:
-            raise LoopControlError(
-                "LOOP_CONTROL_CONFLICT",
+            raise RuntimeError(
                 f"Back Edge {edge.id!r} has no active Loop scope.",
             )
         frame = source_scope[index]
