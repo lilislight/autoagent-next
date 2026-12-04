@@ -51,13 +51,24 @@ def test_workflow_compiler_rejects_unknown_failure_policy() -> None:
     "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
 )
 async def test_failure_policy_controls_running_peer_and_its_successor(
-    policy: FailurePolicy,
+    policy: FailurePolicy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started = asyncio.Event()
     failure_seen = asyncio.Event()
     cancelled = asyncio.Event()
     release = asyncio.Event()
     events = []
+    observed: dict[str, Occurrence] = {}
+    peer_state: list[InvocationState] = []
+
+    class ObservedState(InvocationState):
+        def _add(self, plan: OccurrencePlan, status: OccurrenceStatus) -> None:
+            super()._add(plan, status)
+            observed[plan.node_id] = self.occurrences[plan.id]
+            if plan.node_id == "peer":
+                peer_state.append(self)
+
+    monkeypatch.setattr(runtime_module, "InvocationState", ObservedState)
 
     async def peer(value: int) -> int:
         started.set()
@@ -85,7 +96,15 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
 
     def peer_binding(ctx: OutputBindingContext) -> None:
         assert ctx.context["published"] == 7
+        ctx.context["peer-output"] = ctx.output
         events.append("peer-committed")
+
+    def peer_condition(ctx: ConditionContext) -> bool:
+        events.append("peer-condition")
+        if policy == "continue_running_node":
+            raise ValueError("routing during failure drain")
+        assert ctx.context["peer-output"] == 7
+        return True
 
     def tail(value: int) -> int:
         events.append("successor")
@@ -109,7 +128,7 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
             Edge("fail", "start", "failing"),
             Edge("peer", "start", "peer"),
             Edge("failed-tail", "failing", "failed-tail", reject),
-            Edge("peer-tail", "peer", "peer-tail"),
+            Edge("peer-tail", "peer", "peer-tail", peer_condition),
         ),
         failure_policy=policy,
     )
@@ -127,12 +146,21 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
     assert result.status == "failed"
     assert result.output is None
     assert (result.error.node_id, result.error.phase) == ("failing", "condition")
+    [state] = peer_state
     if policy == "fail_fast":
         assert events == ["peer-cleaned"]
+        assert observed["peer"].status == "cancelled"
+        assert "peer-output" not in state.context
     else:
+        assert observed["peer"].status == "completed"
+        assert state.context["peer-output"] == 7
         assert events == ["peer-returned", "peer-cleaned", "peer-committed"] + (
-            ["successor"] if policy == "continue_running_branch" else []
+            ["peer-condition", "successor"]
+            if policy == "continue_running_branch"
+            else []
         )
+    if policy != "continue_running_branch":
+        assert "peer-tail" not in observed
 
 
 @pytest.mark.parametrize(

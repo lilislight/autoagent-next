@@ -41,7 +41,7 @@ Set `Workflow.failure_policy` to one of these values. The policy applies when a 
 | Policy | On the first final node failure |
 | --- | --- |
 | `fail_fast` (default) | Cancel ready nodes and outstanding tasks, then await their cleanup. A task whose result is still awaiting commit is cancelled at the node level. |
-| `continue_running_node` | Cancel ready nodes and let the tasks already submitted finish. Their successful hooks and node completion still run, with downstream scheduling stopped. |
+| `continue_running_node` | Cancel ready nodes and let the tasks already submitted finish and commit their `OutputBinding`. Edge evaluation and downstream scheduling stop after the failure. |
 | `continue_running_branch` | Keep scheduling independent paths. A failed input fails its dependent node or Join without invoking its operator. An affected loop finishes independent work within its current iteration, then closes with failure and propagates failure through its exits. |
 
 A node completes when Runtime commits its result. Routing skips and policy cancellations have separate occurrence states. Successful Context bindings publish before edge conditions run, so their changes remain visible if a later condition fails. An invocation that fails reports the first original node failure after its policy settles. Scheduler errors preserve their own diagnostics, and external cancellation still propagates to the caller after cleanup.

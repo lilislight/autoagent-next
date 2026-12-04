@@ -119,7 +119,13 @@ class Runtime:
                     output = None
                     try:
                         output = task.result()
-                        selected = _finalize(node, output, ir, state)
+                        selected = _finalize(
+                            node,
+                            output,
+                            ir,
+                            state,
+                            route=failure is None or continue_branch,
+                        )
                     except ExecutionFailure as exc:
                         failure = _node_failed(
                             ir, state, key, exc, failure, running.values()
@@ -127,7 +133,7 @@ class Runtime:
                     else:
                         delta = (
                             scheduler.complete(ir, state, key, selected)
-                            if failure is None or continue_branch
+                            if selected is not None
                             else None
                         )
                         state.complete(
@@ -289,8 +295,13 @@ def _check_quiescence(state: InvocationState) -> None:
 
 
 def _finalize(
-    node: NodeIR, output: Any, workflow: WorkflowIR, state: InvocationState
-) -> set[str]:
+    node: NodeIR,
+    output: Any,
+    workflow: WorkflowIR,
+    state: InvocationState,
+    *,
+    route: bool,
+) -> set[str] | None:
     if (binding := node.definition.output_binding) is not None:
         edit = edit_context(state.context)
         try:
@@ -300,6 +311,9 @@ def _finalize(
             state.context = commit_context(edit)
         except Exception as exc:
             raise ExecutionFailure("output_binding", exc) from exc
+
+    if not route:
+        return None
 
     selected = set()
     ctx = None
