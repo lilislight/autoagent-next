@@ -101,6 +101,35 @@ async def test_multi_entry_and_multi_exit_distinguish_skips_and_none() -> None:
     assert (await runtime.run(workflow, entry="second", input=6)).output == {"c": 6}
 
 
+async def test_isolated_entry_appears_in_outputs_only_when_selected() -> None:
+    visited = []
+
+    def isolated(value: int) -> int:
+        visited.append(value)
+        return value
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "isolated-entry",
+        (
+            Node("start", op),
+            Node("isolated", Operator("isolated", isolated)),
+            Node("end", op),
+        ),
+        (Edge("connected", "start", "end"),),
+    )
+    runtime = Runtime()
+    connected = await runtime.run(workflow, entry="start", input=3)
+    assert connected.status == "completed", connected.error
+    assert connected.output == {"end": 3}
+    assert visited == []
+
+    standalone = await runtime.run(workflow, entry="isolated", input=5)
+    assert standalone.status == "completed", standalone.error
+    assert standalone.output == {"isolated": 5}
+    assert visited == [5]
+
+
 async def test_no_selected_exit_is_a_runtime_failure() -> None:
     operator = Operator("identity", identity)
     workflow = Workflow(
@@ -183,6 +212,73 @@ async def test_binding_failure_and_condition_failure_do_not_run_successors() -> 
         assert result.status == "failed"
         assert result.error.phase == phase
     assert [dict(item) for item in seen] == [{"value": 5}]
+
+
+@pytest.mark.parametrize("phase", ["output_binding", "condition"])
+async def test_parallel_finalization_failure_waits_for_sibling_cleanup(
+    phase: str,
+) -> None:
+    started = asyncio.Event()
+    events = []
+
+    async def waiting(value: int) -> int:
+        events.append("started")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
+        finally:
+            await asyncio.sleep(0)
+            events.append("cleaned")
+        return value
+
+    async def fail_after_sibling_starts(value: int) -> int:
+        await started.wait()
+        return value
+
+    def broken_binding(ctx: OutputBindingContext) -> None:
+        events.append("output_binding")
+        raise ValueError("binding failed")
+
+    def broken_condition(ctx: ConditionContext) -> bool:
+        events.append("condition")
+        raise ValueError("condition failed")
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "parallel-finalization",
+        (
+            Node("entry", op),
+            Node("waiting", Operator("waiting", waiting)),
+            Node(
+                "broken",
+                Operator("broken", fail_after_sibling_starts),
+                output_binding=broken_binding if phase == "output_binding" else None,
+            ),
+            Node("end", op),
+        ),
+        (
+            Edge("parallel", "entry", "waiting"),
+            Edge("failing", "entry", "broken"),
+            Edge(
+                "after",
+                "broken",
+                "end",
+                broken_condition if phase == "condition" else None,
+            ),
+        ),
+    )
+    async with asyncio.timeout(2):
+        result = await Runtime().run(workflow, input=1)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.phase, result.error.type) == (
+        "broken",
+        phase,
+        "ValueError",
+    )
+    assert events == ["started", phase, "cancelled", "cleaned"]
 
 
 async def test_parallel_bindings_read_latest_context_in_completion_order() -> None:

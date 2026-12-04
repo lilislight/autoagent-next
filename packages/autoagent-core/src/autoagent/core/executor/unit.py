@@ -181,6 +181,7 @@ async def _reduce(
             raise
         except Exception as exc:
             raise ExecutionFailure("operator", exc) from exc
+        _check_deadline(deadline)
         result = _reducer_call(reducer.finish, ctx, state)
         failed = False
         return result

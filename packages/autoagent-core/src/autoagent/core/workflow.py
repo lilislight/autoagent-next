@@ -96,11 +96,17 @@ class RetryPolicy:
         if type(self.max_attempts) is not int or self.max_attempts < 1:
             raise ValueError("RetryPolicy.max_attempts must be a positive integer.")
         _validate_seconds(self.backoff_seconds, "RetryPolicy.backoff_seconds")
-        if not isinstance(self.retry_on, tuple) or not all(
-            isinstance(item, type) and issubclass(item, Exception)
-            for item in self.retry_on
+        if (
+            not isinstance(self.retry_on, tuple)
+            or not self.retry_on
+            or not all(
+                isinstance(item, type) and issubclass(item, Exception)
+                for item in self.retry_on
+            )
         ):
-            raise TypeError("RetryPolicy.retry_on must be a tuple of Exception types.")
+            raise TypeError(
+                "RetryPolicy.retry_on must be a non-empty tuple of Exception types."
+            )
 
 
 def _validate_seconds(value: float, name: str) -> None:

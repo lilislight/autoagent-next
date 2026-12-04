@@ -49,6 +49,7 @@ class InvocationState:
         self.context = context
         self.ready: deque[OccurrenceKey] = deque()
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
+        self.completed_root_nodes: set[str] = set()
         self.resolutions: dict[ResolutionKey, EdgeResolution] = {}
         self.dag_inputs: Counter[str] = Counter()
         self.loop_inputs: Counter[OccurrenceKey] = Counter()
@@ -91,8 +92,12 @@ class InvocationState:
         self.apply(delta)
         if occurrence.id not in self.consumers:
             self.outputs.pop(occurrence.id, None)
-        if not self.uses_loops:
+        if not occurrence.scope:
             del self.occurrences[occurrence.id]
+            if self.uses_loops:
+                # Keep the identity for duplicate loop resolutions after the
+                # completed root occurrence no longer owns any scheduling state.
+                self.completed_root_nodes.add(occurrence.node_id)
 
     def apply(self, delta: SchedulerDelta) -> None:
         # Resolutions transfer ownership to ready occurrences before releasing

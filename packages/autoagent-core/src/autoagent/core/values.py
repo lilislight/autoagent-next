@@ -399,6 +399,17 @@ class _ListEdit(MutableSequence[Any]):
     def __len__(self) -> int:
         return len(self._base) if self._items is None else len(self._items)
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, (list, _FrozenList, _ListEdit)):
+            return NotImplemented
+        return self is other or (
+            len(self) == len(other)
+            and all(
+                left is right or left == right
+                for left, right in zip(self, other, strict=True)
+            )
+        )
+
     def insert(self, index: int, value: Any) -> None:
         self._mutable_items().insert(index, value)
 

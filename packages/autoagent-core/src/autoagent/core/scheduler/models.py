@@ -44,7 +44,6 @@ class LoopBoundaryResolution:
     loop_region_id: str
     loop_scope: ExecutionScope
     edge_id: str
-    source_scope: ExecutionScope
     activation: Activation | None
 
     @property

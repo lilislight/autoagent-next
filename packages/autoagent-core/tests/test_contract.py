@@ -31,6 +31,8 @@ from autoagent.core import (
     Runtime,
     ValueContract,
     Workflow,
+    WorkflowCompileError,
+    WorkflowCompiler,
     deserialize_value,
 )
 
@@ -104,6 +106,123 @@ async def test_direct_edge_checks_distinct_destination_constraints(
     assert result.error.phase == "input_contract"
 
 
+class Animal(BaseModel):
+    name: str
+
+
+class Bird(Animal):
+    wingspan: int
+
+
+async def test_subclass_edge_requires_an_explicit_model_projection() -> None:
+    def produce(name: str) -> Bird:
+        return Bird(name=name, wingspan=42)
+
+    def consume(animal: Animal) -> str:
+        assert type(animal) is Animal
+        return animal.name
+
+    def project(ctx: InputMappingContext) -> Animal:
+        return Animal(name=ctx.incoming["direct"].name)
+
+    upstream = Node("source", Operator("produce", produce))
+    downstream = Operator("consume", consume)
+    edges = (Edge("direct", "source", "target"),)
+    direct = Workflow("direct", (upstream, Node("target", downstream)), edges)
+    with pytest.raises(
+        WorkflowCompileError, match="Bird.*incompatible.*Animal"
+    ) as caught:
+        WorkflowCompiler().compile(direct)
+    assert caught.value.code == "EDGE_CONTRACT_INVALID"
+    with pytest.raises(WorkflowCompileError) as runtime_error:
+        await Runtime().run(direct, input="tern")
+    assert runtime_error.value.code == caught.value.code
+
+    explicit = Workflow(
+        "projected",
+        (upstream, Node("target", downstream, input_mapping=project)),
+        edges,
+    )
+    result = await Runtime().run(explicit, input="tern")
+    assert result.status == "completed", result.error
+    assert result.output == "tern"
+
+
+def test_model_contract_requires_the_declared_concrete_type() -> None:
+    animal_contract = ValueContract(Animal)
+    bird = Bird(name="tern", wingspan=42)
+    with pytest.raises(ContractError, match="Bird has no model type"):
+        animal_contract.capture(bird)
+    with pytest.raises(ContractError, match="Model snapshot has no model type"):
+        animal_contract.capture(ValueContract(Bird).capture(bird))
+
+
+class Measurement(BaseModel):
+    samples: list[float]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+def test_model_fields_reject_nonfinite_numbers_on_capture_and_restore(
+    value: float,
+) -> None:
+    contract = ValueContract(Measurement)
+    with pytest.raises(ContractError, match="must be finite"):
+        contract.capture(Measurement(samples=[value]))
+    with pytest.raises(ContractError, match="must be finite"):
+        contract.deserialize({"samples": [value]})
+
+
+class TreeNode(BaseModel):
+    name: str
+    children: list["TreeNode"]
+
+
+def test_recursive_model_round_trip_restores_concrete_children() -> None:
+    contract = ValueContract(TreeNode)
+    original = TreeNode(
+        name="root",
+        children=[
+            TreeNode(name="branch", children=[TreeNode(name="leaf", children=[])])
+        ],
+    )
+    encoded = contract.serialize(original)
+    assert encoded == {
+        "name": "root",
+        "children": [
+            {"name": "branch", "children": [{"name": "leaf", "children": []}]}
+        ],
+    }
+    restored = contract.deserialize(json.loads(json.dumps(encoded, allow_nan=False)))
+    assert restored == original
+    assert type(restored) is TreeNode
+    assert type(restored.children[0].children[0]) is TreeNode
+    restored.children[0].children.clear()
+    assert original.children[0].children[0].name == "leaf"
+
+
+def test_recursive_model_capture_rejects_a_cycle_in_existing_instances() -> None:
+    branch = TreeNode(name="branch", children=[])
+    root = TreeNode(name="root", children=[branch])
+    branch.children.append(root)
+    with pytest.raises(ContractError, match="reference cycles"):
+        ValueContract(TreeNode).capture(root)
+
+
+@pytest.mark.parametrize(
+    ("annotation", "valid", "invalid"), [(int, 1, True), (bool, True, 1)]
+)
+def test_contract_distinguishes_integers_and_booleans_on_capture_and_restore(
+    annotation: type, valid: int | bool, invalid: int | bool
+) -> None:
+    contract = ValueContract(annotation)
+    assert type(contract.capture(valid)) is annotation
+    assert type(contract.deserialize(valid)) is annotation
+    with pytest.raises(ContractError):
+        contract.capture(invalid)
+    with pytest.raises(ContractError):
+        contract.deserialize(invalid)
+
+
 class Packet(BaseModel):
     model_config = ConfigDict(extra="allow", validate_default=True)
     name: str = Field(alias="wireName", serialization_alias="exportedName")
@@ -115,6 +234,36 @@ class Packet(BaseModel):
 class PayloadRecord(TypedDict):
     packet: Packet
     items: list[str | float | int | None]
+
+
+def test_model_rejects_dtos_inside_extra_json_fields() -> None:
+    child = Child(count=2)
+    packet = Packet(
+        wireName="packet", data=[child], metadata=None, extra_data={"nested": [child]}
+    )
+    with pytest.raises(ContractError, match="not a supported workflow value"):
+        ValueContract(Packet).capture(packet)
+
+
+def test_model_snapshots_compare_in_both_directions_and_forward_dump_options() -> None:
+    packet = Packet(
+        wireName="packet", data=[Child(count=2)], metadata={"labels": ["live"]}
+    )
+    snapshot = ValueContract(Packet).capture(packet)
+    assert snapshot == packet
+    assert packet == snapshot
+    assert snapshot != Packet(
+        wireName="other", data=packet.data, metadata=packet.metadata
+    )
+
+    dumped = snapshot.model_dump(by_alias=True, exclude_unset=True)
+    assert dumped == {
+        "exportedName": "packet",
+        "data": [{"count": 2}],
+        "metadata": {"labels": ["live"]},
+    }
+    dumped["data"][0]["count"] = 9
+    assert snapshot.data[0].count == 2
 
 
 def test_typed_record_round_trip_restores_models_and_typed_dicts() -> None:

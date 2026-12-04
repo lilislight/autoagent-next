@@ -317,6 +317,9 @@ def analyze_loops(
 
     regions = tuple(sorted(completed, key=lambda item: (len(item.node_ids), item.id)))
     _validate_cyclic_components(edges, cyclic, regions)
+    _validate_forward_graph(
+        node_ids, edges, {region.back_edge_id for region in regions}
+    )
     _validate_static_control(edges, regions)
     return regions
 
@@ -378,6 +381,33 @@ def _validate_cyclic_components(
             )
 
 
+def _validate_forward_graph(
+    node_ids: tuple[str, ...], edges: tuple[EdgeIR, ...], back_edges: set[str]
+) -> None:
+    # An outer natural loop can cover all edges of an irreducible inner cycle.
+    # Every cycle must disappear once the recognized back edges are removed.
+    incoming = dict.fromkeys(node_ids, 0)
+    outgoing: dict[str, list[str]] = defaultdict(list)
+    for edge in edges:
+        if edge.id not in back_edges:
+            outgoing[edge.source].append(edge.target)
+            incoming[edge.target] += 1
+
+    ready = [node_id for node_id in node_ids if incoming[node_id] == 0]
+    visited = 0
+    while ready:
+        visited += 1
+        for target in outgoing.get(ready.pop(), ()):
+            incoming[target] -= 1
+            if incoming[target] == 0:
+                ready.append(target)
+    if visited != len(node_ids):
+        raise _compile_error(
+            "LOOP_IRREDUCIBLE",
+            "Workflow contains a cycle after removing the recognized Loop Back Edges.",
+        )
+
+
 def _validate_static_control(
     edges: tuple[EdgeIR, ...], regions: tuple[LoopRegionIR, ...]
 ) -> None:
@@ -388,32 +418,24 @@ def _validate_static_control(
 
     for source, unconditional in by_source.items():
         containing = [region for region in regions if source in region.node_ids]
-        for region in containing:
-            members = region.node_ids
-            inside = [edge.id for edge in unconditional if edge.target in members]
-            outside = [edge.id for edge in unconditional if edge.target not in members]
-            if inside and outside:
-                raise _compile_error(
-                    "LOOP_STATIC_CONTROL_CONFLICT",
-                    f"Node {source!r} unconditionally selects Edges that both "
-                    f"continue and exit Loop {region.id!r}: "
-                    + ", ".join((*inside, *outside)),
-                )
-
         exit_sets = {
             tuple(
-                sorted(
-                    region.id
-                    for region in containing
-                    if edge.target not in region.node_ids
-                )
+                region.id for region in containing if edge.target not in region.node_ids
             )
             for edge in unconditional
-            if any(edge.target not in region.node_ids for region in containing)
         }
+        continues = () in exit_sets
+        exit_sets.discard(())
         if len(exit_sets) > 1:
             raise _compile_error(
                 "LOOP_STATIC_CONTROL_CONFLICT",
                 f"Node {source!r} has unconditional Exit Edges that close "
                 "different Loop scope sets.",
+            )
+        if continues and exit_sets:
+            raise _compile_error(
+                "LOOP_STATIC_CONTROL_CONFLICT",
+                f"Node {source!r} unconditionally selects Edges that both "
+                f"continue and exit Loop {next(iter(exit_sets))[0]!r}: "
+                + ", ".join(edge.id for edge in unconditional),
             )

@@ -123,44 +123,42 @@ class _LoopPlanner:
             if edge.id not in selected_edge_ids:
                 continue
             target_scope = _target_scope(self.workflow, edge, source_scope)
-            for frame in target_scope:
-                if frame.loop_region_id in active_ids:
-                    continue
-                loop_scope = self._region_scope(target_scope, frame.loop_region_id)
-                assert loop_scope is not None
-                entered[frame.loop_region_id] = loop_scope
+            for length, frame in enumerate(target_scope, 1):
+                region_id = frame.loop_region_id
+                if (
+                    region_id not in active_ids
+                    and self.workflow.loop(region_id).header_node_id == source_node_id
+                ):
+                    entered[region_id] = target_scope[:length]
 
-        seeded: set[str] = set()
-        for region_id, loop_scope in entered.items():
-            region = self.workflow.loop(region_id)
-            if source_node_id != region.header_node_id:
-                continue
-            for edge in outgoing:
-                if edge.id not in region.exit_edge_ids:
-                    continue
-                self._add_boundary(
-                    region,
-                    edge,
-                    loop_scope,
-                    loop_scope,
-                    edge.id in selected_edge_ids,
-                    source_occurrence_id,
-                )
-                seeded.add(edge.id)
-
+        entered_at_header = sorted(entered.values(), key=len, reverse=True)
         for edge in outgoing:
-            if edge.id in seeded and edge.id not in selected_edge_ids:
-                target_scope = _target_scope(self.workflow, edge, source_scope)
-                if not (
-                    {frame.loop_region_id for frame in target_scope} & active_ids
-                ) and not self._active_boundary_regions(edge, source_scope):
+            selected = edge.id in selected_edge_ids
+            activation = Activation(edge.id, source_occurrence_id) if selected else None
+            seeded: list[ExecutionScope] = []
+            # A shared Header can enter a child loop when it runs in its parent
+            # scope. Seed its decision only at the deepest entered boundary.
+            for scope in entered_at_header:
+                region = self.workflow.loop(scope[-1].loop_region_id)
+                if edge.id in region.exit_edge_ids and not any(
+                    child[: len(scope)] == scope for child in seeded
+                ):
+                    self._add_boundary(edge, scope, activation)
+                    seeded.append(scope)
+            if seeded and not selected:
+                owner = self._boundary_scope(edge, source_scope)
+                pending_scope = owner or source_scope
+                if any(
+                    child[: len(pending_scope)] == pending_scope for child in seeded
+                ):
                     continue
-            self._resolve_edge(
-                edge,
-                source_scope,
-                edge.id in selected_edge_ids,
-                source_occurrence_id,
-            )
+                if not owner:
+                    target_scope = _target_scope(self.workflow, edge, source_scope)
+                    if not any(
+                        frame.loop_region_id in active_ids for frame in target_scope
+                    ):
+                        continue
+            self._resolve_edge(edge, source_scope, activation)
 
     def _validate_control(
         self,
@@ -199,54 +197,25 @@ class _LoopPlanner:
         self,
         edge: EdgeIR,
         source_scope: ExecutionScope,
-        selected: bool,
-        source_occurrence_id: OccurrenceKey | None,
+        activation: Activation | None,
     ) -> None:
-        activation = (
-            Activation(edge.id, source_occurrence_id)
-            if selected and source_occurrence_id is not None
-            else None
-        )
-        boundaries = self._active_boundary_regions(edge, source_scope)
-        for region in boundaries:
-            loop_scope = self._region_scope(source_scope, region.id)
-            if loop_scope is None:
-                raise LoopControlError(
-                    "LOOP_CONTROL_CONFLICT",
-                    f"Boundary Edge {edge.id!r} has no active Loop scope.",
-                )
-            self._add_boundary(
-                region,
-                edge,
-                loop_scope,
-                source_scope,
-                selected,
-                source_occurrence_id,
-            )
-        if boundaries:
+        loop_scope = self._boundary_scope(edge, source_scope)
+        if loop_scope:
+            self._add_boundary(edge, loop_scope, activation)
             return
         target_scope = _target_scope(self.workflow, edge, source_scope)
         self._add_resolution(edge, target_scope, activation)
 
     def _add_boundary(
         self,
-        region: LoopRegionIR,
         edge: EdgeIR,
         loop_scope: ExecutionScope,
-        source_scope: ExecutionScope,
-        selected: bool,
-        source_occurrence_id: OccurrenceKey | None,
+        activation: Activation | None,
     ) -> None:
-        activation = (
-            Activation(edge.id, source_occurrence_id)
-            if selected and source_occurrence_id is not None
-            else None
-        )
         item = LoopBoundaryResolution(
-            region.id,
+            loop_scope[-1].loop_region_id,
             loop_scope,
             edge.id,
-            source_scope,
             activation,
         )
         existing = self.boundaries.get(item.id)
@@ -281,7 +250,7 @@ class _LoopPlanner:
 
     def _skip_outgoing(self, node_id: str, scope: ExecutionScope) -> None:
         for edge in self.workflow.outgoing(node_id):
-            self._resolve_edge(edge, scope, False, None)
+            self._resolve_edge(edge, scope, None)
 
     def propagate(self) -> None:
         progressed = True
@@ -295,6 +264,8 @@ class _LoopPlanner:
                 progressed = True
 
     def _try_target(self, node_id: str, scope: ExecutionScope) -> bool:
+        if not scope and node_id in self.state.completed_root_nodes:
+            return False
         occurrence_id = (node_id, scope)
         if not self.workflow.header_loops(node_id):
             arrived = (
@@ -410,15 +381,13 @@ class _LoopPlanner:
         if selected_back:
             value = values[0]
             edge = self.workflow.edge(value.edge_id)
-            target_scope = _target_scope(self.workflow, edge, value.source_scope)
+            target_scope = _target_scope(self.workflow, edge, loop_scope)
             self._add_resolution(edge, target_scope, value.activation)
             return
 
         if selected_exits:
             close_sets = {
-                self._active_exit_set(
-                    self.workflow.edge(item.edge_id), item.source_scope
-                )
+                self._active_exit_set(self.workflow.edge(item.edge_id), loop_scope)
                 for item in selected_exits
             }
             if len(close_sets) != 1:
@@ -435,29 +404,32 @@ class _LoopPlanner:
             )
 
         siblings = self._siblings(region) if selected_exits else ()
-        sibling_bodies = frozenset().union(*(sibling.node_ids for sibling in siblings))
-        family = region.node_ids | sibling_bodies
-        switching = any(
-            self.workflow.edge(item.edge_id).target in sibling_bodies
-            for item in selected_exits
+        selected_targets = {
+            self.workflow.edge(item.edge_id).target for item in selected_exits
+        }
+        entered_siblings = frozenset().union(
+            *(
+                sibling.node_ids
+                for sibling in siblings
+                if not sibling.node_ids.isdisjoint(selected_targets)
+            )
         )
         for item in values[1:]:
             edge = self.workflow.edge(item.edge_id)
-            if switching and not item.selected and edge.target not in family:
-                # The shared Header can still return to this body. An outside
-                # Join cannot use a skipped exit until the family leaves.
-                continue
-            if any(
-                region.node_ids < owner.node_ids
-                for owner in self._active_boundary_regions(edge, item.source_scope)
+            if (
+                entered_siblings
+                and not item.selected
+                and edge.target not in entered_siblings
             ):
-                # Exiting this loop can also be an exit or a back edge of an
-                # enclosing loop. Only that owner can resolve its target.
+                # Resolve skipped inputs only for the sibling being entered.
+                # Later Header decisions can still enter the other siblings.
                 continue
-            target_scope = _target_scope(self.workflow, edge, item.source_scope)
-            self._add_resolution(edge, target_scope, item.activation)
+            # Only the final iteration's exits can reach an enclosing Loop
+            # or resolve a target outside this one.
+            self._resolve_edge(edge, loop_scope[:-1], item.activation)
 
-        if siblings and not switching:
+        if siblings and not entered_siblings:
+            family = region.node_ids.union(*(sibling.node_ids for sibling in siblings))
             for sibling in siblings:
                 for edge_id in sibling.exit_edge_ids:
                     edge = self.workflow.edge(edge_id)
@@ -465,7 +437,7 @@ class _LoopPlanner:
                         edge.source != region.header_node_id
                         and edge.target not in family
                     ):
-                        self._resolve_edge(edge, loop_scope[:-1], False, None)
+                        self._resolve_edge(edge, loop_scope[:-1], None)
 
     def _scope_has_active_work(self, loop_scope: ExecutionScope) -> bool:
         count = self.state.active_by_scope[loop_scope] + self.planned_active[loop_scope]
@@ -474,18 +446,17 @@ class _LoopPlanner:
             count -= terminal_scope[: len(loop_scope)] == loop_scope
         return count > 0
 
-    def _active_boundary_regions(
+    def _boundary_scope(
         self, edge: EdgeIR, source_scope: ExecutionScope
-    ) -> tuple[LoopRegionIR, ...]:
-        active = {frame.loop_region_id for frame in source_scope}
-        values: list[LoopRegionIR] = []
+    ) -> ExecutionScope:
+        """Find the innermost active owner of a back or exit decision."""
         back = self.workflow.back_loop(edge.id)
-        if back is not None and back.id in active:
-            values.append(back)
-        for region in self.workflow.exit_loops(edge.id):
-            if region.id in active and region not in values:
-                values.append(region)
-        return tuple(sorted(values, key=lambda item: len(item.node_ids)))
+        exits = self.workflow.exit_loops(edge.id)
+        for index in range(len(source_scope) - 1, -1, -1):
+            region = self.workflow.loop(source_scope[index].loop_region_id)
+            if region is back or region in exits:
+                return source_scope[: index + 1]
+        return ()
 
     def _expected_incoming(
         self, node_id: str, scope: ExecutionScope
@@ -518,11 +489,6 @@ class _LoopPlanner:
             for frame in source_scope
             if edge.target not in self.workflow.loop(frame.loop_region_id).node_ids
         )
-
-    @staticmethod
-    def _region_scope(scope: ExecutionScope, region_id: str) -> ExecutionScope | None:
-        index = _scope_index(scope, region_id)
-        return scope[: index + 1] if index is not None else None
 
 
 def _scope_index(scope: ExecutionScope, region_id: str) -> int | None:

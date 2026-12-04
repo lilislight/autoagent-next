@@ -1,9 +1,10 @@
 """Iterator execution, stream contracts, and cancellation cleanup."""
 
 import asyncio
+import time
 import weakref
-from collections.abc import AsyncIterator, Iterable
-from typing import Any
+from collections.abc import AsyncIterator, Iterable, Iterator
+from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel
@@ -17,6 +18,7 @@ from autoagent.core import (
     Runtime,
     Stream,
     StreamContext,
+    TimeoutPolicy,
     ValueContract,
     Workflow,
     WorkflowCompiler,
@@ -36,6 +38,177 @@ class Last:
 
     def finish(self, ctx: StreamContext, state: int) -> int:
         return state
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "async-suppresses-cancellation"])
+async def test_empty_stream_does_not_finish_after_attempt_deadline(mode: str) -> None:
+    events = []
+
+    def sync_stream(value: int) -> Iterator[int]:
+        events.append("iterate")
+        try:
+            time.sleep(0.05)
+            yield from ()
+        finally:
+            events.append("closed")
+
+    async def async_stream(value: int) -> AsyncIterator[int]:
+        events.append("iterate")
+        try:
+            try:
+                await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                if mode == "async":
+                    raise
+            if value < 0:
+                yield value
+        finally:
+            events.append("closed")
+
+    class TrackFinish(Last):
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            events.append("finish")
+            return state
+
+    result = await Runtime().run(
+        single(
+            Operator("empty", sync_stream if mode == "sync" else async_stream),
+            stream=Stream(TrackFinish()),
+            timeout=TimeoutPolicy(0.02),
+        ),
+        input=0,
+    )
+    assert result.status == "failed"
+    assert (result.error.phase, result.error.type) == ("timeout", "UnitTimeoutError")
+    assert events == ["iterate", "closed"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("failure_phase", ["chunk_contract", "stream_reducer"])
+async def test_stream_chunk_or_reducer_failure_closes_without_retry(
+    asynchronous: bool, failure_phase: str
+) -> None:
+    events = []
+
+    def chunk(value: int) -> int:
+        return (
+            cast(int, "invalid chunk") if failure_phase == "chunk_contract" else value
+        )
+
+    def sync_stream(value: int) -> Iterator[int]:
+        events.append("opened")
+        try:
+            yield chunk(value)
+            events.append("overread")
+        finally:
+            events.append("closed")
+
+    async def async_stream(value: int) -> AsyncIterator[int]:
+        events.append("opened")
+        try:
+            yield chunk(value)
+            events.append("overread")
+        finally:
+            await asyncio.sleep(0)
+            events.append("closed")
+
+    class RejectChunk(Last):
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            events.append("add")
+            raise ValueError("reducer failed")
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            events.append("finish")
+            return state
+
+    result = await Runtime().run(
+        single(
+            Operator("produce", async_stream if asynchronous else sync_stream),
+            stream=Stream(RejectChunk()),
+            retry=RetryPolicy(3),
+        ),
+        input=1,
+    )
+    assert result.status == "failed"
+    assert result.error.phase == failure_phase
+    if failure_phase == "chunk_contract":
+        assert result.error.type == "ContractError"
+        assert events == ["opened", "closed"]
+    else:
+        assert result.error.type == "ValueError"
+        assert events == ["opened", "add", "closed"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("iteration_fails", [False, True], ids=["complete", "unwind"])
+async def test_stream_close_error_respects_the_original_failure(
+    asynchronous: bool, iteration_fails: bool
+) -> None:
+    events = []
+
+    def read(end: type[Exception]) -> int:
+        events.append("read")
+        if iteration_fails:
+            raise ValueError("iteration failed")
+        raise end
+
+    def close() -> None:
+        events.append("close")
+        raise RuntimeError("close failed")
+
+    class SyncIterator:
+        def __iter__(self) -> Iterator[int]:
+            return self
+
+        def __next__(self) -> int:
+            return read(StopIteration)
+
+        def close(self) -> None:
+            close()
+
+    class AsyncIteratorWithClose:
+        def __aiter__(self) -> AsyncIterator[int]:
+            return self
+
+        async def __anext__(self) -> int:
+            return read(StopAsyncIteration)
+
+        async def aclose(self) -> None:
+            await asyncio.sleep(0)
+            close()
+
+    def sync_stream(value: int) -> Iterator[int]:
+        return SyncIterator()
+
+    def async_stream(value: int) -> AsyncIterator[int]:
+        return AsyncIteratorWithClose()
+
+    class TrackFinish(Last):
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            events.append("finish")
+            return state
+
+    result = await Runtime().run(
+        single(
+            Operator("produce", async_stream if asynchronous else sync_stream),
+            stream=Stream(TrackFinish()),
+        ),
+        input=1,
+    )
+    assert result.status == "failed"
+    assert result.error.phase == "operator"
+    if iteration_fails:
+        assert (result.error.type, result.error.message) == (
+            "ValueError",
+            "iteration failed",
+        )
+        assert events == ["read", "close"]
+    else:
+        assert (result.error.type, result.error.message) == (
+            "RuntimeError",
+            "close failed",
+        )
+        assert events == ["read", "finish", "close"]
 
 
 async def test_stream_iterable_factory_and_final_aggregation_contract() -> None:

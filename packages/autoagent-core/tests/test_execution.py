@@ -1,18 +1,22 @@
 """Operator policy, contract and cleanup behavior through the public entry point."""
 
 import asyncio
+import gc
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import Any, cast
 
 import pytest
 from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
+    ContractError,
     Edge,
     Map,
     Node,
     Operator,
+    OutputBindingContext,
     RetryPolicy,
     Runtime,
     Stream,
@@ -31,6 +35,38 @@ class Payload(BaseModel):
 
 def single(node: Node) -> Workflow:
     return Workflow("single", (node,), ())
+
+
+@pytest.mark.parametrize("failure_phase", ["output_contract", "output_binding"])
+async def test_operator_output_and_binding_failures_do_not_retry(
+    failure_phase: str,
+) -> None:
+    calls = []
+    bound = []
+
+    def work(value: int) -> int:
+        calls.append(value)
+        return (
+            cast(int, "invalid output") if failure_phase == "output_contract" else value
+        )
+
+    def bind(ctx: OutputBindingContext) -> None:
+        bound.append(ctx.output)
+        raise ValueError("binding failed")
+
+    node = Node(
+        "work", Operator("work", work), output_binding=bind, retry=RetryPolicy(3)
+    )
+    result = await Runtime().run(single(node), input=1)
+    assert result.status == "failed"
+    assert result.error.phase == failure_phase
+    assert calls == [1]
+    if failure_phase == "output_contract":
+        assert result.error.type == "ContractError"
+        assert bound == []
+    else:
+        assert result.error.type == "ValueError"
+        assert bound == [1]
 
 
 async def test_retry_attempts_are_isolated_for_pydantic_inputs() -> None:
@@ -174,6 +210,113 @@ async def test_empty_map_runs_aggregation_on_empty_results() -> None:
     assert (await runtime.run(single(reduced), input=[])).output == [0, 0]
 
 
+async def test_map_entry_rejects_non_list_input() -> None:
+    def work(value: int) -> int:
+        raise AssertionError("Map must validate its input before calling operators.")
+
+    with pytest.raises(ContractError, match="Map input must be a list"):
+        await Runtime().run(
+            single(Node("map", Operator("work", work), map=Map(1))), input={"value": 1}
+        )
+
+
+async def test_map_reports_non_list_from_any_source_as_invalid_input() -> None:
+    def source(value: int) -> Any:
+        return {"value": value}
+
+    def work(value: int) -> int:
+        raise AssertionError("Map must validate its input before calling operators.")
+
+    workflow = Workflow(
+        "map-input",
+        (
+            Node("source", Operator("source", source)),
+            Node("map", Operator("work", work), map=Map(1)),
+        ),
+        (Edge("transfer", "source", "map"),),
+    )
+    result = await Runtime().run(workflow, input=1)
+    assert result.status == "failed"
+    assert (result.error.node_id, result.error.phase, result.error.type) == (
+        "map",
+        "input_contract",
+        "ContractError",
+    )
+    assert result.error.message == "Map input must be a list."
+
+
+@pytest.mark.parametrize("failure_phase", ["aggregation", "output_contract"])
+async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -> None:
+    calls = []
+    aggregations = []
+
+    def work(value: int) -> int:
+        calls.append(value)
+        return value * 2
+
+    def aggregate(ctx: AggregationContext) -> int:
+        aggregations.append(ctx.outputs)
+        if failure_phase == "aggregation":
+            raise ValueError("aggregation failed")
+        return cast(int, "invalid aggregate")
+
+    node = Node(
+        "map", Operator("work", work), map=Map(1, aggregate), retry=RetryPolicy(3)
+    )
+    result = await Runtime().run(single(node), input=[1, 2])
+    assert result.status == "failed"
+    assert (result.error.phase, result.error.type) == (
+        failure_phase,
+        "ValueError" if failure_phase == "aggregation" else "ContractError",
+    )
+    assert calls == [1, 2]
+    assert aggregations == [(2, 4)]
+
+
+def deferred_hook(factory: Callable[[], Any]) -> Callable[[Any], Any]:
+    return lambda ctx: factory()
+
+
+@pytest.mark.parametrize(
+    "phase", ["input_mapping", "output_binding", "condition", "aggregation"]
+)
+@pytest.mark.parametrize("kind", ["coroutine", "generator"])
+async def test_sync_hook_rejects_deferred_return_without_runtime_warning(
+    phase: str, kind: str, recwarn: pytest.WarningsRecorder
+) -> None:
+    async def coroutine() -> None:
+        pass
+
+    def generator() -> Iterator[None]:
+        yield None
+
+    def work(value: int) -> int:
+        return value
+
+    hook = deferred_hook(coroutine if kind == "coroutine" else generator)
+    operator = Operator("work", work)
+    input_value: int | list[int] = 1
+    if phase == "condition":
+        workflow = Workflow(
+            "condition",
+            (Node("source", operator), Node("target", operator)),
+            (Edge("choose", "source", "target", hook),),
+        )
+    elif phase == "aggregation":
+        hook.__annotations__["return"] = Any
+        workflow = single(Node("map", operator, map=Map(1, hook)))
+        input_value = [1]
+    else:
+        workflow = single(Node("work", operator, **{phase: hook}))
+
+    result = await Runtime().run(workflow, input=input_value)
+    gc.collect()
+    assert result.status == "failed"
+    assert (result.error.phase, result.error.type) == (phase, "ContractError")
+    assert result.error.message == "Workflow hooks must return synchronously."
+    assert not any(issubclass(warning.category, RuntimeWarning) for warning in recwarn)
+
+
 class Sum:
     def initial(self, ctx: StreamContext) -> int:
         return 0
@@ -245,8 +388,20 @@ async def test_timeout_discards_late_results_and_finishes_operator(
     )
     result = await Runtime().run(single(node), input=2)
     assert result.status == "failed"
-    assert result.error.type == "UnitTimeoutError"
+    assert (result.error.phase, result.error.type) == ("timeout", "UnitTimeoutError")
     assert completed == [2]
+
+
+async def test_operator_timeout_error_before_deadline_preserves_its_type() -> None:
+    async def work(value: int) -> int:
+        await asyncio.sleep(0)
+        raise TimeoutError("operator reported its own timeout")
+
+    node = Node("work", Operator("work", work), timeout=TimeoutPolicy(1))
+    result = await Runtime().run(single(node), input=2)
+    assert result.status == "failed"
+    assert (result.error.phase, result.error.type) == ("operator", "TimeoutError")
+    assert result.error.message == "operator reported its own timeout"
 
 
 async def test_external_cancellation_closes_in_flight_map_streams() -> None:

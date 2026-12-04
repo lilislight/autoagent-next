@@ -8,17 +8,33 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
-    Callable,
     Generator,
     Iterable,
     Iterator,
 )
 from types import UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+    Never,
+    NotRequired,
+    Required,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
+
+import typing_extensions
+from pydantic import BaseModel
+from pydantic import JsonValue as PydanticJsonValue
+from typing_extensions import is_typeddict
 
 from ..contract import OperatorContract, ValueContract, callable_signature
 from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
+from ..values import JsonValue
 from ..workflow import Workflow
 from .graph import analyze_loops
 from .ir import NodeIR, StreamKind, WorkflowIR
@@ -28,6 +44,9 @@ _MISSING = inspect.Signature.empty
 _SYNC_STREAMS = {Generator, Iterator, Iterable}
 _ASYNC_STREAMS = {AsyncGenerator, AsyncIterator, AsyncIterable}
 _UNIONS = {Union, UnionType}
+_JSON_ANNOTATIONS = (JsonValue, PydanticJsonValue)
+_JSON_SCALARS = (type(None), bool, int, float, str)
+_NO_EXTRA_ITEMS = getattr(typing_extensions, "NoExtraItems", None)
 
 
 class WorkflowCompiler:
@@ -70,7 +89,11 @@ class WorkflowCompiler:
             edge_ids.add(edge.id)
             pairs.add(pair)
             if edge.condition is not None:
-                _hook(edge.condition, 1, f"Edge {edge.id!r} Condition")
+                label = f"Edge {edge.id!r} Condition"
+                if _strip(_hook(edge.condition, 1, label)) not in (Any, bool):
+                    raise WorkflowCompileError(
+                        f"{label} must return bool.", code="HOOK_INVALID"
+                    )
             outgoing[edge.source].append(edge)
             incoming[edge.target].append(edge)
 
@@ -127,10 +150,13 @@ class WorkflowCompiler:
                             "A streaming operator requires a Stream reducer."
                         )
                     reducer = node.stream.reducer
-                    _hook(reducer.initial, 1, "StreamReducer.initial")
-                    _hook(reducer.add, 3, "StreamReducer.add")
+                    _hook(getattr(reducer, "initial", None), 1, "StreamReducer.initial")
+                    _hook(getattr(reducer, "add", None), 3, "StreamReducer.add")
                     returned = _hook(
-                        reducer.finish, 2, "StreamReducer.finish", default=_MISSING
+                        getattr(reducer, "finish", None),
+                        2,
+                        "StreamReducer.finish",
+                        default=_MISSING,
                     )
                     if returned is _MISSING:
                         if node.operator.contract is None:
@@ -148,13 +174,15 @@ class WorkflowCompiler:
                     if not contract.accepts_input:
                         raise ContractError("Map requires a one-argument operator.")
                     aggregate = node.map.aggregate
-                    final = (
-                        ValueContract(list[final.annotation])
-                        if aggregate is None
-                        else ValueContract(
-                            _hook(aggregate, 1, "Aggregation", default=_MISSING)
-                        )
-                    )
+                    if aggregate is None:
+                        final = ValueContract(list[final.annotation])
+                    else:
+                        returned = _hook(aggregate, 1, "Aggregation", default=_MISSING)
+                        if returned is _MISSING:
+                            raise ContractError(
+                                "Aggregation requires a return annotation."
+                            )
+                        final = ValueContract(returned)
             except ContractError as exc:
                 raise WorkflowCompileError(
                     f"Node {node.id!r}: {exc}", code="NODE_CONTRACT_INVALID"
@@ -196,9 +224,7 @@ def _identifier(value: str, label: str) -> None:
         raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
 
 
-def _hook(
-    handler: Callable[..., Any], arity: int, label: str, *, default: Any = Any
-) -> Any:
+def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:
     try:
         signature, hints, target = callable_signature(handler)
         if (
@@ -309,7 +335,7 @@ def _match_annotation(annotation: Any, contract: ValueContract) -> None:
 
 
 def _strip(annotation: Any) -> Any:
-    if get_origin(annotation) is Annotated:
+    if get_origin(annotation) in (Annotated, Required, NotRequired):
         return _strip(get_args(annotation)[0])
     return type(None) if annotation is None else annotation
 
@@ -332,8 +358,10 @@ def _require_compatible(source: Any, target: Any) -> None:
 
 def _compatible(source: Any, target: Any) -> bool:
     source, target = _strip(source), _strip(target)
-    if source is Any or target is Any or source == target:
+    if source is Any or source == target:
         return True
+    if target is Any or target in _JSON_ANNOTATIONS:
+        return _is_json_annotation(source, set())
     source_origin, target_origin = get_origin(source), get_origin(target)
     source_args, target_args = get_args(source), get_args(target)
     if source_origin in _UNIONS:
@@ -345,13 +373,66 @@ def _compatible(source: Any, target: Any) -> bool:
             choices = {(type(value), value) for value in target_args}
             return all((type(value), value) in choices for value in source_args)
         return all(_compatible(type(item), target) for item in source_args)
+    if target is list:
+        return source_origin is list and _is_json_annotation(source, set())
+    if target is dict:
+        return (source_origin is dict or is_typeddict(source)) and _is_json_annotation(
+            source, set()
+        )
+    if is_typeddict(target):
+        return False
+    if is_typeddict(source):
+        return (
+            target_origin is dict
+            and target_args[0] is str
+            and all(
+                _compatible(item, target_args[1]) for item in _typed_dict_values(source)
+            )
+        )
     if source_origin is not None and source_origin == target_origin:
         return len(source_args) == len(target_args) and all(
             _compatible(left, right)
             for left, right in zip(source_args, target_args, strict=True)
         )
     if isinstance(source, type) and isinstance(target, type):
+        if issubclass(target, BaseModel):
+            # A DTO contract captures and restores its declared concrete type.
+            return False
         if source is int and target is float:
             return True
         return not (source is bool and target is int) and issubclass(source, target)
+    return False
+
+
+def _typed_dict_values(annotation: type) -> tuple[Any, ...]:
+    fields = tuple(get_type_hints(annotation, include_extras=True).values())
+    extra_items = getattr(annotation, "__extra_items__", _NO_EXTRA_ITEMS)
+    if extra_items not in (_NO_EXTRA_ITEMS, Never):
+        return (*fields, extra_items)
+    config = getattr(annotation, "__pydantic_config__", {})
+    if extra_items is not Never and config.get("extra") == "allow":
+        return (*fields, JsonValue)
+    return fields
+
+
+def _is_json_annotation(annotation: Any, visited: set[type]) -> bool:
+    annotation = _strip(annotation)
+    if annotation in (*_JSON_SCALARS, *_JSON_ANNOTATIONS, Any, list, dict):
+        return True
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Literal:
+        return all(type(item) in _JSON_SCALARS for item in args)
+    if origin in _UNIONS or origin is list:
+        return all(_is_json_annotation(item, visited) for item in args)
+    if origin is dict:
+        return args[0] is str and _is_json_annotation(args[1], visited)
+    if is_typeddict(annotation):
+        if annotation in visited:
+            return True
+        visited.add(annotation)
+        return all(
+            _is_json_annotation(item, visited)
+            for item in _typed_dict_values(annotation)
+        )
     return False

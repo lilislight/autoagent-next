@@ -1,5 +1,7 @@
 """Context bindings edit owned snapshots without mutating prior values."""
 
+import pytest
+
 from autoagent.core import (
     ConditionContext,
     Edge,
@@ -10,10 +12,77 @@ from autoagent.core import (
     Runtime,
     Workflow,
 )
+from autoagent.core.values import commit_context, edit_context, prepare_context
 
 
 def identity(value: int) -> int:
     return value
+
+
+def test_context_list_edits_compare_by_value_with_lists_and_snapshots() -> None:
+    original = {"items": [1, [2, 3], {"nested": [4]}]}
+    base = prepare_context(original)
+    edit = edit_context(base)
+    items = edit["items"]
+
+    assert items == original["items"]
+    assert original["items"] == items
+    assert items == base["items"]
+    assert base["items"] == items
+    assert items == edit_context(base)["items"]
+    assert edit == original
+    assert original == edit
+    assert items != [1, [2, 3], {"nested": [5]}]
+    assert items != original["items"][:-1]
+    assert items != tuple(original["items"])
+    assert commit_context(edit) is base
+
+
+def test_context_list_indices_and_mapping_mutations_commit_owned_values() -> None:
+    original = {"items": [{"n": 1}, {"n": 2}], "replace": {"items": [0]}, "drop": [6]}
+    base = prepare_context(original)
+    edit = edit_context(base)
+    items = edit["items"]
+    replacement_item = {"n": 9}
+
+    assert items[-1] == {"n": 2}
+    items[-1]["n"] = 8
+    items[-2] = replacement_item
+    assert items[0] == {"n": 9}
+    assert items[1] == {"n": 8}
+    with pytest.raises(IndexError):
+        items[-3] = {"n": 0}
+    items.append({"n": 3})
+    items[-1] = {"n": 4}
+    assert items[-1] == {"n": 4}
+
+    del edit["replace"]
+    with pytest.raises(KeyError, match="replace"):
+        edit["replace"]
+    replacement_mapping = {"items": [7]}
+    edit["replace"] = replacement_mapping
+    assert edit.setdefault("replace", {"items": []}) == replacement_mapping
+    added = edit.setdefault("added", [])
+    added.append(10)
+    assert edit.pop("drop") == [6]
+    assert edit.pop("absent", None) is None
+
+    committed = commit_context(edit)
+    original["items"][0]["n"] = 50
+    replacement_item["n"] = 60
+    replacement_mapping["items"].append(70)
+    added.append(80)
+
+    assert base == {
+        "items": [{"n": 1}, {"n": 2}],
+        "replace": {"items": [0]},
+        "drop": [6],
+    }
+    assert committed == {
+        "items": [{"n": 9}, {"n": 8}, {"n": 4}],
+        "replace": {"items": [7]},
+        "added": [10],
+    }
 
 
 async def test_binding_can_assign_frozen_output_then_edit_without_aliasing() -> None:
@@ -59,7 +128,9 @@ async def test_list_reads_and_local_edits_preserve_previous_context_snapshots() 
         return True
 
     def read(ctx: OutputBindingContext) -> None:
-        assert ctx.context["items"][0]["values"][0] == 1
+        expected = [{"values": [1]}, {"values": [9]}]
+        assert ctx.context["items"] == expected
+        assert ctx.context == {"items": expected}
 
     def update(ctx: OutputBindingContext) -> None:
         ctx.context["items"][0]["values"].append(2)
