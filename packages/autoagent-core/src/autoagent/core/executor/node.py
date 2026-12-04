@@ -133,7 +133,7 @@ async def _map_units(
                 continue
 
             try:
-                outputs[index] = await execute_attempt(node, inputs[index], context)
+                result = await execute_attempt(node, inputs[index], context)
             except ExecutionFailure as failure:
                 failure.detach()
                 if outcome.done():
@@ -145,10 +145,14 @@ async def _map_units(
                     return
                 schedule_retry(index, attempt, delay)
             else:
+                if outcome.done():
+                    return
+                outputs[index] = result
+                del result
                 if options.aggregate is None:
                     inputs[index] = UNSET
                 remaining -= 1
-                if remaining == 0 and not outcome.done():
+                if remaining == 0:
                     outcome.set_result(None)
 
             steps += 1

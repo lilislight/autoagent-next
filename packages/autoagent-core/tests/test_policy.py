@@ -104,15 +104,22 @@ async def test_single_node_waits_for_its_retry_backoff() -> None:
 
 
 @pytest.mark.parametrize("retry_on", [ValueError, UnitTimeoutError])
+@pytest.mark.parametrize("cleanup_error", [False, True], ids=["cancel", "error"])
 async def test_attempt_timeout_uses_retry_exception_filter(
     retry_on: type[Exception],
+    cleanup_error: bool,
 ) -> None:
     calls = []
 
     async def work(value: int) -> int:
         calls.append(value)
         if len(calls) == 1:
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cleanup_error:
+                    raise ValueError("attempt cleanup") from None
+                raise
         return value
 
     node = Node(

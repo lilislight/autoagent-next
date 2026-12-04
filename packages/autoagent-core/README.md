@@ -64,6 +64,8 @@ Set `Workflow.failure_policy` to one of these values. The policy applies when a 
 
 A node completes when Core commits its result. Routing skips and policy cancellations have separate occurrence states. Successful Context bindings publish before edge conditions run, so their changes remain visible if a later condition fails. Genuine scheduler stalls report `WORKFLOW_STALLED` alongside earlier node errors. Core defects terminate the invocation and propagate as exceptions to the driver and accepted controls still awaiting their outcomes.
 
+`LoopControlError` is an invocation-level scheduling error outside the node failure policy. Core fails the invocation, cancels and awaits outstanding tasks, and preserves already committed exits.
+
 ## Business values and records
 
 Core supports `None`, booleans, integers, finite floats, strings, lists and string-keyed dictionaries. Contracts also support `TypedDict` (from `typing_extensions` on Python 3.12), data-only Pydantic models and their nested combinations. Union branches that share a JSON container shape require an explicit field discriminator. Pydantic supports nested tags through `Annotated` and `Field(discriminator="type")`. Callable discriminators, enums, tuples, sets, binary data, date/time objects, arbitrary Python instances and cyclic values are outside this value model. Explicit `Any` represents a JSON-compatible value. Use `JsonValue` from Core or Pydantic for JSON-valued fields in contracts that also contain DTOs. [Pydantic discriminated unions](https://pydantic.dev/docs/validation/latest/concepts/unions/#discriminated-unions)

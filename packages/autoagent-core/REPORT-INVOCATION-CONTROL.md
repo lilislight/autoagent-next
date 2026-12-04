@@ -67,3 +67,17 @@ Both `LOOP_NO_ROUTE` and `LOOP_BACK_EXIT_CONFLICT` produce an invocation-level `
 Full and isolated pytest each passed **294 tests**, with runtime warnings and unraisable exceptions treated as errors. Ruff lint and formatting passed, and the wheel and source distribution built successfully.
 
 The existing quick Core benchmark ran seven samples per case on Python 3.12.16 with Pydantic 2.14.4. Its median relative change across cases was **−0.36%**. One synchronous 100-item Map took 0.399 → 0.424 ms. Alternating baseline and follow-up rechecks showed an extra 0.016–0.023 ms for that small Map and changes between −1.25% and +0.32% across the 100,000-item synchronous and yielding Maps. The added completion callback runs once per worker. [Core benchmark](benchmarks/run_phase11.py)
+
+## Final Phase 1 and 2 correctness fixes
+
+Map workers check the shared outcome before publishing a returned value. A worker that finishes during cancellation or after another unit fails discards its result even if its operator returned successfully. The Map still releases its buffers before waiting for workers, and genuine worker defects still propagate. Regressions cover explicit and native cancellation and another unit's failure, each with and without aggregation. They also verify that a genuine worker `IndexError` reaches the driver and pending controls during cleanup. [Invocation tests](tests/test_invocation.py)
+
+A regular node with a pending task cancellation exits the retry loop when an operator raises a business exception during cleanup. Explicit cancellation, native cancellation and `fail_fast` all prevent another attempt and backoff. A timeout remains retryable under its existing exception filter, including when the operator raises a business exception while unwinding the timeout. [Policy tests](tests/test_policy.py)
+
+`LoopControlError` remains an invocation-level scheduler error outside node failure policy. The invocation awaits outstanding task cleanup and retains already committed exits. [Failure policy](README.md#failure-policy)
+
+The full suite and the isolated Core suite each passed **308 tests**, with runtime warnings and unraisable exceptions treated as errors. Ruff lint and formatting passed. Both the wheel and source distribution built.
+
+Compared with `6fc98c0`, the existing quick benchmark ran seven samples per case on Python 3.12.16 with Pydantic 2.14.4. The median relative change across all 30 cases was **+0.34%**. The 500-node synchronous chain took 14.283 → 14.318 ms. The 1,000-unit synchronous Map took 2.892 → 2.920 ms and the yielding Map took 4.210 → 4.258 ms. [Core benchmark](benchmarks/run_phase11.py)
+
+A single-worker Map retained one 100 MB completed output and one 100 MB input that had yet to run. The active worker held a small input and waited at a cancellation cleanup gate for 50 ms before being allowed to return. In the fixed version `tracemalloc` reported 200,025,945 B before cancellation, 33,119 B with cleanup still blocked, and 12,334 B after releasing the terminal result while retaining the Invocation. Both versions released the large buffers during cleanup. The baseline raised `IndexError` when the worker returned, and the fixed version returned a cancelled result with empty outputs and errors.

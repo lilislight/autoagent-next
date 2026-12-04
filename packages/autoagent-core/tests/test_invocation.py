@@ -646,6 +646,7 @@ async def test_map_worker_defect_reaches_drive_and_accepted_controls(
 ) -> None:
     entered, trigger, cleaning, release, cleaned = (asyncio.Event() for _ in range(5))
     original_attempt = map_executor.execute_attempt
+    defect_type = RuntimeError if scenario == "retry" else IndexError
 
     def operator(value: int) -> int:
         raise ValueError("ordinary unit failure")
@@ -654,7 +655,7 @@ async def test_map_worker_defect_reaches_drive_and_accepted_controls(
         if value == 0:
             await trigger.wait()
             if scenario == "attempt":
-                raise RuntimeError("Map worker defect")
+                raise defect_type("Map worker defect")
             return await original_attempt(node, value, context)
         entered.set()
         try:
@@ -664,7 +665,7 @@ async def test_map_worker_defect_reaches_drive_and_accepted_controls(
             await release.wait()
             cleaned.set()
             if scenario not in ("attempt", "retry"):
-                raise RuntimeError("Map worker defect") from None
+                raise defect_type("Map worker defect") from None
             raise
         return value
 
@@ -712,7 +713,7 @@ async def test_map_worker_defect_reaches_drive_and_accepted_controls(
     assert cleaned.is_set()
     assert invocation.status == "failed"
     assert [(type(result), str(result)) for result in results] == [
-        (RuntimeError, "Map worker defect")
+        (defect_type, "Map worker defect")
     ] * len(calls)
     await rejects(invocation, "run", "pause", "cancel")
 
@@ -787,6 +788,169 @@ async def test_cancelled_map_does_not_schedule_a_retry_for_cleanup_error(
     finally:
         for timer in timers:
             timer.cancel()
+
+
+@pytest.mark.parametrize("mode", ["explicit", "native", "unit_failure"])
+@pytest.mark.parametrize("aggregate", [False, True], ids=["plain", "aggregate"])
+async def test_map_discards_unit_output_returned_during_cleanup(
+    mode: str, aggregate: bool
+) -> None:
+    entered, cleaning, release = (asyncio.Event() for _ in range(3))
+    returned, aggregated = [], []
+
+    async def operator(value: int) -> int:
+        if value == 0:
+            await entered.wait()
+            if mode == "unit_failure":
+                raise ValueError("original unit failure")
+            return value
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+            returned.append(value)
+        return value
+
+    def reduce(ctx: AggregationContext) -> int:
+        aggregated.append(True)
+        return sum(ctx.outputs)
+
+    invocation = Invocation(
+        Workflow(
+            "abandoned-map-output",
+            (
+                Node(
+                    "exit",
+                    Operator("map", operator),
+                    map=Map(2, reduce if aggregate else None),
+                ),
+            ),
+            (),
+        ),
+        input=[0, 1],
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await entered.wait()
+        cancel = None
+        if mode == "explicit":
+            cancel = tasks.create_task(invocation.cancel())
+        elif mode == "native":
+            drive.cancel()
+        try:
+            await cleaning.wait()
+            assert not drive.done()
+        finally:
+            release.set()
+
+    assert returned == [1]
+    assert aggregated == []
+    if mode == "native":
+        with pytest.raises(asyncio.CancelledError):
+            drive.result()
+        assert invocation.status == "cancelled"
+    else:
+        result = drive.result()
+        assert result.outputs == {}
+        if mode == "explicit":
+            assert cancel is not None
+            assert result is cancel.result()
+            assert (result.status, result.errors) == ("cancelled", ())
+        else:
+            assert result.status == "failed"
+            [error] = result.errors
+            assert (error.type, error.message, error.unit_index) == (
+                "ValueError",
+                "original unit failure",
+                0,
+            )
+
+
+@pytest.mark.parametrize("mode", ["explicit", "native", "fail_fast"])
+@pytest.mark.parametrize("backoff", [0.0, 0.05], ids=["immediate", "backoff"])
+async def test_cancelled_node_does_not_retry_an_error_from_cleanup(
+    mode: str, backoff: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, cleaning, release = (asyncio.Event() for _ in range(3))
+    attempts, timers = [], []
+    loop = asyncio.get_running_loop()
+    schedule = loop.call_later
+
+    def call_later(delay: float, *args: Any, **kwargs: Any) -> asyncio.TimerHandle:
+        timer = schedule(delay, *args, **kwargs)
+        if delay == backoff:
+            timers.append(timer)
+        return timer
+
+    async def operator(value: int) -> int:
+        attempts.append(value)
+        if len(attempts) != 1:
+            return value
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleaning.set()
+            await release.wait()
+            raise ValueError("retryable cleanup error") from None
+        return value
+
+    async def fail(value: int) -> int:
+        await entered.wait()
+        raise ValueError("original node failure")
+
+    work = Node(
+        "work",
+        Operator("work", operator),
+        retry=RetryPolicy(2, backoff_seconds=backoff, retry_on=(ValueError,)),
+    )
+    workflow = Workflow("cancelled-node", (work,), ())
+    if mode == "fail_fast":
+        workflow = Workflow(
+            "fail-fast-node",
+            (
+                Node("start", Operator("echo", identity)),
+                work,
+                Node("bad", Operator("fail", fail)),
+            ),
+            (Edge("work", "start", "work"), Edge("bad", "start", "bad")),
+        )
+    monkeypatch.setattr(loop, "call_later", call_later)
+    invocation = Invocation(workflow, input=7)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        await entered.wait()
+        cancel = None
+        if mode == "explicit":
+            cancel = tasks.create_task(invocation.cancel())
+        elif mode == "native":
+            drive.cancel()
+        try:
+            await cleaning.wait()
+            assert not drive.done()
+        finally:
+            release.set()
+
+    assert attempts == [7]
+    assert timers == []
+    if mode == "native":
+        with pytest.raises(asyncio.CancelledError):
+            drive.result()
+        assert invocation.status == "cancelled"
+    else:
+        result = drive.result()
+        assert result.outputs == {}
+        if mode == "explicit":
+            assert cancel is not None
+            assert result is cancel.result()
+            assert (result.status, result.errors) == ("cancelled", ())
+        else:
+            assert result.status == "failed"
+            assert [(error.node_id, error.message) for error in result.errors] == [
+                ("bad", "original node failure")
+            ]
 
 
 async def test_genuine_stall_is_appended_after_recorded_node_failure(

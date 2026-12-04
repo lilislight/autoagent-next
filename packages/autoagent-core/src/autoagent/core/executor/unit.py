@@ -60,6 +60,12 @@ async def execute_unit(
         try:
             return await execute_attempt(node, input_value, context)
         except ExecutionFailure as failure:
+            task = asyncio.current_task()
+            assert task is not None
+            # An operator can raise a business error while unwinding cancellation.
+            if task.cancelling():
+                failure.detach()
+                raise
             delay = retry_delay(node, attempt, failure)
             if delay is None:
                 raise
