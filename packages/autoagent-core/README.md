@@ -133,10 +133,10 @@ uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 uv run python packages/autoagent-core/examples/queue_workflow.py
-uv run python packages/autoagent-core/benchmarks/run_phase1.py
-uv run python packages/autoagent-core/benchmarks/run_phase11.py --revision LOCAL --output /tmp/core-benchmark.json
-uv run python packages/autoagent-core/benchmarks/run_data_processing.py --revision LOCAL --output /tmp/core-data-processing.json
-uv run python packages/autoagent-core/benchmarks/run_invocation_control.py --output /tmp/core-invocation-control.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_phase1.py
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_phase11.py --revision LOCAL --output /tmp/core-benchmark.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_data_processing.py --revision LOCAL --output /tmp/core-data-processing.json
+uv run python packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_invocation_control.py --output /tmp/core-invocation-control.json
 ```
 
 The compiler builds the immutable graph. The scheduler plans transitions, the executor runs operators and execution policies, and the runtime coordinates both over one invocation state.
