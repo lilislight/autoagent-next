@@ -60,6 +60,9 @@ class SegmentSuspension:
     budget: float | None
 
 
+_PLAIN_RESULTS = {type(None), bool, int, float, str, list, dict}
+
+
 async def execute_segment(
     node: NodeIR,
     input_value: Any,
@@ -77,11 +80,43 @@ async def execute_segment(
         args = materialize(output), materialize(response)
         del continuation, output, response
 
-    access.streaming = handler.stream_kind is not None
+    kind = handler.stream_kind
+    access.streaming = kind is not None
     remaining = None
     try:
         if budget is None:
-            result = await _invoke(node, handler, args, input_value, context, None)
+            try:
+                result = (
+                    await handler.handler(*args)
+                    if handler.is_async
+                    else handler.handler(*args)
+                )
+            except Exception as exc:
+                raise _handler_failure(exc) from exc
+            if kind is not None:
+                try:
+                    stream = aiter(result) if kind == "async" else iter(result)
+                except TypeError as exc:
+                    await _close_stream(result, suppress=True)
+                    raise ExecutionFailure(
+                        "operator_contract", ContractError(str(exc))
+                    ) from exc
+                except Exception as exc:
+                    raise _handler_failure(exc) from exc
+                del result
+                result = await _reduce(node, kind, stream, input_value, context, None)
+            elif type(result) not in _PLAIN_RESULTS and (
+                inspect.isawaitable(result)
+                or inspect.isgenerator(result)
+                or inspect.isasyncgen(result)
+            ):
+                await _close_stream(result, suppress=True)
+                raise ExecutionFailure(
+                    "operator_contract",
+                    ContractError(
+                        "Operator returned an undeclared awaitable or stream."
+                    ),
+                )
         else:
             clock = asyncio.get_running_loop().time
             deadline = clock() + budget
@@ -114,16 +149,16 @@ async def execute_segment(
         access.streaming = None
 
     del args
-    if isinstance(result, Suspension):
+    if type(result) is Suspension:
         return _accept_suspension(node, api, result, remaining)
-    if handler.stream_kind is None and node.definition.stream is not None:
+    if kind is None and node.definition.stream is not None:
         raise ExecutionFailure(
             "operator_contract",
             ContractError("A streaming operator must finish with a streaming handler."),
         )
     try:
         contract = node.unit_output_contract
-        if handler.stream_kind is not None:
+        if kind is not None:
             return contract.capture_hook_value(result)
         return contract.capture(result)
     except ContractError as exc:
