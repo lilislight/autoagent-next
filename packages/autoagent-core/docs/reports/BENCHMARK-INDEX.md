@@ -37,6 +37,16 @@
 
 最终三版本使用相同环境，30 项负载各预热一次、测量五次；Phase 2 归档脚本与 Phase 3.1 脚本仅有 Result 状态查询适配差异。最终源码树 SHA 与测量记录一致。优化版相对 Phase 2 的逐项相对耗时中位数 +2.31%，相对 `71cba5c` -2.10%；接受剩余成本。具体样本和局限见报告，未重新运行测量。
 
+## Phase 3.2 Invocation Interaction
+
+验收源码：[`4892ff6`](https://github.com/lilislight/autoagent-next/commit/4892ff66e971eb66c59f6baa20a2b15babdcaddf)，Core 源码树 `21aa14f59ccab28f92d6d1dbc1f89c610e13bf9b`。原始测量候选为 `da026f4`（源码树 `d20906ab2b0b7333d1d1556a4957b0f5c52763bc`），基线为 `6de6b9a`。最终 Watch loop 修复仅重新执行行为及工程检查，未重跑 Benchmark，不将历史数字标记为最终源码的实测结果。
+
+- [归档目录](../../benchmarks/phase3.2-invocation-interaction/) · [实现、测量及修复报告](REPORT-PHASE3.2.md)。
+- 核心矩阵使用 Phase 3.1 的 `run_phase11.py`：[首轮基线](../../benchmarks/phase3.2-invocation-interaction/phase31-baseline.json) · [首轮候选](../../benchmarks/phase3.2-invocation-interaction/phase31-candidate.json) · [复测基线](../../benchmarks/phase3.2-invocation-interaction/phase31-baseline-reverse.json) · [复测候选](../../benchmarks/phase3.2-invocation-interaction/phase31-candidate-reverse.json)。
+- 交互与驻存：[脚本](../../benchmarks/phase3.2-invocation-interaction/run_interaction.py) · [基线数据](../../benchmarks/phase3.2-invocation-interaction/interaction-baseline.json) · [候选数据](../../benchmarks/phase3.2-invocation-interaction/interaction-candidate.json)。
+
+每轮 30 项核心负载各预热一次、测量五次；相对耗时变化中位数 +0.13%、+0.85%（正反顺序），未发现需扩大优化范围的性能问题。交互及驻存样本、限制以报告为准。
+
 ## 使用当前 Phase 3.1 脚本
 
 从仓库根目录运行，根据需求选择工作负载，不需要每次修改都执行全部 Benchmark。以下使用新结果文件名，正式测量将 LOCAL 替换为实际 revision；Invocation Control 脚本的历史接口不接受 --revision，需另行记录 revision、环境和参数。

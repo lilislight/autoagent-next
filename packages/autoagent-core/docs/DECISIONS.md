@@ -214,7 +214,7 @@
 
 ## DEC-019 — 响应接受与执行驱动解耦，保留 Resume
 
-**状态：已确认（Phase 3.2，待实现）；部分替代 DEC-013。**
+**状态：已验收（Phase 3.2）；部分替代 DEC-013。**
 
 决策：新增同步 respond，只原子接受合法响应，running 时唤醒已有 drive，pausing/paused/suspended 时不解除暂停或自行启动执行。保留 resume 的接受并驱动/等待语义，包括解除 paused；run 可从 suspended 驱动，包括没有新响应时按正常结算再次返回 suspended。仍只有调用方拥有 drive，不新增公开状态或后台 driver。
 
@@ -226,7 +226,7 @@
 
 ## DEC-020 — Watch 是最新公开状态的只读通知，不是事件历史
 
-**状态：已确认（Phase 3.2，待实现）。**
+**状态：已验收（Phase 3.2）。**
 
 决策：watch 返回 AsyncIterator[InvocationResult]，通知四类公开信息的有效提交；初次读取当前值，允许合并，终态返回最终值并结束。观察与 drive 独立，不缓存历史、不等待消费者、不创建新的执行稳定边界，不依赖 Runtime Event。
 

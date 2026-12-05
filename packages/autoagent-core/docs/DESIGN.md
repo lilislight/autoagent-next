@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3.1 已验收，当前源码验收基线为 `6de6b9aba882876ec1082cbc05834e4609f87150`。Phase 3.2 的设计已确认、待实现。本文描述已确认目标契约而非实现细节；当前验收源码尚不包含 Phase 3.2。未来功能仍须独立设计。
+Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892ff66e971eb66c59f6baa20a2b15babdcaddf`。Phase 4 进入设计讨论，具体契约尚未确认。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
