@@ -98,7 +98,7 @@
 
 ## DEC-009 — 严格控制准入与真实稳定边界
 
-**状态：已确认。**
+**状态：已确认；Phase 3.2 的 respond 接受边界及 suspended Run 准入按 DEC-019 补充。**
 
 决策：Control Matrix 仅有 Accept、Reject、Override，非法操作明确拒绝；Cancel 可覆盖进行中的 Pause。控制完成返回真实边界，接受控制的 waiter 被取消不撤销已接受操作。Native drive cancellation 与显式 Cancel 共用清理语义，但保留 asyncio 的异常传播。
 
@@ -146,7 +146,7 @@
 
 ## DEC-013 — 外部 Resume 合并响应接受与下一次 drive
 
-**状态：已确认。**
+**状态：Phase 3.1 已验收；其中不提供 response-only API 的限制由 DEC-019 替代，Resume 原有组合语义保留。**
 
 决策：非空批次可满足部分挂起；原子验证和接受响应，然后在原 drive 推进或启动唯一 drive，等待实际稳定边界。不单独提供 response-only 操作。
 
@@ -180,7 +180,7 @@
 
 ## DEC-016 — 统一 Result 查询与稳定边界快照
 
-**状态：已确认；替代 Phase 2 status-only 观测、空 paused result 与不保留终态 Result 的规则。**
+**状态：已确认；替代 Phase 2 status-only 观测、空 paused result 与不保留终态 Result 的规则。Phase 3.2 由 DEC-020 补充 Watch，respond 不返回稳定边界 Result。**
 
 决策：内部 RuntimeState、公开 InvocationState、InvocationStatus、InvocationResult 分工；只使用 invocation.result 查询，所有控制返回统一 Result。实时只读观测可以更新，稳定边界快照不随未来执行变化。
 
@@ -202,7 +202,7 @@
 
 ## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
 
-**状态：方向已确认；Phase 3 后续、4、5 的具体设计未确认。**
+**状态：方向已确认；Phase 3.2 的交互范围由 DEC-019–021 确认，Phase 4、5 具体设计仍未确认。**
 
 决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
 
@@ -211,3 +211,39 @@
 未决事项：父子绑定/外部调用和调度边界、Signal/Mailbox/Timer 是否有 Core 原语需要、Runtime Event 与 State Operation 的关系、事件粒度、恢复/Fork 的准确边界及持久化格式。旧 V2 决策并不自动成为新 Core 约束。
 
 依据：[旧 Roadmap 基线](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)、[Phase 3.1 需求 §14](requirements/PHASE3.1.md)。
+
+## DEC-019 — 响应接受与执行驱动解耦，保留 Resume
+
+**状态：已确认（Phase 3.2，待实现）；部分替代 DEC-013。**
+
+决策：新增同步 respond，只原子接受合法响应，running 时唤醒已有 drive，pausing/paused/suspended 时不解除暂停或自行启动执行。保留 resume 的接受并驱动/等待语义，包括解除 paused；run 可从 suspended 驱动，包括没有新响应时按正常结算再次返回 suspended。仍只有调用方拥有 drive，不新增公开状态或后台 driver。
+
+原因：允许观察者即时回复并行挂起而无需创建每次 Resume 的等待 Task；允许用户先分批回答再决定执行时机。接受与执行是不同的责任，自动执行仍可由外部组合。保留 Resume 的简单使用路径，避免迫使所有调用者改用多个操作。不采用 respond 自动启动后台 Task 或以无实际收益为由拒绝无响应的 Run。
+
+后果：自然进入 suspended 的条件不变，但停驻后可能持有已接受未消费响应；该逻辑进度在稳定边界及未来 Checkpoint 中必须完整保留。严格批次校验、控制矩阵、异常传播与数据所有权仍适用。详见 DESIGN §8–9。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-020 — Watch 是最新公开状态的只读通知，不是事件历史
+
+**状态：已确认（Phase 3.2，待实现）。**
+
+决策：watch 返回 AsyncIterator[InvocationResult]，通知四类公开信息的有效提交；初次读取当前值，允许合并，终态返回最终值并结束。观察与 drive 独立，不缓存历史、不等待消费者、不创建新的执行稳定边界，不依赖 Runtime Event。
+
+原因：并行工作中单个 Unit 的 Suspension 可能在其他分支仍运行时需要立即处理；仅等待 run 返回稳定边界无法覆盖这一场景。统一 Result 通知也能反映回复、失效、部分成果与生命周期变化，无需为 Suspension 增加专用协议。采用异步迭代而非在执行路径调用外部 callback 或让消费者驱动生成器执行；不提供可重放流、公开 revision 或通知分类系统。
+
+后果：外部读取最新状态并自行处理重复观察、消息传输和业务动作；不承诺每个中间状态都可见。保留现有 live Result 与稳定快照的区别。详见 DESIGN §12。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-021 — 跨 Invocation 与外部服务由 Core 之外组合
+
+**状态：已确认（Phase 3.2）；收敛 DEC-011、DEC-018 的后续范围。**
+
+决策：不在 Core 实现 Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、Signal、Mailbox、Timer、Select、父子生命周期管理。外部可通过普通 Python 依赖访问提供服务，用现有执行控制、Suspend/Continuation、respond/resume 和 watch 组合。Signal/Mailbox 在未来 Web Prototype 实现验证；不在本阶段定义外部系统形态，也不增加 RuntimeAPI 外部服务接口。
+
+原因：Core 已具备独立执行、等待和恢复的基础；跨实例身份、消息匹配、定时、关系及生命周期属于外部协调责任。避免为外部服务在内核建立接口体系或重复 V2 System Command 路径。
+
+后果：Core 只需证明组合能力充分；外部管理、网络、持久消息、重放、Checkpoint 和依赖重绑定的具体设计另行讨论。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。

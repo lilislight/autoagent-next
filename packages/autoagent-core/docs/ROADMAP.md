@@ -16,7 +16,7 @@ Phase 1、2、3.1 已由负责人验收。当前源码验收基线为 `6de6b9aba
 | 2 | Invocation Control | 已验收：18567ff |
 | 3 | Runtime API & Interaction | 进行中 |
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
-| 3 后续 | Inter-invocation Interaction（具体子阶段待定） | 待设计 |
+| 3.2 | Invocation Interaction | 设计已确认，待实现 |
 | 4 | Event & State Recovery | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
 
@@ -64,11 +64,15 @@ Phase 1、2、3.1 已由负责人验收。当前源码验收基线为 `6de6b9aba
 
 资料：[阶段需求](requirements/PHASE3.1.md) · [性能需求](requirements/PHASE3.1-PERFORMANCE.md) · [初始实现](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md) · [语义修复](reports/REPORT-PHASE3.1-SEMANTICS-FOLLOWUP.md) · [最终优化报告](reports/REPORT-PHASE3.1-PERFORMANCE.md) · [验收测量索引](reports/BENCHMARK-INDEX.md)。历史需求与当前契约存在冲突时，以本次验收对齐后的 DESIGN 为准。
 
-### Phase 3 后续 — Invocation 交互（待设计）
+### Phase 3.2 — Invocation Interaction
 
-方向：在 Phase 3.1 可靠基线上讨论 Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、外部执行/解析与跨 Invocation 协作。具体 API、身份/所有权关系、调用边界及子阶段编号待负责人确认。
+目标：完善单 Invocation 的外部响应与实时只读观察，验证 Core API 可组合实现外部交互，不引入跨 Invocation 管理。
 
-不默认把 Signal、Mailbox、Timer、Select 或旧 V2 System Command 带进 Core；外部系统可根据 request 提交 Resume。先确认具体需求，再确定是否新增 Core 原语。
+范围：新增 respond（仅接受响应，不启动 drive 或等待结算），保留 resume，允许 suspended 上显式 run；新增 watch，通知公开 Result 变化；保留待消费响应的稳定逻辑进度及调用方 drive 所有权。
+
+状态：设计已由负责人确认，待 Coding Agent 实现。基于已验收源码 `6de6b9a`，未开始验收。Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由外部实现，Web Prototype 的架构和功能交付不在本阶段范围。
+
+资料：[Phase 3.2 需求](requirements/PHASE3.2.md) · [DESIGN](DESIGN.md) · [DEC-019–021](DECISIONS.md#dec-019--响应接受与执行驱动解耦保留-resume)。
 
 ## 6. Phase 4 — Event & State Recovery（规划中）
 
@@ -90,6 +94,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-在 Phase 3.1 已验收基线上讨论 Phase 3 剩余交互能力：先明确 Core 与外部 Invocation 管理/执行环境的边界，再决定是否需要新的内核原语、关系模型和子阶段。具体方案尚未确认，不启动实现；Phase 4、5 仍为待设计方向。
+按 Phase 3.2 已确认需求实现、测试、测量并提交中文报告；Review Agent 审查后由负责人验收。完成后结束 Phase 3，进入 Phase 4 的事件及状态恢复设计。Phase 4、5 具体方案仍未确认。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
