@@ -345,10 +345,10 @@ class Invocation:
         first = state.observation.status == "created"
         self._owner = owner
         drive = self._active = _Drive(owner.create_future())
-        state.observation.set_status("running")
         scheduler = loop if state.uses_loops else dag
         try:
             try:
+                state.observation.set_status("running")
                 if first:
                     state.apply(scheduler.initialize(ir, state))
                     _logger.debug(

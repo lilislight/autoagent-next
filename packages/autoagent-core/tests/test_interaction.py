@@ -19,6 +19,7 @@ from autoagent.core import (
     Suspension,
     Workflow,
 )
+from autoagent.core.runtime.result import ObservationChanges
 
 
 def identity(value: int) -> int:
@@ -41,6 +42,80 @@ async def observe(
         if predicate(result):
             return result
     pytest.fail("Watch ended before the expected observation.")
+
+
+@pytest.mark.parametrize("operation", ["run", "cancel"])
+def test_foreign_pre_drive_watch_does_not_receive_control_notifications(
+    operation: str,
+) -> None:
+    invocation = Invocation(
+        Workflow("watch-loop", (Node("exit", Operator("identity", identity)),), ()),
+        input=7,
+    )
+    final_status = "completed" if operation == "run" else "cancelled"
+
+    async def watch_terminal() -> InvocationResult:
+        async with aclosing(invocation.watch()) as watch:
+            assert (await anext(watch)).state.status == "created"
+            return await observe(
+                watch, lambda result: result.state.status == final_status
+            )
+
+    async def subscribe() -> asyncio.Task[InvocationResult]:
+        watcher = asyncio.create_task(watch_terminal())
+        await asyncio.sleep(0)
+        assert not watcher.done()
+        return watcher
+
+    async def control() -> None:
+        async with asyncio.timeout(2):
+            local = await subscribe()
+            result = await (
+                invocation.run() if operation == "run" else invocation.cancel()
+            )
+            assert result.state.status == final_status
+            assert result.outputs == ({"exit": 7} if operation == "run" else {})
+            assert await local is result
+
+    async def stop_foreign(watcher: asyncio.Task[InvocationResult]) -> None:
+        await asyncio.sleep(0)
+        assert not watcher.done()
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+
+    with asyncio.Runner(debug=True) as foreign, asyncio.Runner(debug=True) as driver:
+        waiting = foreign.run(subscribe())
+        driver.run(control())
+        foreign.run(stop_foreign(waiting))
+
+
+async def test_defect_publishing_running_settles_and_notifies_watch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def never_run() -> None:
+        pytest.fail("The drive failed before admitting the operator.")
+
+    invocation = Invocation(
+        Workflow("watch-defect", (Node("exit", Operator("never", never_run)),), ())
+    )
+    publish = ObservationChanges.publish
+
+    def defective_publish(changes: ObservationChanges) -> None:
+        if invocation.result.state.status == "running":
+            raise RuntimeError("notification defect")
+        publish(changes)
+
+    monkeypatch.setattr(ObservationChanges, "publish", defective_publish)
+    async with asyncio.timeout(2), aclosing(invocation.watch()) as watch:
+        assert (await anext(watch)).state.status == "created"
+        with pytest.raises(RuntimeError, match="notification defect"):
+            await invocation.run()
+        result = invocation.result
+        assert result.state.status == "failed" and result.errors == ()
+        assert await anext(watch) is result
+        with pytest.raises(StopAsyncIteration):
+            await anext(watch)
 
 
 async def test_stopped_responses_are_atomic_partial_and_owned() -> None:

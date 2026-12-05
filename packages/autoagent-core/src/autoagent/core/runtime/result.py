@@ -48,10 +48,15 @@ class ObservationChanges:
 
     def publish(self) -> None:
         self.revision += 1
-        for waiter in self._waiters:
-            if not waiter.done():
-                waiter.set_result(None)
+        if not self._waiters:
+            return
+        owner = asyncio.get_running_loop()
+        waiters = self._waiters.copy()
         self._waiters.clear()
+        # A pre-drive watch can be waiting on a different loop.
+        for waiter in waiters:
+            if waiter.get_loop() is owner and not waiter.done():
+                waiter.set_result(None)
 
     async def wait(self, revision: int) -> None:
         if revision != self.revision:

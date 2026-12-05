@@ -24,9 +24,27 @@
 
 隔离命令为 `uv run --isolated --package autoagent-core --with pytest --with pytest-asyncio pytest -W error::RuntimeWarning -q packages/autoagent-core/tests`。全仓格式检查报出的两份文件与同步后的 `core` 一致，保持原样。
 
+## Watch event loop 边界修复
+
+在 `da026f4` 上用两个线程各自运行 asyncio event loop，复现了首次 Run 发布通知时跨 loop 唤醒导致的 `RuntimeError`，以及该异常让 Invocation 停留在 `running` 的问题。
+
+发布时从 Observation 移出本批等待者，只唤醒发布所在 loop 的 Future。在另一 loop 上等待的 Watch 由调用方在原 loop 取消等待。首次 Drive 前在同一 loop 上等待仍可正常接收通知，首次 Run 继续决定 Drive 的所有权。将 `running` 发布纳入已有 Drive 异常清理路径。若发布发生内核缺陷，Invocation 结算为 `failed`，异常向驱动方传播，Watch 可读取最终结果。
+
+- 新增三个回归用例，在原始提交上均复现缺陷，覆盖首次 Run、直接 Cancel，以及发布 `running` 发生内核缺陷后的终态。Interaction 和 Invocation 定向测试 52 项通过，Core 全量测试 394 项通过，均启用 `-W error::RuntimeWarning`。
+- 另用两个线程的 debug event loop 验证了 Run 正常完成、直接 Cancel 正常取消，以及在注册 loop 上取消外部 Watch 等待。
+- 全仓 Ruff lint 通过，Core 源码、测试和本报告的 Ruff 格式检查通过。本次验证聚焦 Watch 发布与 Drive 启动，历史 Benchmark 矩阵沿用原始测量。
+
 ## 性能与驻存
 
-测量基于同一台 Linux x86-64 主机，Intel i5-1135G7，环境可见 4 个逻辑 CPU，Python 3.12.16，Pydantic 2.14.4。基线源码为 Phase 3.1 已验收提交 `6de6b9aba882876ec1082cbc05834e4609f87150`，由 `git archive` 提取并通过 `PYTHONPATH` 导入。在 `0a436a8` 上加本次 Runtime 源码差异形成候选，测量时的 `git diff -- packages/autoagent-core/src` SHA-256 为 `168af0401bb684d5d39663fefbb3e47dd42b1403b11b4abd99735c1f6d95714b`。两者使用同一 uv 环境。每个计时场景预热一次后记录五次，用中位数比较。
+测量基于同一台 Linux x86-64 主机，Intel i5-1135G7，环境可见 4 个逻辑 CPU，Python 3.12.16，Pydantic 2.14.4。基线由 `git archive` 提取并通过 `PYTHONPATH` 导入。原始候选基于 `0a436a8`，测量时的源码差异 SHA-256 为 `168af0401bb684d5d39663fefbb3e47dd42b1403b11b4abd99735c1f6d95714b`，与随后提交 `da026f4` 的源码差异一致。两者使用同一 uv 环境。每个计时场景预热一次后记录五次，用中位数比较。
+
+以下 Git tree SHA 对应 `packages/autoagent-core/src`。
+
+| 版本 | Git tree SHA | 测量状态 |
+| --- | --- | --- |
+| Phase 3.1 验收基线 `6de6b9aba882876ec1082cbc05834e4609f87150` | `24bf9b23176120a47007e3d8b6efb55318ab2bb2` | 原始基线 |
+| Phase 3.2 候选 `da026f4` | `d20906ab2b0b7333d1d1556a4957b0f5c52763bc` | 原始候选 |
+| Watch event loop 修复后 | `21aa14f59ccab28f92d6d1dbc1f89c610e13bf9b` | 本次仅执行行为与工程检查 |
 
 核心矩阵使用 Phase 3.1 原脚本，完整矩阵分两轮测量，顺序分别为基线→候选、候选→基线。新增交互脚本覆盖 1,000 轮稳定边界和 2,000 个 Map Unit，容量为 8，并用一个活跃分支阻止提前自然停驻。基线可执行 Resume、轮询加 Resume 两个共有场景。其余交互场景用于衡量候选版本中的用法差异。原始 JSON 保留每次计时、调度计数和测量命令。
 
