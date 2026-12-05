@@ -14,8 +14,8 @@
 | [phase1.1-core-optimization](../../benchmarks/phase1.1-core-optimization/) | [9ca8cc2] (对比结果归档版本，脚本与 f3309cc 相同) | [baseline-86acfcb.json](../../benchmarks/phase1.1-core-optimization/baseline-86acfcb.json)、[reference-89ac567.json](../../benchmarks/phase1.1-core-optimization/reference-89ac567.json)、[optimized-f3309cc.json](../../benchmarks/phase1.1-core-optimization/optimized-f3309cc.json)，[Phase 1.1 报告](REPORT-PHASE1.1.md) |
 | [phase1-stabilization](../../benchmarks/phase1-stabilization/) | [decd810] | [core-decd810.json](../../benchmarks/phase1-stabilization/core-decd810.json)、[retention.json](../../benchmarks/phase1-stabilization/retention.json)，[整合报告](REPORT-CONSOLIDATION.md) |
 | [phase1-data-processing](../../benchmarks/phase1-data-processing/) | [b4ac68a] | [baseline-9ea658a.json](../../benchmarks/phase1-data-processing/baseline-9ea658a.json)、[updated-b4ac68a.json](../../benchmarks/phase1-data-processing/updated-b4ac68a.json)，[数据处理报告](REPORT-DATA-PROCESSING.md) |
-| [phase2-invocation-control](../../benchmarks/phase2-invocation-control/) | [18567ff]（已验收基线） | [控制报告](REPORT-INVOCATION-CONTROL.md)，原始 JSON 未在当前仓库找到 |
-| [phase3.1-resumable-execution](../../benchmarks/phase3.1-resumable-execution/) | [a9591bf]（当前脚本） | [可恢复执行报告](REPORT-RESUMABLE-EXECUTION.md)，原始 JSON 未在当前仓库找到 |
+| [phase2-invocation-control](../../benchmarks/phase2-invocation-control/) | [18567ff]（已验收基线） | [控制报告](REPORT-INVOCATION-CONTROL.md)，历史初始 JSON 缺失；后续同环境复测已归档，见下文 |
+| [phase3.1-resumable-execution](../../benchmarks/phase3.1-resumable-execution/) | [a9591bf]（当前脚本） | [可恢复执行报告](REPORT-RESUMABLE-EXECUTION.md)，历史初始 JSON 缺失；后续语义修复及最终优化测量已归档，见下文 |
 
 [86acfcb]: https://github.com/lilislight/autoagent-next/tree/86acfcb72364f783b1bced807d25f66833de8a06/packages/autoagent-core/benchmarks/
 [9ca8cc2]: https://github.com/lilislight/autoagent-next/tree/9ca8cc2b758272bacd20b790a3dea1d3f6679e29/packages/autoagent-core/benchmarks/
@@ -25,6 +25,17 @@
 [a9591bf]: https://github.com/lilislight/autoagent-next/tree/a9591bf098008b38d8131f0909581364de863769/packages/autoagent-core/benchmarks/
 
 脚本快照取自以上可验证的提交。Phase 1 初始结果、稳定性 retention 结果未在 JSON 内独立记录完整被测 revision；相应快照是基于提交及报告确定的归档依据，不代表已重新验证每次历史运行。Phase 2 目录是最终验收基线脚本，不保证与该阶段每一次早期测量的脚本完全相同。Failure Policy 是 Phase 1 后续修复，报告见 [REPORT-FAILURE-POLICY.md](REPORT-FAILURE-POLICY.md)，本次未发现单独提交的原始 JSON，不人为分配现有数据给该评估。
+
+## Phase 3.1 最终验收测量
+
+验收源码：[`6de6b9a`](https://github.com/lilislight/autoagent-next/commit/6de6b9aba882876ec1082cbc05834e4609f87150)。脚本及原始数据均保留，以下为后来提交的复测，不是补造初始缺失的 JSON。
+
+- 语义修复：见 [REPORT-PHASE3.1-SEMANTICS-FOLLOWUP.md](REPORT-PHASE3.1-SEMANTICS-FOLLOWUP.md)；Phase 2 目录的 `semantics-review-core-18567ff.json`，以及 Phase 3.1 目录的 `semantics-review-*.json`。
+- 最终性能对照：见 [REPORT-PHASE3.1-PERFORMANCE.md](REPORT-PHASE3.1-PERFORMANCE.md)。[Phase 2](../../benchmarks/phase3.1-resumable-execution/hotpath-core-18567ff.json) · [语义修复版](../../benchmarks/phase3.1-resumable-execution/hotpath-core-71cba5c.json) · [最终优化版](../../benchmarks/phase3.1-resumable-execution/hotpath-core-optimized.json)。
+- 控制及驻存：[优化前](../../benchmarks/phase3.1-resumable-execution/hotpath-control-71cba5c.json) · [优化后](../../benchmarks/phase3.1-resumable-execution/hotpath-control-optimized.json)。
+- Profiling：[优化前](../../benchmarks/phase3.1-resumable-execution/hotpath-profile-71cba5c.json) · [优化后](../../benchmarks/phase3.1-resumable-execution/hotpath-profile-optimized.json)，使用同目录 `profile_core.py`。
+
+最终三版本使用相同环境，30 项负载各预热一次、测量五次；Phase 2 归档脚本与 Phase 3.1 脚本仅有 Result 状态查询适配差异。最终源码树 SHA 与测量记录一致。优化版相对 Phase 2 的逐项相对耗时中位数 +2.31%，相对 `71cba5c` -2.10%；接受剩余成本。具体样本和局限见报告，未重新运行测量。
 
 ## 使用当前 Phase 3.1 脚本
 

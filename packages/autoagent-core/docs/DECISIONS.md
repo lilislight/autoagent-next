@@ -168,13 +168,13 @@
 
 ## DEC-015 — 区分 Attempt 执行预算、Backoff 与外部等待
 
-**状态：核心计时原则已确认；最终校验边界待对齐。**
+**状态：已验收（Phase 3.1）。**
 
 决策：Timeout 累计同一 Attempt 各实际执行 Segment 的经过时间（含普通 await）；Retry 开启新预算。外部挂起/暂停/调度等待不消耗执行预算。Backoff 是两次 Attempt 之间实际经过时间，暂停也算。
 
 原因：Resume 不应重置执行时间，也不能因为用户等待一天而使业务计算预算被消耗。Backoff 本质是尝试之间的间隔，而非执行资源耗用。外部等待 deadline 由外部系统管理。
 
-补充：实现采用本地单调时钟不属于当前 Backoff 缺陷，未来恢复须解决时钟域转换。R1 提议将普通与 Suspension 最终校验统一放在执行预算之外；这项细节仍需最终对齐，见 DESIGN §6.5。不能把实现方改写的需求当作新的批准。
+补充：实现采用本地单调时钟不属于当前 Backoff 缺陷，未来恢复须解决时钟域转换。Phase 3.1 验收采用 R1 的统一计时边界：普通最终 Output 与 Suspension Request/Segment Output 校验均在预算之外。R3/R7 的异常分类保留实际执行 deadline、非 Retry 的 Core 契约错误及内核缺陷/取消传播语义。完整契约见 DESIGN §6.5 和 §10；历史需求中的不对称计时条款由本次验收对齐替代。
 
 依据：[Phase 3.1 需求 §10](requirements/PHASE3.1.md)、[综合审查 R1、R7 与 P2](reviews/PHASE3.1-REVIEW.md)。
 

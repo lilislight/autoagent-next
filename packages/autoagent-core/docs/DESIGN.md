@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-本次归档以远程 `core` 提交 `0cee21b3eed3ec9486a7b801ea1506b5f1f5f120` 为可见基线，源码的 Phase 3.1 实现基线为 `a9591bf098008b38d8131f0909581364de863769`。Phase 1、2 已验收；Phase 3.1 的整体设计已确定，实施后的审查尚未关闭。当前实现不等于目标契约。
+Phase 1、2、3.1 已验收，当前源码验收基线为 `6de6b9aba882876ec1082cbc05834e4609f87150`。本文描述已确认契约而非实现细节；未来功能仍须独立设计。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -146,11 +146,11 @@ TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocat
 | Retry Backoff | 否 |
 | 外部 Resume Response 校验 | 否 |
 | 普通最终 Output 捕获及校验 | 沿用 Phase 2：否 |
-| Suspension 返回后的 Request / Segment Output 捕获与校验 | **待 R1 对齐** |
+| Suspension 返回后的 Request / Segment Output 捕获与校验 | 否 |
 
-累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。同步超时后抛业务异常的归类按 R7 修复方向验证，不吞掉真实 Core 缺陷或取消。
+累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。在 Handler/Stream 执行阶段，已超过实际执行 deadline 的普通业务异常按 Timeout 归类；Core 产生的 RuntimeAPI 契约违规保持契约失败且不重试，已确定的其他契约错误维持原分类。真实 Core 缺陷和 native cancellation 保留传播语义，不因超时而吞掉。
 
-**待对齐说明：** Phase 3.1 实现时修改需求，将 Suspension 校验计入预算、普通最终校验不计入；开工前反馈及 R1 建议统一在 Handler/Stream 执行结束时结算，两个最终校验均不计时。该建议是当前审查修复方向，不冒充已最终验收的契约。待负责人确认后更新本节与当前需求。外部业务挂起的等待期限不属于 Attempt Timeout，由外部系统决定何时提供合法 Response。
+**验收对齐：** 依据 R1/R3/R7 的修复与 Phase 3.1 最终验收，Handler/Stream 执行结束时结算预算，普通最终 Output 与 Suspension 最终 Request/Segment Output 校验均在预算之外；仍须完成契约校验后才能提交结果或挂起。此规则替代历史 PHASE3.1.md §10 中将 Suspension 校验计入预算的条款。外部业务挂起的等待期限不属于 Attempt Timeout，由外部系统决定何时提供合法 Response。
 
 ## 7. Invocation 与 RuntimeState
 
@@ -264,7 +264,7 @@ FailurePolicy 在 Runtime 确认最终 Node failure 后生效，不是每个可�
 - 两种 continue 策略下合法 Suspension 可使已有错误的 Invocation 仍为 suspended；显式 Pause 可停在 paused。所有合法工作结算后按确认错误决定 failed。不得仅因无活跃 Task 丢弃合法逻辑工作。
 - 区分真实 Node error、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
 - Node 的输入、执行、输出校验、Hook 等失败遵循对应归类；非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
-- RuntimeAPI 自身违规的来源归类需要按 R3/S4 对齐为契约错误；用户捕获后正常返回仍按实际结果处理。R7 的超时异常边界同步验证。错误优先级若有真实未决冲突，须报告而非擅自修改。
+- Core 产生的 RuntimeAPI 违规按非 Retry 的契约错误归类；用户捕获后正常返回仍按实际结果处理。Timeout 与错误归类遵循 §6.5，不根据异常类名一概禁止用户业务错误重试。其他未定义的错误优先级冲突须报告而非擅自修改。
 - 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作。
 - 无有效挂起/合法剩余工作、自然结束却无成功结构出口且无其他错误时，报告 WorkflowNoOutput；不得覆盖已有错误或将合法取消/暂停当成 NoOutput。
 - 内核程序缺陷不是业务错误：关闭执行、发布 failed、必要清理后向 drive 及仍等待结果的已接受控制传播异常，不吞掉缺陷。Native cancellation 同样保留其传播语义。

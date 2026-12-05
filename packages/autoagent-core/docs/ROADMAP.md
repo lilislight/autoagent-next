@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-本次核对远程 `core` 基线 `0cee21b3eed3ec9486a7b801ea1506b5f1f5f120`。源码仍处于 `a9591bf` 的 Phase 3.1 实现；负责人提及的最新修复尚未出现在该远程基线中，无法验证其交付情况。以下测试和 Benchmark 数字来自已提交报告，本次未重新运行。
+Phase 1、2、3.1 已由负责人验收。当前源码验收基线为 `6de6b9aba882876ec1082cbc05834e4609f87150`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据，未独立执行完整测试套件。
 
 ## 2. 里程碑总览
 
@@ -15,7 +15,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 | 1 | Basic Execution Kernel | 已验收（与 Phase 2 形成最终基础基线） |
 | 2 | Invocation Control | 已验收：18567ff |
 | 3 | Runtime API & Interaction | 进行中 |
-| 3.1 | Suspend & Resumable Execution | 已实现并有初始验证报告，修复/验收中 |
+| 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3 后续 | Inter-invocation Interaction（具体子阶段待定） | 待设计 |
 | 4 | Event & State Recovery | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
@@ -56,11 +56,13 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 - Map、Retry、Timeout、Stream、FailurePolicy 与挂起/恢复统一集成。
 - RuntimeState、InvocationState、InvocationResult、累计成果、终态释放、最小必要驻存。
 
-状态：源码基线 `a9591bf098008b38d8131f0909581364de863769` 实现主体完成。[初始验证报告](reports/REPORT-RESUMABLE-EXECUTION.md) 记录 full/isolated 各 329 tests、lint/format/build/queue example 通过，30 项 benchmark 相对 Phase 2 中位耗时增加 +13.28%。此为实现方报告，不等同于负责人正式验收。
+状态：**已验收**。初始实现 `a9591bf`，语义修复 `71cba5c`，最终性能优化及验收基线 [`6de6b9a`](https://github.com/lilislight/autoagent-next/commit/6de6b9aba882876ec1082cbc05834e4609f87150)，Core 源码树 `24bf9b23176120a47007e3d8b6efb55318ab2bb2`。
 
-验收工作：综合审查 R1–R8 与补充审查 S1–S6 的有效事项（后者覆盖被撤回的旧建议）。包括 Timeout/错误归类、数据驻存、调度结算、普通执行性能、Compiler 过严限制及语义/行为测试保留。未确认风险需通过证据关闭；不要求为消除审查项而改变已确认设计。最新修复及追加 Review 尚待远程核对和最终验收。
+验收依据：R1–R8 与 S1–S6 的有效事项已完成审查；未发现新增阻塞性问题。最终优化保留统一执行及批量准入语义，采用 Unit 延迟构造与精确内置返回值检查优化，不采用收益不足的协程合并原型或实验分支直接准入方案。实现方报告 workspace/isolated 各 376 tests 通过，lint、Core 格式检查及构建通过；全仓 format 的两处历史 Markdown 代码块问题不阻塞验收。
 
-资料：[阶段需求](requirements/PHASE3.1.md) · [实现报告](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [语义保护补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
+性能：同环境 30 项负载、每项五次测量；相对 Phase 2 中位相对耗时 +2.31%，相对优化前 `71cba5c` 为 -2.10%。100K Map 三种负载相对 Phase 2 降低 3.88%–4.23%；普通链、并行 Invocation 仍有约 16%–17.5% 固定成本，固定循环约 +7.27%。指定驻存与恢复实验未发现明显退化。接受剩余性能成本，不再扩大本阶段优化范围。
+
+资料：[阶段需求](requirements/PHASE3.1.md) · [性能需求](requirements/PHASE3.1-PERFORMANCE.md) · [初始实现](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md) · [语义修复](reports/REPORT-PHASE3.1-SEMANTICS-FOLLOWUP.md) · [最终优化报告](reports/REPORT-PHASE3.1-PERFORMANCE.md) · [验收测量索引](reports/BENCHMARK-INDEX.md)。历史需求与当前契约存在冲突时，以本次验收对齐后的 DESIGN 为准。
 
 ### Phase 3 后续 — Invocation 交互（待设计）
 
@@ -88,10 +90,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-1. 获取 Coding Agent 的最新修复提交与报告，按两份 Review 验证 Phase 3.1 剩余问题及新设计语义约束。
-2. 负责人确认验收后，更新 Phase 3.1 状态与基线；如 R1 等待对齐语义正式确认，同步 DESIGN、必要 DECISIONS 及活动需求。
-3. 在已验收的可恢复执行模型上继续 Phase 3 后续交互设计。
-
-Benchmark 历史目录整理为独立后续文档维护任务，本次不迁移或重跑历史脚本/结果。
+在 Phase 3.1 已验收基线上讨论 Phase 3 剩余交互能力：先明确 Core 与外部 Invocation 管理/执行环境的边界，再决定是否需要新的内核原语、关系模型和子阶段。具体方案尚未确认，不启动实现；Phase 4、5 仍为待设计方向。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
