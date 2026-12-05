@@ -1027,3 +1027,35 @@ async def test_reused_map_slot_gives_each_unit_a_fresh_runtime_capability() -> N
     result = await Invocation(single(work, map=Map(1)), input=[1, 2]).run()
     assert result.outputs == {"exit": [1, 2]} and result.errors == ()
     assert owners[0] is owners[1] and capabilities[0] is not capabilities[1]
+
+
+@pytest.mark.parametrize("timed", [False, True], ids=["untimed", "timed"])
+async def test_map_orders_fresh_retried_and_resumed_units(timed: bool) -> None:
+    calls = []
+
+    async def entry(value: int) -> int | Suspension:
+        calls.append(value)
+        if value == 1:
+            return ask(value)
+        if value == 2 and calls.count(2) == 1:
+            raise ValueError("try again")
+        await asyncio.sleep(0)
+        return value
+
+    inv = Invocation(
+        single(
+            entry,
+            map=Map(2),
+            retry=RetryPolicy(2, backoff_seconds=0.005),
+            timeout=TimeoutPolicy(2) if timed else None,
+        ),
+        input=[0, 1, 2, 3],
+    )
+    initial = await inv.run()
+    assert initial.state.status == "suspended" and not initial.errors
+    assert sorted(calls) == [0, 1, 2, 2, 3]
+    [key] = initial.state.suspensions
+    result = await inv.resume({key: 10})
+    assert result.state.status == "completed" and not result.errors
+    assert result.outputs == {"exit": [0, 11, 2, 3]}
+    assert sorted(calls) == [0, 1, 2, 2, 3]

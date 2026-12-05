@@ -76,7 +76,7 @@ class _Drive:
         node: NodeIR,
         key: OccurrenceKey,
         execution: NodeExecution,
-        unit: Unit,
+        unit: int | Unit,
     ) -> None:
         task = asyncio.create_task(_run_slot(state, self, key, node, execution, unit))
         self.tasks[task] = key
@@ -438,18 +438,16 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     state.runnable[key] = None
 
 
-def _take_unit(node: NodeIR, execution: NodeExecution) -> Unit | None:
+def _take_unit(execution: NodeExecution) -> int | Unit | None:
+    """Claim a pending record or the index of a fresh unit."""
     if execution.pending:
         return execution.pending.popleft()
-    size = len(execution.inputs) if node.definition.map is not None else 1
-    if execution.next_index == size:
+    size = len(execution.outputs) if execution.outputs is not None else 1
+    index = execution.next_index
+    if index == size:
         return None
-    timeout = node.definition.timeout
-    unit = Unit(
-        execution.next_index, budget=None if timeout is None else timeout.seconds
-    )
     execution.next_index += 1
-    return unit
+    return index
 
 
 def _admit_segments(ir: WorkflowIR, state: RuntimeState, drive: _Drive) -> None:
@@ -461,7 +459,7 @@ def _admit_segments(ir: WorkflowIR, state: RuntimeState, drive: _Drive) -> None:
         while (
             not execution.abandoned
             and execution.active < limit
-            and (unit := _take_unit(node, execution)) is not None
+            and (unit := _take_unit(execution)) is not None
         ):
             drive.submit(state, node, key, execution, unit)
 
@@ -472,25 +470,30 @@ async def _run_slot(
     key: OccurrenceKey,
     node: NodeIR,
     execution: NodeExecution,
-    unit: Unit,
+    unit: int | Unit,
 ) -> None:
     options = node.definition.map
+    timeout = node.definition.timeout
+    initial_budget = None if timeout is None else timeout.seconds
     steps = 0
     access = _SlotAccess(asyncio.current_task())
     token = _current.set(access)
     try:
         while not execution.abandoned and state.observation.status != "cancelling":
+            if type(unit) is int:
+                index, budget, continuation = unit, initial_budget, None
+            else:
+                index, budget, continuation = unit.index, unit.budget, unit.continuation
+                unit.continuation = None
             segment = execute_segment(
                 node,
-                execution.inputs[unit.index]
-                if options is not None
-                else execution.inputs,
+                execution.inputs[index] if options is not None else execution.inputs,
                 execution.context,
-                unit.budget,
-                unit.continuation,
+                budget,
+                continuation,
                 access,
             )
-            unit.continuation = None
+            del continuation
             try:
                 output = await segment
             except ExecutionFailure as exc:
@@ -501,18 +504,21 @@ async def _run_slot(
                     or asyncio.current_task().cancelling()
                 ):
                     return
-                delay = retry_delay(node, unit.attempt, exc)
+                attempt = 1 if type(unit) is int else unit.attempt
+                delay = retry_delay(node, attempt, exc)
                 if delay is None:
                     if options is not None:
-                        exc.unit_index = unit.index
+                        exc.unit_index = index
                     execution.failure = exc
                     state.abandon_units(key, execution)
                     if options is not None:
                         drive.cancel_map(key)
                     return
-                unit.attempt += 1
-                timeout = node.definition.timeout
-                unit.budget = None if timeout is None else timeout.seconds
+                if type(unit) is int:
+                    unit = Unit(index, attempt=attempt + 1, budget=initial_budget)
+                else:
+                    unit.attempt += 1
+                    unit.budget = initial_budget
                 if delay:
                     state.retry_order += 1
                     execution.delayed += 1
@@ -532,6 +538,8 @@ async def _run_slot(
                 if execution.abandoned or state.observation.status == "cancelling":
                     return
                 if isinstance(output, SegmentSuspension):
+                    if type(unit) is int:
+                        unit = Unit(index)
                     _suspend(state, key, node, execution, unit, output)
                 else:
                     execution.remaining -= 1
@@ -540,9 +548,9 @@ async def _run_slot(
                         execution.inputs = UNSET
                         execution.context = EMPTY_CONTEXT
                     else:
-                        execution.outputs[unit.index] = output
+                        execution.outputs[index] = output
                         if options.aggregate is None:
-                            execution.inputs[unit.index] = UNSET
+                            execution.inputs[index] = UNSET
                 del output
             finally:
                 del segment
@@ -552,7 +560,7 @@ async def _run_slot(
                 await asyncio.sleep(0)
             if state.observation.status != "running" or execution.abandoned:
                 return
-            unit = _take_unit(node, execution)
+            unit = _take_unit(execution)
             if unit is None:
                 return
     finally:

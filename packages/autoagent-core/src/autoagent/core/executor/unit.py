@@ -190,10 +190,21 @@ async def _invoke(
             raise _handler_failure(exc) from exc
         del result
         return await _reduce(node, kind, stream, input_value, context, deadline)
+    # Only exact built-ins can skip checking the returned object's protocols.
+    kind = type(result)
     if (
-        inspect.isawaitable(result)
-        or inspect.isgenerator(result)
-        or inspect.isasyncgen(result)
+        kind is not int
+        and kind is not str
+        and kind is not list
+        and kind is not dict
+        and kind is not bool
+        and kind is not float
+        and result is not None
+        and (
+            inspect.isawaitable(result)
+            or inspect.isgenerator(result)
+            or inspect.isasyncgen(result)
+        )
     ):
         await _close_stream(result, suppress=True)
         raise ExecutionFailure(

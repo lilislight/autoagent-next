@@ -568,3 +568,56 @@ async def test_stream_cannot_complete_from_an_ordinary_return(phase: str) -> Non
         ["middle"] if phase == "continuation" else ["entry"]
     )
     assert [error.phase for error in result.errors] == ["operator_contract"]
+
+
+@pytest.mark.parametrize("timed", [False, True], ids=["untimed", "timed"])
+@pytest.mark.parametrize(
+    "kind", ["awaitable-int", "coroutine", "generator", "async-generator"]
+)
+async def test_undeclared_results_are_rejected_and_closed(
+    kind: str, timed: bool
+) -> None:
+    closed = []
+
+    class AwaitableInt(int):
+        def __await__(self) -> Iterator[None]:
+            pytest.fail("An undeclared awaitable should not be awaited.")
+            yield from ()
+
+        def close(self) -> None:
+            closed.append("awaitable-int")
+
+    async def coroutine() -> int:
+        pytest.fail("An undeclared coroutine should not be awaited.")
+
+    def stream() -> Iterator[int]:
+        try:
+            yield 1
+        finally:
+            closed.append("generator")
+
+    async def async_stream() -> AsyncIterator[int]:
+        try:
+            yield 1
+        finally:
+            closed.append("async-generator")
+
+    async def work() -> int:
+        if kind == "awaitable-int":
+            return AwaitableInt(1)
+        if kind == "coroutine":
+            return cast(int, coroutine())
+        if kind == "generator":
+            source = stream()
+            next(source)
+        else:
+            source = async_stream()
+            await anext(source)
+        return cast(int, source)
+
+    result = await Invocation(
+        single(Operator("work", work), timeout=TimeoutPolicy(2) if timed else None)
+    ).run()
+    assert result.state.status == "failed" and not result.outputs
+    assert [err.phase for err in result.errors] == ["operator_contract"]
+    assert closed == ([] if kind == "coroutine" else [kind])

@@ -666,3 +666,32 @@ async def test_unexpected_map_segment_cancellation_settles_the_drive(
             await invocation.run()
     assert invocation.result.state.status == "failed"
     assert invocation.result.errors == () and invocation.result.outputs == {}
+
+
+@pytest.mark.parametrize("aggregate", [False, True], ids=["plain", "aggregate"])
+async def test_eager_map_claims_each_input_once(aggregate: bool) -> None:
+    calls = []
+    values = list(range(150))
+
+    async def work(value: int) -> int:
+        calls.append(value)
+        if value % 5 == 0:
+            await asyncio.sleep(0)
+        return value * 2
+
+    def gather(ctx: AggregationContext) -> list[int]:
+        assert ctx.inputs == tuple(values)
+        return list(ctx.outputs)
+
+    loop = asyncio.get_running_loop()
+    factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        result = await Invocation(
+            single(work, map=Map(4, gather if aggregate else None)), input=values
+        ).run()
+    finally:
+        loop.set_task_factory(factory)
+    assert result.state.status == "completed" and not result.errors
+    assert result.outputs == {"exit": [value * 2 for value in values]}
+    assert sorted(calls) == values
