@@ -37,9 +37,12 @@ def single(handler: Callable[..., Any], **options: Any) -> Workflow:
 async def reject_controls(invocation: Invocation, *operations: str) -> None:
     status = invocation.result.state.status
     for name in operations:
-        args = ({},) if name == "resume" else ()
+        args = ({},) if name in ("resume", "respond") else ()
         with pytest.raises(InvocationControlError, match=f"Cannot {name}"):
-            await getattr(invocation, name)(*args)
+            if name == "respond":
+                invocation.respond(*args)
+            else:
+                await getattr(invocation, name)(*args)
         assert invocation.result.state.status == status
 
 
@@ -65,13 +68,13 @@ async def test_created_observation_and_cancel_are_independent_of_execution() -> 
     assert observation.state.status == "created"
     assert observation.outputs == observation.state.suspensions == {}
     assert observation.errors == ()
-    await reject_controls(invocation, "pause", "resume")
+    await reject_controls(invocation, "pause", "resume", "respond")
 
     cancelled = await invocation.cancel()
     assert cancelled is invocation.result
     assert cancelled.state.status == observation.state.status == "cancelled"
     assert cancelled.outputs == {} and cancelled.errors == ()
-    await reject_controls(invocation, "run", "pause", "cancel", "resume")
+    await reject_controls(invocation, "run", "pause", "cancel", "resume", "respond")
 
 
 async def test_cancelling_a_drive_before_admission_leaves_it_created() -> None:
@@ -159,6 +162,10 @@ def test_first_drive_owns_future_controls_and_independent_invocations() -> None:
         ):
             with pytest.raises(InvocationControlError, match="owning event loop"):
                 await operation
+        with pytest.raises(InvocationControlError, match="owning event loop"):
+            invocation.respond({suspension_id: 2})
+        with pytest.raises(InvocationControlError, match="owning event loop"):
+            await anext(invocation.watch())
         independent = Invocation(ir, input=1)
         pending = await independent.run()
         assert (
@@ -208,7 +215,7 @@ async def test_cancel_overrides_accepted_pause_and_awaits_cleanup(native: bool) 
             cancel = await accept(inv.cancel(), inv, "cancelling")
         await cleaning.wait()
         assert not drive.done() and not pause.done()
-        await reject_controls(inv, "run", "pause", "cancel", "resume")
+        await reject_controls(inv, "run", "pause", "cancel", "resume", "respond")
         release.set()
         boundary = await pause
         if native:
@@ -289,6 +296,8 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
         ),
         input=12,
     )
+    watch = invocation.watch()
+    assert (await anext(watch)).state.status == "created"
     async with asyncio.timeout(2):
         drive = asyncio.create_task(invocation.run())
         await entered.wait()
@@ -312,6 +321,9 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
     result = invocation.result
     assert result.state.status == "failed" and result.outputs == {"exit": 12}
     assert result.errors == ()
+    assert await anext(watch) is result
+    with pytest.raises(StopAsyncIteration):
+        await anext(watch)
 
 
 @pytest.mark.parametrize("aggregate", [False, True], ids=["plain", "aggregate"])

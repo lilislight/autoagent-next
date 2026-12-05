@@ -156,7 +156,8 @@ class RuntimeState:
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
-        if occurrence.node_id in self.exit_ids:
+        is_exit = occurrence.node_id in self.exit_ids
+        if is_exit:
             self.observation.outputs[occurrence.node_id] = output
         if delta is not None:
             self.outputs[key] = output
@@ -168,6 +169,8 @@ class RuntimeState:
             if self.uses_loops and delta is not None:
                 # Retain the identity for duplicate resolutions after retirement.
                 self.completed_root_nodes.add(occurrence.node_id)
+        if is_exit:
+            self.observation.publish()
 
     def fail(self, occurrence: Occurrence, delta: SchedulerDelta | None) -> None:
         self.consume_inputs(occurrence)
@@ -199,8 +202,9 @@ class RuntimeState:
 
     def abandon_units(self, key: OccurrenceKey, execution: NodeExecution) -> None:
         self.runnable.pop(key, None)
-        if execution.suspensions is not None:
-            for suspension_id in execution.suspensions:
+        suspensions = execution.suspensions
+        if suspensions:
+            for suspension_id in suspensions:
                 del self.suspensions[suspension_id]
                 del self.observation.suspensions[suspension_id]
         if execution.delayed:
@@ -208,6 +212,8 @@ class RuntimeState:
             heapify(self.retries)
             execution.delayed = 0
         execution.abandon()
+        if suspensions:
+            self.observation.publish()
 
     def discard_execution(self) -> None:
         self.cancel_ready()
@@ -217,6 +223,7 @@ class RuntimeState:
         self.executions.clear()
         self.runnable.clear()
         self.suspensions.clear()
+        had_suspensions = bool(self.observation.suspensions)
         self.observation.suspensions.clear()
         self.retries.clear()
         self.discard_dependencies()
@@ -227,6 +234,8 @@ class RuntimeState:
         self.active_by_scope.clear()
         self.activated_scopes.clear()
         self.failed_scopes.clear()
+        if had_suspensions:
+            self.observation.publish()
 
     def discard_dependencies(self) -> None:
         """Release inputs and unconsumed data after admission stops."""

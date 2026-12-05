@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -36,6 +37,33 @@ class SuspensionInfo:
         return materialize(self._request)
 
 
+class ObservationChanges:
+    """Wake current waiters and let slow observers detect coalesced changes."""
+
+    __slots__ = ("_waiters", "revision")
+
+    def __init__(self) -> None:
+        self.revision = 0
+        self._waiters: set[asyncio.Future[None]] = set()
+
+    def publish(self) -> None:
+        self.revision += 1
+        for waiter in self._waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self._waiters.clear()
+
+    async def wait(self, revision: int) -> None:
+        if revision != self.revision:
+            return
+        waiter = asyncio.get_running_loop().create_future()
+        self._waiters.add(waiter)
+        try:
+            await waiter
+        finally:
+            self._waiters.discard(waiter)
+
+
 @dataclass(slots=True)
 class Observation:
     """Share committed snapshots with observers without holding execution state."""
@@ -45,6 +73,16 @@ class Observation:
     suspensions: dict[SuspensionID, SuspensionInfo] = field(default_factory=dict)
     outputs: dict[str, Any] = field(default_factory=dict)
     errors: list[ErrorInfo] = field(default_factory=list)
+    changes: ObservationChanges | None = field(default=None, init=False, repr=False)
+
+    def publish(self) -> None:
+        if self.changes is not None:
+            self.changes.publish()
+
+    def set_status(self, status: InvocationStatus) -> None:
+        if self.status != status:
+            self.status = status
+            self.publish()
 
     def boundary(self) -> Observation:
         return Observation(

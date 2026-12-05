@@ -1489,7 +1489,10 @@ async def test_sibling_switch_delays_a_join_until_the_selected_body_runs() -> No
     assert result.outputs["join"] == 2
 
 
-async def test_suspended_loop_body_can_resolve_join_after_multiple_iterations() -> None:
+@pytest.mark.parametrize("response_only", [False, True], ids=["resume", "respond"])
+async def test_suspended_loop_body_can_resolve_join_after_multiple_iterations(
+    response_only: bool,
+) -> None:
     visits = []
 
     def suspend(value: int) -> Suspension:
@@ -1532,7 +1535,13 @@ async def test_suspended_loop_body_can_resolve_join_after_multiple_iterations() 
     assert (
         first.state.status == "suspended" and first.outputs == {} and first.errors == ()
     )
-    second = await inv.resume({next(iter(first.state.suspensions)): 2})
+    batch = {next(iter(first.state.suspensions)): 2}
+    if response_only:
+        inv.respond(batch)
+        assert visits == [1]
+        second = await inv.run()
+    else:
+        second = await inv.resume(batch)
     assert (
         second.state.status == "suspended"
         and second.outputs == {}

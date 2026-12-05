@@ -405,8 +405,10 @@ async def test_pause_of_suspended_then_run_and_resume_preserves_requests() -> No
     inv = Invocation(single(ask), input=8)
     suspended = await inv.run()
     [key] = suspended.state.suspensions
-    with pytest.raises(InvocationControlError, match="Cannot run"):
-        await inv.run()
+    still_suspended = await inv.run()
+    assert still_suspended is not suspended
+    assert still_suspended.state.status == "suspended"
+    assert still_suspended.state.suspensions == suspended.state.suspensions
     paused = await inv.pause()
     assert paused.state.status == "paused" and key in paused.state.suspensions
     assert (await inv.run()).state.status == "suspended"
@@ -489,9 +491,10 @@ async def test_cancelling_resume_owner_invalidates_other_suspensions(
     assert set(initial.state.suspensions) == {first, second}
 
 
-async def test_retry_after_continuation_failure_restarts_entry_with_original_input() -> (
-    None
-):
+@pytest.mark.parametrize("response_only", [False, True], ids=["resume", "respond"])
+async def test_retry_after_continuation_failure_restarts_entry_with_original_input(
+    response_only: bool,
+) -> None:
     calls = []
 
     def entry(value: list[int]) -> Suspension:
@@ -506,7 +509,13 @@ async def test_retry_after_continuation_failure_restarts_entry_with_original_inp
 
     inv = Invocation(single(entry, finish, retry=RetryPolicy(2)), input=[10])
     first = await inv.run()
-    second = await inv.resume({next(iter(first.state.suspensions)): 99})
+    batch = {next(iter(first.state.suspensions)): 99}
+    if response_only:
+        inv.respond(batch)
+        assert calls == [[10]]
+        second = await inv.run()
+    else:
+        second = await inv.resume(batch)
     assert second.state.status == "suspended" and second.errors == ()
     assert [info.request for info in second.state.suspensions.values()] == [2]
     result = await inv.resume({next(iter(second.state.suspensions)): 3})
@@ -516,8 +525,10 @@ async def test_retry_after_continuation_failure_restarts_entry_with_original_inp
 @pytest.mark.parametrize(
     "over_budget", [False, True], ids=["wait-excluded", "cumulative-timeout"]
 )
+@pytest.mark.parametrize("response_only", [False, True], ids=["resume", "respond"])
 async def test_timeout_counts_active_segments_and_excludes_external_wait(
     over_budget: bool,
+    response_only: bool,
 ) -> None:
     async def entry(value: int) -> Suspension:
         await asyncio.sleep(0.075 if over_budget else 0.001)
@@ -530,8 +541,12 @@ async def test_timeout_counts_active_segments_and_excludes_external_wait(
     inv = Invocation(single(entry, finish, timeout=TimeoutPolicy(0.12)), input=7)
     first = await inv.run()
     assert first.state.status == "suspended"
+    batch = {next(iter(first.state.suspensions)): 4}
+    if response_only:
+        inv.respond(batch)
+        assert inv.result.state.suspensions == {}
     await asyncio.sleep(0.14)
-    result = await inv.resume({next(iter(first.state.suspensions)): 4})
+    result = await inv.run() if response_only else await inv.resume(batch)
     if over_budget:
         assert result.state.status == "failed"
         assert [(err.phase, err.type) for err in result.errors] == [
@@ -541,7 +556,10 @@ async def test_timeout_counts_active_segments_and_excludes_external_wait(
         assert result.outputs == {"exit": 11}
 
 
-async def test_streaming_continuation_reuses_original_input_and_context() -> None:
+@pytest.mark.parametrize("response_only", [False, True], ids=["resume", "respond"])
+async def test_streaming_continuation_reuses_original_input_and_context(
+    response_only: bool,
+) -> None:
     contexts = []
 
     async def chunks(value: int, response: int) -> AsyncIterator[int]:
@@ -568,7 +586,13 @@ async def test_streaming_continuation_reuses_original_input_and_context() -> Non
     )
     first = await inv.run()
     assert contexts == []
-    result = await inv.resume({next(iter(first.state.suspensions)): 4})
+    batch = {next(iter(first.state.suspensions)): 4}
+    if response_only:
+        inv.respond(batch)
+        assert contexts == []
+        result = await inv.run()
+    else:
+        result = await inv.resume(batch)
     assert contexts == [(3, 7)] and result.outputs == {"exit": 17}
 
 

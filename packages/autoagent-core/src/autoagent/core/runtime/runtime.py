@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from heapq import heappush
 from typing import Any
@@ -47,6 +47,7 @@ from .result import (
     InvocationResult,
     InvocationState,
     InvocationStatus,
+    ObservationChanges,
     SuspensionID,
     SuspensionInfo,
 )
@@ -148,9 +149,32 @@ class Invocation:
             return self._terminal
         return InvocationResult(self._id, InvocationState(self._state.observation))
 
+    async def watch(self) -> AsyncIterator[InvocationResult]:
+        """Yield the latest observation on public changes, then the final result."""
+        if self._terminal is not None:
+            yield self._terminal
+            return
+
+        owner = asyncio.get_running_loop()
+        self._check_owner("watch", owner)
+        observation = self._state.observation
+        if observation.changes is None:
+            observation.changes = ObservationChanges()
+        changes = observation.changes
+        while self._terminal is None:
+            revision = changes.revision
+            yield self.result
+            if asyncio.get_running_loop() is not owner:
+                raise InvocationControlError(
+                    "Cannot continue watching on a different event loop."
+                )
+            self._check_owner("watch", owner)
+            await changes.wait(revision)
+        yield self._terminal
+
     async def run(self) -> InvocationResult:
-        """Start or continue a paused invocation to its next stable boundary."""
-        owner, state = self._admit("run", ("created", "paused"))
+        """Drive a created, paused, or suspended invocation to a stable boundary."""
+        owner, state = self._admit("run", ("created", "paused", "suspended"))
         return await self._drive(owner, state)
 
     async def pause(self) -> InvocationResult:
@@ -158,7 +182,7 @@ class Invocation:
         _, state = self._admit("pause", ("running", "suspended"))
         if state.observation.status == "suspended":
             return self._finish(state, "paused")
-        state.observation.status = "pausing"
+        state.observation.set_status("pausing")
         drive = self._active
         drive.wake()
         return await asyncio.shield(drive.boundary)
@@ -182,17 +206,43 @@ class Invocation:
 
     async def resume(self, responses: Mapping[SuspensionID, Any]) -> InvocationResult:
         """Atomically accept responses and wait for the resulting drive boundary."""
-        owner, state = self._admit("resume", ("running", "paused", "suspended"))
-        if not isinstance(responses, Mapping) or not responses:
+        owner, state = self._accept_responses(
+            "resume", ("running", "paused", "suspended"), responses
+        )
+        del responses
+        drive = self._active
+        if drive is None:
+            return await self._drive(owner, state)
+        drive.wake()
+        return await asyncio.shield(drive.boundary)
+
+    def respond(self, responses: Mapping[SuspensionID, Any]) -> None:
+        """Atomically stage responses without driving or waiting for execution."""
+        _, state = self._accept_responses(
+            "respond", ("running", "pausing", "paused", "suspended"), responses
+        )
+        if state.observation.status == "running":
+            self._active.wake()
+
+    def _accept_responses(
+        self,
+        operation: str,
+        allowed: tuple[InvocationStatus, ...],
+        responses: Mapping[SuspensionID, Any],
+    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState]:
+        owner, state = self._admit(operation, allowed)
+        if not isinstance(responses, Mapping):
             raise InvocationControlError(
-                "Resume requires a non-empty response mapping."
+                f"{operation.capitalize()} requires a non-empty response mapping."
             )
 
         ir = self._ir
         batch: dict[SuspensionID, Any] = {}
         for suspension_id, response in responses.items():
             if not isinstance(suspension_id, str) or suspension_id in batch:
-                raise InvocationControlError("Resume requires distinct suspension IDs.")
+                raise InvocationControlError(
+                    f"{operation.capitalize()} requires distinct suspension IDs."
+                )
             waiting = state.suspensions.get(suspension_id)
             if waiting is None:
                 raise InvocationControlError(
@@ -206,6 +256,19 @@ class Invocation:
                     f"Invalid response to suspension {suspension_id!r}: {exc}"
                 ) from exc
 
+        if not batch:
+            raise InvocationControlError(
+                f"{operation.capitalize()} requires a non-empty response mapping."
+            )
+
+        # Mapping iteration and contract validation can call user code.
+        # Check that targets and admission still hold before committing anything.
+        self._admit(operation, allowed)
+        for suspension_id in batch:
+            if suspension_id not in state.suspensions:
+                raise InvocationControlError(
+                    f"Unknown suspension ID {suspension_id!r}."
+                )
         for suspension_id, response in batch.items():
             waiting = state.suspensions.pop(suspension_id)
             del state.observation.suspensions[suspension_id]
@@ -214,13 +277,8 @@ class Invocation:
             waiting.unit.continuation = waiting.continuation, waiting.output, response
             execution.enqueue(waiting.unit)
             state.runnable[waiting.occurrence] = None
-        del responses, batch, response, waiting, execution
-
-        drive = self._active
-        if drive is None:
-            return await self._drive(owner, state)
-        drive.wake()
-        return await asyncio.shield(drive.boundary)
+        state.observation.publish()
+        return owner, state
 
     def _admit(
         self, operation: str, allowed: tuple[InvocationStatus, ...]
@@ -236,16 +294,19 @@ class Invocation:
                 f"Cannot {operation} an invocation in state {status!r}."
             )
         owner = asyncio.get_running_loop()
-        if self._owner is not None and self._owner is not owner:
+        self._check_owner(operation, owner)
+        return owner, state
+
+    def _check_owner(self, operation: str, loop: asyncio.AbstractEventLoop) -> None:
+        if self._owner is not None and self._owner is not loop:
             raise InvocationControlError(
                 f"Cannot {operation} outside the owning event loop."
             )
-        return owner, state
 
     def _begin_cancellation(self, state: RuntimeState) -> None:
-        state.observation.status = "cancelling"
         state.observation.suspensions.clear()
         state.suspensions.clear()
+        state.observation.set_status("cancelling")
 
     def _finish(
         self,
@@ -272,6 +333,9 @@ class Invocation:
             else:
                 drive.boundary.set_exception(error)
                 drive.boundary.exception()
+        observation.publish()
+        if self._terminal is not None:
+            observation.changes = None
         return result
 
     async def _drive(
@@ -280,8 +344,8 @@ class Invocation:
         ir = self._ir
         first = state.observation.status == "created"
         self._owner = owner
-        state.observation.status = "running"
         drive = self._active = _Drive(owner.create_future())
+        state.observation.set_status("running")
         scheduler = loop if state.uses_loops else dag
         try:
             try:
@@ -315,7 +379,7 @@ class Invocation:
 
 async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
     def native_cancel() -> None:
-        state.observation.status = "cancelling"
+        state.observation.set_status("cancelling")
 
     try:
         state.discard_execution()
@@ -412,6 +476,7 @@ async def _drive_segments(
             raise WorkflowNoOutput("No structural exit completed.")
     except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
         errors.append(_failure_info(exc, key))
+        state.observation.publish()
     return "failed" if errors else "completed"
 
 
@@ -628,6 +693,7 @@ def _suspend(
             execution.inputs = UNSET
         else:
             execution.inputs[unit.index] = UNSET
+    state.observation.publish()
 
 
 def _complete_node(
@@ -677,6 +743,7 @@ def _node_failed(
         state.fail(state.occurrences[key], None)
         if first_failure:
             state.stop_scheduling()
+    state.observation.publish()
 
 
 def _entry(workflow: WorkflowIR, entry: str | None) -> str:
