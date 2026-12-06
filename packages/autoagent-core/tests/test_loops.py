@@ -247,9 +247,10 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
     assert not state.consumers
 
 
-async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch() -> (
-    None
-):
+@pytest.mark.parametrize("late_condition_fails", [False, True])
+async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch(
+    late_condition_fails: bool,
+) -> None:
     failed = asyncio.Event()
     seen = []
 
@@ -262,6 +263,16 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
         seen.append("late")
         return value
 
+    def wait(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def finish(value: int, response: int) -> int:
+        seen.append("late")
+        return value + response
+
+    def fail_condition(ctx: ConditionContext) -> bool:
+        raise ValueError("failed late input")
+
     def header(ctx: InputMappingContext) -> int:
         seen.append("header")
         return 0
@@ -272,7 +283,12 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
         (
             Node("start", op),
             Node("bad", Operator("fail", fail)),
-            Node("late", Operator("late", late)),
+            Node(
+                "late",
+                Operator("late", wait, continuations={"finish": finish})
+                if late_condition_fails
+                else Operator("late", late),
+            ),
             Node("head", op, input_mapping=header),
             Node("end", op),
         ),
@@ -280,19 +296,35 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
             Edge("bad", "start", "bad"),
             Edge("late", "start", "late"),
             Edge("bad-entry", "bad", "head"),
-            Edge("late-entry", "late", "head"),
+            Edge(
+                "late-entry",
+                "late",
+                "head",
+                fail_condition if late_condition_fails else None,
+            ),
             Edge("back", "head", "head", route),
             Edge("exit", "head", "end", reject),
         ),
         failure_policy="continue_running_branch",
     )
+    invocation = Invocation(workflow, input=0)
+    state = invocation._state
     async with asyncio.timeout(2):
-        result = await Invocation(workflow, input=0).run()
+        result = await invocation.run()
+        if late_condition_fails:
+            assert result.state.status == "suspended"
+            assert not state.failed_scopes and not state.failed_scope_choices
+            [key] = result.state.suspensions
+            result = await invocation.resume({key: 1})
     assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
         "failed loop input",
     )
+    assert [error.edge_id for error in result.errors] == (
+        [None, "late-entry"] if late_condition_fails else [None]
+    )
+    assert not state.failed_scope_choices and not state.active_by_scope
     assert seen == ["late"]
 
 
@@ -1194,6 +1226,130 @@ async def test_nested_loop_rejects_exits_that_close_different_scope_sets(
     assert "different scopes" in result.errors[-1].message
 
 
+@pytest.mark.parametrize(
+    ("order", "select_second_exit", "condition_fails", "failed_edge_target"),
+    [
+        (("first", "node", "edge", "second"), True, True, "blocked-exit"),
+        (("first", "edge", "node", "second"), True, True, "blocked-exit"),
+        (("node", "first", "edge", "second"), True, True, "blocked-exit"),
+        (("edge", "first", "node", "second"), True, True, "blocked-exit"),
+        (("first", "node", "edge", "second"), False, True, "blocked-exit"),
+        (("first", "edge", "node", "second"), False, True, "blocked-exit"),
+        (("first", "node", "edge", "second"), True, False, "blocked-exit"),
+        (("node", "first", "edge", "second"), True, True, "inner-latch"),
+        (("edge", "first", "node", "second"), True, True, "inner-latch"),
+    ],
+)
+async def test_mixed_loop_failures_validate_the_same_confirmed_exits_in_either_order(
+    order: tuple[str, ...],
+    select_second_exit: bool,
+    condition_fails: bool,
+    failed_edge_target: str,
+) -> None:
+    checked: list[tuple[str, bool]] = []
+
+    def finish(value: int, response: bool) -> int:
+        if not response:
+            raise ValueError("operator failed")
+        return value
+
+    def wait_for(branch: str) -> Operator:
+        def wait(value: int) -> Suspension:
+            return RuntimeAPI.current().suspend(request=branch, output=value)
+
+        return Operator(branch, wait, continuations={"finish": finish})
+
+    def first_exit(ctx: ConditionContext) -> bool:
+        checked.append(("first", True))
+        return True
+
+    def second_exit(ctx: ConditionContext) -> bool:
+        checked.append(("second", select_second_exit))
+        return select_second_exit
+
+    def edge_condition(ctx: ConditionContext) -> bool:
+        if condition_fails:
+            raise ValueError("condition failed")
+        return False
+
+    def unexpected(value: int) -> int:
+        pytest.fail("A failed Scope must not activate its Back or Exit successors.")
+
+    op = Operator("identity", identity)
+    blocked = Operator("blocked", unexpected)
+    branches = ("first", "node", "edge", "second")
+    workflow = Workflow(
+        "mixed-failure-order",
+        (
+            *(Node(name, op) for name in ("start", "outer", "inner")),
+            *(Node(name, wait_for(name)) for name in branches),
+            Node("inner-latch", blocked, input_mapping=lambda ctx: 0),
+            Node("outer-latch", blocked),
+            Node("end", blocked),
+            *(
+                (Node("blocked-exit", blocked),)
+                if failed_edge_target == "blocked-exit"
+                else ()
+            ),
+        ),
+        (
+            Edge("enter", "start", "outer"),
+            Edge("open-inner", "outer", "inner"),
+            *(Edge(f"open-{name}", "inner", name) for name in branches),
+            *(
+                Edge(f"join-{name}", name, "inner-latch", reject)
+                for name in branches
+                if name != "edge" or failed_edge_target != "inner-latch"
+            ),
+            Edge("to-outer", "first", "outer-latch", first_exit),
+            Edge("to-end", "second", "end", second_exit),
+            Edge("broken", "edge", failed_edge_target, edge_condition),
+            Edge("inner-back", "inner-latch", "inner"),
+            Edge("outer-back", "outer-latch", "outer"),
+        ),
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=1)
+    state = invocation._state
+    async with asyncio.timeout(2):
+        result = await invocation.run()
+        keys = {item.request: key for key, item in result.state.suspensions.items()}
+        assert keys.keys() == set(branches)
+        for branch in order:
+            assert result.state.status == "suspended"
+            result = await invocation.resume({keys[branch]: branch != "node"})
+            if result.errors:
+                assert (
+                    not state.boundaries and not state.outputs and not state.consumers
+                )
+
+    assert checked == [("first", True), ("second", select_second_exit)]
+    assert result.state.status == "failed" and result.outputs == {}
+    expected = {
+        "node": ("node", "operator", None),
+        "edge": ("edge", "condition", "broken"),
+    }
+    failures = [
+        expected[branch]
+        for branch in order
+        if branch == "node" or (branch == "edge" and condition_fails)
+    ]
+    errors = result.errors[: len(failures)]
+    assert [(error.node_id, error.phase, error.edge_id) for error in errors] == failures
+    assert all(
+        error.scope == (("outer-back", 1), ("inner-back", 1)) for error in errors
+    )
+    assert [
+        (error.phase, error.code, error.edge_id)
+        for error in result.errors[len(failures) :]
+    ] == (
+        [("scheduler", "LOOP_CONTROL_CONFLICT", None)]
+        if select_second_exit and condition_fails
+        else []
+    )
+    assert not state.failed_scope_choices and not state.active_by_scope
+
+
 async def test_zero_argument_header_can_follow_a_control_back_edge() -> None:
     rounds = []
 
@@ -1878,7 +2034,8 @@ async def test_failed_loop_preserves_confirmed_boundary_conflicts(
         if resumed:
             assert result.state.status == "suspended"
             assert [error.edge_id for error in result.errors] == ["broken"]
-            assert tuple(state.failed_scope_choices.values()) == ({"selected-exit"},)
+            [choices] = state.failed_scope_choices.values()
+            assert choices.condition_failed and choices.edge_ids == {"selected-exit"}
             assert not state.boundaries and not state.outputs and not state.consumers
             [key] = result.state.suspensions
             result = await invocation.resume({key: 7})

@@ -16,6 +16,7 @@ from ..scheduler.models import (
     BoundaryKey,
     EdgeResolution,
     ExecutionScope,
+    FailedScopeChoices,
     LoopBoundaryResolution,
     OccurrenceKey,
     OccurrencePlan,
@@ -119,7 +120,9 @@ class RuntimeState:
         self.active_by_scope: Counter[ExecutionScope] = Counter()
         self.activated_scopes: set[ExecutionScope] = set()
         self.failed_scopes: set[ExecutionScope] = set()
-        self.failed_scope_choices: dict[ExecutionScope, frozenset[str]] | None = None
+        self.failed_scope_choices: dict[ExecutionScope, FailedScopeChoices] | None = (
+            None
+        )
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_ids = frozenset(workflow.exit_node_ids)

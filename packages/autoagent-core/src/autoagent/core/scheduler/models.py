@@ -68,13 +68,19 @@ class OccurrencePlan:
 
 
 @dataclass(frozen=True, slots=True)
+class FailedScopeChoices:
+    edge_ids: frozenset[str]
+    condition_failed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class FailureDelta:
     failed: tuple[OccurrencePlan, ...] = ()
     failed_scopes: tuple[ExecutionScope, ...] = ()
     discarded_boundary_ids: tuple[BoundaryKey, ...] = ()
     dag_failed_inputs: tuple[tuple[str, int], ...] = ()
     loop_failed_entries: tuple[tuple[OccurrenceKey, frozenset[str]], ...] = ()
-    failed_scope_choices: tuple[tuple[ExecutionScope, frozenset[str]], ...] = ()
+    failed_scope_choices: tuple[tuple[ExecutionScope, FailedScopeChoices], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

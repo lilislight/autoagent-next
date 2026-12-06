@@ -59,3 +59,13 @@ uv run --locked python packages/autoagent-core/benchmarks/phase4.1-settlement-se
 ## 验证限制
 
 性能结论限于上述单机环境及历史基准的 `--quick` 矩阵。历史脚本的更大规模矩阵和跨平台性能未测。失败路径的载荷寿命以可重复的行为测试验证，正式计时样本覆盖正常结算热路径。
+
+## Review Follow-up R1 — Loop 混合失败顺序
+
+以 `ebb49a6` 为复现基线。通过挂起与逐个恢复，控制同一嵌套 Scope 的四条并行分支先后结算。两条实际返回 True 的 Exit 分别离开内层 Scope 和同时离开内外两层 Scope，构成真实的 `LOOP_CONTROL_CONFLICT`。在旧源码上，九个顺序与对照用例中有三个漏报调度错误，均为 Node failure 先发生。漏报覆盖首个成功 Exit 在两类失败之前和之间，以及 Condition 指向已被失败依赖阻塞的同轮 Join。交换失败顺序时，同样的成功判断会产生调度错误。第二条 Exit 返回 False 和仅 Node failure 的对照保留各自实际错误。
+
+失败 Scope 的索引现在分别保存已成功选择的边 ID 和是否受到 Condition failure 影响。首次失败时提取尚待结算的成功边 ID，合法当前轮次的后续成功判断也可更新它们。Condition failure 到达已经失败且仍开放的 Scope 时补记来源；在失败依赖重复到达同一个 Join 时仍保留这项来源。Scope 关闭时，受 Condition failure 影响的 Scope 使用这些实际选边验证控制冲突。该索引只供校验使用，边界载荷随失败依赖释放，索引随 Scope 关闭回收。
+
+最终顺序与对照用例全部通过。跨 Node 的 Back/Exit 冲突回归、共享 Header、嵌套 Scope 和剩余当前轮次工作也通过验证。迟到 Condition 失败的用例保留实际 Edge 错误，并维持此前已关闭的 Scope。Loop 测试 79 项通过，Core 全量 467 项通过。全仓 Ruff lint、Python 格式检查、报告格式检查和 `git diff --check` 均通过。
+
+本次变更只在 Loop 失败结算分支增加选边和来源记录。正常路由的执行路径与状态分配保持原样，本次未重新运行性能基准。上节测量对应此前的实现提交。
