@@ -115,7 +115,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 | Aggregation | 读取 Context、Map prepared inputs、按输入顺序的 outputs，产生聚合结果 |
 | StreamReducer | initial / add / finish，使用 StreamContext、Attempt 内状态及 chunk |
 
-所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚，Source Node 保持 completed；失败属于具体 Edge。正常的出边集合仍按原整体路由结算规则处理，不因结算语义分离而提交部分路由。路由失败不应激活不完整的后继。已完成工作的正常结算可在 pausing 期间进行。
+所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚，Source Node 保持 completed；失败属于具体 Edge。各出边独立评估，Condition failure 后的评估与路由结算遵循 FailurePolicy：fail_fast/continue_running_node 停止后续评估及新准入，continue_running_branch 继续评估其他边并结算成功选边及实际失败依赖。仍遵守 Join、Scope、Loop 边界等调度规则，不激活依赖不完整的后继；不要求逐边物理提交。已完成工作的正常结算可在 pausing 期间进行。
 
 ### 6.3 Map
 
@@ -266,11 +266,11 @@ FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure �
 | --- | --- |
 | fail_fast（默认） | 停止准入，取消所有未完成工作（含 suspended/response-ready），清理后 failed，除非已接受 Cancel 决定结果 |
 | continue_running_node | 不再准入新 Node；已开始的合法 Node 可完成剩余 Unit、Retry、Continuation，尊重 Pause；成功 Binding 可发布，但失败后不再路由后继 |
-| continue_running_branch | 传播失败依赖，阻止受影响路径及循环继续；独立合法分支及其挂起可以继续 |
+| continue_running_branch | 传播真实失败依赖，阻止受影响路径及循环继续；同一已完成 Node 的其他成功出边、独立合法分支及其挂起可以继续，仍遵守 Join/Scope 依赖 |
 
 - 两种 continue 策略下合法 Suspension 可使已有错误的 Invocation 仍为 suspended；显式 Pause 可停在 paused。所有合法工作结算后按确认错误决定 failed。不得仅因无活跃 Task 丢弃合法逻辑工作。
 - 区分真实 Node error、Edge error、Invocation 级调度错误、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
-- Node 的输入、执行、输出校验和 Node 自身 Hook 失败遵循对应归类；Condition 异常或结果契约失败归属实际 Edge，保持非 Retry，沿用既有 FailurePolicy 与整组路由失败传播语义，不提交已评估但未结算的选中边。非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
+- Node 的输入、执行、输出校验和 Node 自身 Hook 失败遵循对应归类；Condition 异常或结果契约失败归属实际 Edge，保持非 Retry，按 FailurePolicy 决定剩余出边评估与结算：fail_fast/continue_running_node 在首个失败后停止且不准入新 Node；continue_running_branch 继续评估并结算实际成功、正常不选与失败边，成功且依赖合法的后继继续。每条实际失败 Edge 独立记录确认错误，未评估和派生失败不生成伪错误。非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
 - Core 产生的 RuntimeAPI 违规按非 Retry 的契约错误归类；用户捕获后正常返回仍按实际结果处理。Timeout 与错误归类遵循 §6.5，不根据异常类名一概禁止用户业务错误重试。其他未定义的错误优先级冲突须报告而非擅自修改。
 - 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作；已经成功完成业务输出与 Binding 的 Node 不因后续路由或调度错误回退其完成事实。
 - 无有效挂起/合法剩余工作、自然结束却无成功结构出口且无其他错误时，报告 WorkflowNoOutput；不得覆盖已有错误或将合法取消/暂停当成 NoOutput。
