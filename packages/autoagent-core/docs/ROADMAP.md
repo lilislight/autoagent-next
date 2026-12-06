@@ -95,7 +95,7 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ### Phase 4.1 — Node & Edge Settlement Semantics
 
-在 Runtime Event 实现前修正已有执行语义：Node 业务完成与 Edge/调度结算独立，Condition 失败归属 Edge，不回退 Source Node 完成；保持既有路由策略、FailurePolicy 和数据驻存规则。无需新增事件系统、恢复机制或新的执行控制。
+在 Runtime Event 实现前修正已有执行语义：Node 业务完成与 Edge/调度结算独立，Condition 失败归属 Edge，不回退 Source Node 完成；按既有 FailurePolicy 结算独立 Edge 结果，continue_running_branch 允许同源成功且依赖合法的后继继续；保持 Join/Loop 调度规则和数据驻存机制。无需新增事件系统、恢复机制或新的执行控制。
 
 状态：需求已确认，待 Coding Agent 实现。基线源码 `4892ff6`。
 

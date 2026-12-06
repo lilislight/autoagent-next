@@ -250,12 +250,12 @@
 
 ## DEC-022 — Node 完成与 Edge/调度结算语义分离
 
-**状态：已确认（Phase 4.1，待实现）；补充 DEC-006、DEC-010。**
+**状态：已确认（Phase 4.1，待实现）；补充 DEC-006、DEC-010。出边整体失败的初版范围约束由负责人后续确认替代。**
 
 决策：Node 在最终业务输出有效、OutputBinding（如有）成功提交后完成。Edge Condition 属于 Edge 而非 Node；其失败不撤销 Source Node 完成或已提交 Context，确认错误独立标识 Edge。后续 Scheduler 错误保持原 Invocation 级归属，不回退已完成 Node。逻辑边界分离不要求物理执行拆分、额外 Task、独立持久状态或新的控制边界。
 
 原因：Node 负责业务计算及 Binding，Edge 负责路由，Scheduler 负责依赖与 Scope。当前实现把 Condition 的 ExecutionFailure 归入 Node failure，混淆了实际职责。未来 Runtime Event 应记录真实完成与失败事实，而不是新增 NodeOutputReady 等补偿事件以掩盖执行语义缺陷。
 
-后果：保留既有三种 FailurePolicy、出边整体路由结算、失败依赖传播和 LoopControlError 终止行为；不借此改为单边提交、部分成功路由或新增失败策略。仅调整完成边界、错误归属及其必要的调度/资源处理。实现不得依赖未来 Runtime Event 或 Recovery，不增加已完成工作历史驻存。
+后果：保留既有三种 FailurePolicy 及 LoopControlError 终止行为，但按独立 Edge 失败应用策略。fail_fast/continue_running_node 在失败后停止剩余出边评估与新准入；continue_running_branch 继续评估其他出边，成功且依赖合法的同源分支继续，失败边按实际影响传播。原整组出边失败行为不再适用于 continue_running_branch。仍遵守 Join、Loop/Scope 及资源所有权规则，不要求逐边物理提交，不新增失败策略。实现不得依赖未来 Runtime Event 或 Recovery，不增加已完成工作历史驻存。
 
-依据：[Phase 4.1 需求](requirements/PHASE4.1.md)；负责人确认的 Node/Edge 结算分离设计。保留原路由行为是本次修复的范围约束，不代表后续不得独立讨论路由策略。
+依据：[Phase 4.1 需求](requirements/PHASE4.1.md)；负责人确认的 Node/Edge 结算分离设计。后续确认：多出边部分成功、部分失败时，后继激活应遵循 FailurePolicy，而不是统一否决所有出边；替代初版保留整组路由失败的约束。
