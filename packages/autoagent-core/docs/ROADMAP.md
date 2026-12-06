@@ -18,6 +18,7 @@ Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892f
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
 | 4 | Event & State Recovery | 设计讨论中 |
+| 4.1 | Node & Edge Settlement Semantics | 需求已确认，待实现 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -92,6 +93,14 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 
 Core 定义执行/恢复语义，外部提供持久存储和历史管理。不依赖任意 Python Coroutine/Task 恢复。事件和状态表示的关系、具体粒度、重放/恢复协议未确认；不直接继承 V2 实现。
 
+### Phase 4.1 — Node & Edge Settlement Semantics
+
+在 Runtime Event 实现前修正已有执行语义：Node 业务完成与 Edge/调度结算独立，Condition 失败归属 Edge，不回退 Source Node 完成；保持既有路由策略、FailurePolicy 和数据驻存规则。无需新增事件系统、恢复机制或新的执行控制。
+
+状态：需求已确认，待 Coding Agent 实现。基线源码 `4892ff6`。
+
+资料：[Phase 4.1 需求](requirements/PHASE4.1.md) · [DEC-022](DECISIONS.md#dec-022--node-完成与-edge调度结算语义分离)。
+
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
 目标：扩展执行能力而不变成应用或基础设施平台。
@@ -100,6 +109,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 3 已验收结束。以 `4892ff6` 为基线进入 Phase 4 的 Event & State Recovery 设计讨论，先明确记录、状态重建与恢复的目标、逻辑边界和职责，再确定子阶段、契约与实现需求。Phase 4、5 具体方案仍未确认，不启动代码实现。
+Phase 3 已验收结束。以 `4892ff6` 为基线先实现并审查 Phase 4.1 的 Node/Edge 结算语义修复。其余 Phase 4 的 Runtime Event、User Event、Recovery 仍在设计讨论中；未确认的事件类型、记录契约与恢复机制不启动实现。Phase 5 仍待设计。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

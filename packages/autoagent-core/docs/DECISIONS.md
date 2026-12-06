@@ -64,7 +64,7 @@
 
 ## DEC-006 — Context 提交与路由分离
 
-**状态：已确认。**
+**状态：已确认；Node 完成与 Edge 失败归属由 DEC-022 补充。**
 
 决策：OutputBinding 的编辑先局部保存，成功后发布；随后 Condition 读取已提交 Context。若 Condition 失败，不回滚已成功提交的 Binding。失败 Binding 自身的编辑不提交。
 
@@ -110,7 +110,7 @@
 
 ## DEC-010 — Failure Policy 与 Control、业务错误与内核缺陷分离
 
-**状态：已确认。**
+**状态：已确认；Edge failure 的独立归属由 DEC-022 补充。**
 
 决策：保留 fail_fast、continue_running_node、continue_running_branch。最终 Node failure 决定剩余合法工作，不改变控制矩阵；依赖派生错误、正常 Skip、取消与真实错误区分。LoopControlError 和真正 Stall 具有独立的 Invocation 级语义；Core 缺陷向调用者传播。
 
@@ -247,3 +247,15 @@
 后果：Core 只需证明组合能力充分；外部管理、网络、持久消息、重放、Checkpoint 和依赖重绑定的具体设计另行讨论。
 
 依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-022 — Node 完成与 Edge/调度结算语义分离
+
+**状态：已确认（Phase 4.1，待实现）；补充 DEC-006、DEC-010。**
+
+决策：Node 在最终业务输出有效、OutputBinding（如有）成功提交后完成。Edge Condition 属于 Edge 而非 Node；其失败不撤销 Source Node 完成或已提交 Context，确认错误独立标识 Edge。后续 Scheduler 错误保持原 Invocation 级归属，不回退已完成 Node。逻辑边界分离不要求物理执行拆分、额外 Task、独立持久状态或新的控制边界。
+
+原因：Node 负责业务计算及 Binding，Edge 负责路由，Scheduler 负责依赖与 Scope。当前实现把 Condition 的 ExecutionFailure 归入 Node failure，混淆了实际职责。未来 Runtime Event 应记录真实完成与失败事实，而不是新增 NodeOutputReady 等补偿事件以掩盖执行语义缺陷。
+
+后果：保留既有三种 FailurePolicy、出边整体路由结算、失败依赖传播和 LoopControlError 终止行为；不借此改为单边提交、部分成功路由或新增失败策略。仅调整完成边界、错误归属及其必要的调度/资源处理。实现不得依赖未来 Runtime Event 或 Recovery，不增加已完成工作历史驻存。
+
+依据：[Phase 4.1 需求](requirements/PHASE4.1.md)；负责人确认的 Node/Edge 结算分离设计。保留原路由行为是本次修复的范围约束，不代表后续不得独立讨论路由策略。

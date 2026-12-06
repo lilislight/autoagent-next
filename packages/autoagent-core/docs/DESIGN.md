@@ -4,12 +4,13 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892ff66e971eb66c59f6baa20a2b15babdcaddf`。Phase 4 进入设计讨论，具体契约尚未确认。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892ff66e971eb66c59f6baa20a2b15babdcaddf`。Phase 4 已进入设计讨论；Phase 4.1 的 Node 与 Edge 结算语义修正已确认、待实现，其他记录与恢复契约尚待设计。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
 - [Phase 3.1 需求](requirements/PHASE3.1.md)、[综合审查](reviews/PHASE3.1-REVIEW.md)、[语义保护补充审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
 - [Phase 3.2 需求](requirements/PHASE3.2.md)：Invocation Interaction，补充 Respond 与 Watch，扩展 Run 准入。
+- [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -102,7 +103,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 
 使用调用者的 asyncio event loop。同步 Handler 直接调用，异步 Handler 正常 await；同步/异步 Stream 采用对应迭代方式。Core 不强制后台线程、不默认将同步代码转线程池。同步代码可能阻塞所在 event loop，取消/超时是协作式的。
 
-保持统一执行语义和路径；不为普通执行引入不必要的任务、对象、序列化或未使用策略成本。Node 的完成以 Runtime 实际提交结果为准，不是 Handler 单纯返回。
+保持统一执行语义和路径；不为普通执行引入不必要的任务、对象、序列化或未使用策略成本。Node 的完成以 Runtime 确认最终业务输出并成功提交 OutputBinding（如有）为准，不是 Handler 单纯返回，也不依赖后续 Edge Condition 或调度结算成功。Node 完成与路由结算是不同的逻辑事实，可在同一同步执行路径中连续处理，不要求独立 Task、公开中间状态或额外调度边界。
 
 ### 6.2 Hooks
 
@@ -114,7 +115,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 | Aggregation | 读取 Context、Map prepared inputs、按输入顺序的 outputs，产生聚合结果 |
 | StreamReducer | initial / add / finish，使用 StreamContext、Attempt 内状态及 chunk |
 
-所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚。路由失败不应激活不完整的后继。已完成工作的正常结算可在 pausing 期间进行。
+所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚，Source Node 保持 completed；失败属于具体 Edge。正常的出边集合仍按原整体路由结算规则处理，不因结算语义分离而提交部分路由。路由失败不应激活不完整的后继。已完成工作的正常结算可在 pausing 期间进行。
 
 ### 6.3 Map
 
@@ -259,7 +260,7 @@ op = Operator("prepare", prepare, continuations={"confirm": confirm})
 
 ## 10. Failure Policy、错误与自然结算
 
-FailurePolicy 在 Runtime 确认最终 Node failure 后生效，不是每个可重试 Attempt 的异常。
+FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure 后生效，不是每个可重试 Attempt 的异常。Edge failure 不将已完成 Source Node 改为 failed；错误记录能独立标识失败 Edge，Source Node 与 Scope 仍可作为定位信息。
 
 | 策略 | 剩余工作 |
 | --- | --- |
@@ -268,10 +269,10 @@ FailurePolicy 在 Runtime 确认最终 Node failure 后生效，不是每个可�
 | continue_running_branch | 传播失败依赖，阻止受影响路径及循环继续；独立合法分支及其挂起可以继续 |
 
 - 两种 continue 策略下合法 Suspension 可使已有错误的 Invocation 仍为 suspended；显式 Pause 可停在 paused。所有合法工作结算后按确认错误决定 failed。不得仅因无活跃 Task 丢弃合法逻辑工作。
-- 区分真实 Node error、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
-- Node 的输入、执行、输出校验、Hook 等失败遵循对应归类；非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
+- 区分真实 Node error、Edge error、Invocation 级调度错误、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
+- Node 的输入、执行、输出校验和 Node 自身 Hook 失败遵循对应归类；Condition 异常或结果契约失败归属实际 Edge，保持非 Retry，沿用既有 FailurePolicy 与整组路由失败传播语义，不提交已评估但未结算的选中边。非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
 - Core 产生的 RuntimeAPI 违规按非 Retry 的契约错误归类；用户捕获后正常返回仍按实际结果处理。Timeout 与错误归类遵循 §6.5，不根据异常类名一概禁止用户业务错误重试。其他未定义的错误优先级冲突须报告而非擅自修改。
-- 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作。
+- 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作；已经成功完成业务输出与 Binding 的 Node 不因后续路由或调度错误回退其完成事实。
 - 无有效挂起/合法剩余工作、自然结束却无成功结构出口且无其他错误时，报告 WorkflowNoOutput；不得覆盖已有错误或将合法取消/暂停当成 NoOutput。
 - 内核程序缺陷不是业务错误：关闭执行、发布 failed、必要清理后向 drive 及仍等待结果的已接受控制传播异常，不吞掉缺陷。Native cancellation 同样保留其传播语义。
 - Cancel/失败/暂停相互作用遵循实际接受与提交顺序，保留真实已提交成果；失败策略决定剩余工作是否合法，而不是新增控制状态。
@@ -338,7 +339,7 @@ InvocationResult
 2. 调用 run，接受 drive 并发布 running；Scheduler 根据入口及依赖生成 ready work。
 3. Runtime 准入 Node/Unit/Attempt/Segment，InputMapping 及数据准备；Executor 执行 Entry 或 Continuation，应用 Retry/Timeout/Stream 等策略。
 4. Segment 可能正常完成、失败、取消或返回 Suspension；Runtime 确认合法控制结果、保存逻辑进度、释放执行容量；其他合法工作继续。
-5. Node 全部必需 Unit 成功后聚合、验证输出、提交 Binding、评估 Conditions、发布调度结果；Scope 和消费者计数随真实工作推进。
+5. Node 全部必需 Unit 成功后聚合、验证输出、提交 Binding，确认 Node 完成；随后按既有路由策略评估 Conditions、结算 Edge 与调度结果。Node 完成不依赖后续路由成功；Scope 和消费者计数随真实工作推进，不重复结算或额外保留历史。
 6. 外部通过 result/watch 观察已提交信息，可 Pause、Cancel、respond 或 resume；响应接受与 drive 可分离，所有执行仍经过唯一 drive 和控制规则。
 7. 自然完成、失败、取消、显式暂停或自然挂起到达稳定边界；返回累计 InvocationResult，释放不再必要的执行资源。
 8. 非终态可按矩阵继续 drive；终态保留产品、释放运行状态。未来持久化应建立在这一逻辑边界之上，不依赖旧 Coroutine。
