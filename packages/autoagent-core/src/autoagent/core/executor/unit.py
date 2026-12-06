@@ -25,6 +25,8 @@ class ExecutionFailure(Exception):
         phase: str,
         cause: Exception,
         unit_index: int | None = None,
+        *,
+        edge_id: str | None = None,
     ) -> None:
         super().__init__(str(cause))
         self.phase = phase
@@ -32,6 +34,7 @@ class ExecutionFailure(Exception):
         self.error_type = type(cause).__name__
         self.error_code = getattr(cause, "code", None)
         self.unit_index = unit_index
+        self.edge_id = edge_id
 
     def detach(self) -> None:
         """Keep diagnostics while dropping references to the failed attempt."""

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
+    ConditionContext,
     ContractError,
     Edge,
     FailurePolicy,
@@ -557,8 +558,10 @@ async def test_timeout_counts_active_segments_and_excludes_external_wait(
 
 
 @pytest.mark.parametrize("response_only", [False, True], ids=["resume", "respond"])
+@pytest.mark.parametrize("edge_failure", [False, True])
 async def test_streaming_continuation_reuses_original_input_and_context(
     response_only: bool,
+    edge_failure: bool,
 ) -> None:
     contexts = []
 
@@ -581,9 +584,23 @@ async def test_streaming_continuation_reuses_original_input_and_context(
     def entry(value: int) -> Suspension:
         return RuntimeAPI.current().suspend(request="stream", output=value * 2)
 
-    inv = Invocation(
-        single(entry, chunks, stream=Stream(Reduce())), input=3, context={"prefix": 7}
-    )
+    def bind(ctx: OutputBindingContext) -> None:
+        ctx.context["reduced"] = ctx.output
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        assert state.occurrences["exit", ()].status == "completed"
+        assert ctx.context["reduced"] == ctx.output == 17
+        raise ValueError("stream routing failed")
+
+    workflow = single(entry, chunks, stream=Stream(Reduce()), output_binding=bind)
+    if edge_failure:
+        workflow = Workflow(
+            workflow.id,
+            (*workflow.nodes, Node("tail", Operator("tail", echo))),
+            (Edge("after-stream", "exit", "tail", fail_route),),
+        )
+    inv = Invocation(workflow, input=3, context={"prefix": 7})
+    state = inv._state
     first = await inv.run()
     assert contexts == []
     batch = {next(iter(first.state.suspensions)): 4}
@@ -593,14 +610,26 @@ async def test_streaming_continuation_reuses_original_input_and_context(
         result = await inv.run()
     else:
         result = await inv.resume(batch)
-    assert contexts == [(3, 7)] and result.outputs == {"exit": 17}
+    assert contexts == [(3, 7)]
+    if edge_failure:
+        assert result.state.status == "failed" and result.outputs == {}
+        [error] = result.errors
+        assert (error.node_id, error.phase, error.edge_id) == (
+            "exit",
+            "condition",
+            "after-stream",
+        )
+    else:
+        assert result.outputs == {"exit": 17}
 
 
 @pytest.mark.parametrize(
     "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
 )
+@pytest.mark.parametrize("edge_failure", [False, True])
 async def test_failure_policy_keeps_only_legal_suspended_work(
     policy: FailurePolicy,
+    edge_failure: bool,
 ) -> None:
     checked, released = asyncio.Event(), asyncio.Event()
     routed, bound = [], []
@@ -608,6 +637,11 @@ async def test_failure_policy_keeps_only_legal_suspended_work(
     async def fail(value: int) -> int:
         checked.set()
         await released.wait()
+        if edge_failure:
+            return value
+        raise ValueError("failed branch")
+
+    def fail_route(ctx: ConditionContext) -> bool:
         raise ValueError("failed branch")
 
     def bind(ctx: OutputBindingContext) -> None:
@@ -627,11 +661,13 @@ async def test_failure_policy_keeps_only_legal_suspended_work(
                 Node("bad", Operator("fail", fail)),
                 Node("wait", waiting, output_binding=bind),
                 Node("exit", Operator("tail", successor)),
+                Node("blocked", op),
             ),
             (
                 Edge("bad", "start", "bad"),
                 Edge("wait", "start", "wait"),
                 Edge("tail", "wait", "exit"),
+                Edge("blocked", "bad", "blocked", fail_route if edge_failure else None),
             ),
             failure_policy=policy,
         ),
@@ -645,6 +681,7 @@ async def test_failure_policy_keeps_only_legal_suspended_work(
         released.set()
         result = await drive
     assert [error.message for error in result.errors] == ["failed branch"]
+    assert result.errors[0].edge_id == ("blocked" if edge_failure else None)
     if policy == "fail_fast":
         assert result.state.status == "failed" and result.state.suspensions == {}
         assert bound == routed == []

@@ -318,7 +318,7 @@ class _LoopPlanner:
                 return
         if (
             edits is not None
-            or self.state.failed_loop_roots
+            or self.state.failed_loop_routes
             or self.state.failed_scopes
         ) and self._is_failed(target):
             return
@@ -343,7 +343,7 @@ class _LoopPlanner:
 
     def _is_failed(self, key: OccurrenceKey) -> bool:
         if (self.failure is not None and key in self.failure.nodes) or (
-            not key[1] and key[0] in self.state.failed_loop_roots
+            key in self.state.failed_loop_routes
         ):
             return True
         known = self.state.occurrences.get(key)

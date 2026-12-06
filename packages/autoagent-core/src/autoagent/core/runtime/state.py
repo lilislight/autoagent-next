@@ -108,7 +108,7 @@ class RuntimeState:
         self.retry_order = 0
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
         self.completed_root_nodes: set[str] = set()
-        self.failed_loop_roots: set[str] = set()
+        self.failed_loop_routes: set[OccurrenceKey] = set()
         self.resolutions: dict[ResolutionKey, EdgeResolution] = {}
         self.dag_inputs: Counter[str] = Counter()
         self.dag_failed_inputs: dict[str, int] = {}
@@ -146,13 +146,12 @@ class RuntimeState:
             self._release(activation)
         occurrence.activations = ()
 
-    def complete(
+    def settle_completed_route(
         self,
         occurrence: Occurrence,
         output: Any,
         delta: SchedulerDelta | None,
     ) -> None:
-        occurrence.status = "completed"
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
@@ -172,15 +171,20 @@ class RuntimeState:
         if is_exit:
             self.observation.publish()
 
-    def fail(self, occurrence: Occurrence, delta: SchedulerDelta | None) -> None:
-        self.consume_inputs(occurrence)
-        occurrence.status = "failed"
+    def settle_failed_route(
+        self, occurrence: Occurrence, delta: SchedulerDelta | None
+    ) -> None:
+        key = occurrence.id
         self._leave_scope(occurrence.scope)
         if delta is None:
-            del self.occurrences[occurrence.id]
+            del self.occurrences[key]
         else:
+            if occurrence.scope and occurrence.status == "completed":
+                # Late resolutions must ignore the failed route while the
+                # completed Node remains in its open Scope.
+                self.failed_loop_routes.add(key)
             self.apply(delta)
-            self._retire_failed_root(occurrence.id)
+            self._retire_failed_root(key)
 
     def cancel(self, occurrence: Occurrence) -> None:
         self.consume_inputs(occurrence)
@@ -229,7 +233,7 @@ class RuntimeState:
         self.discard_dependencies()
         self.occurrences.clear()
         self.completed_root_nodes.clear()
-        self.failed_loop_roots.clear()
+        self.failed_loop_routes.clear()
         self.by_scope.clear()
         self.active_by_scope.clear()
         self.activated_scopes.clear()
@@ -257,11 +261,10 @@ class RuntimeState:
                 del self.active_by_scope[parent]
 
     def _retire_failed_root(self, key: OccurrenceKey) -> None:
-        node_id, scope = key
-        if not scope:
+        if not key[1]:
             del self.occurrences[key]
             if self.uses_loops:
-                self.failed_loop_roots.add(node_id)
+                self.failed_loop_routes.add(key)
 
     def apply(self, delta: SchedulerDelta) -> None:
         # Resolutions transfer ownership to ready occurrences before releasing
@@ -350,6 +353,7 @@ class RuntimeState:
         self.failed_scopes.discard(scope)
         for key in self.by_scope.pop(scope, ()):
             occurrence = self.occurrences.pop(key)
+            self.failed_loop_routes.discard(key)
             for activation in occurrence.activations:
                 self._release(activation)
             for length in range(1, len(occurrence.scope) + 1):

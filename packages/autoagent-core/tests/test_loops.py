@@ -21,6 +21,7 @@ from autoagent.core import (
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
+    WorkflowIR,
 )
 from autoagent.core.runtime import runtime as runtime_module
 from autoagent.core.runtime.state import RuntimeState
@@ -160,7 +161,9 @@ async def test_failed_loop_finishes_independent_work_and_stops_at_its_boundary()
     ]
 
 
+@pytest.mark.parametrize("edge_failure", [False, True])
 async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_join(
+    edge_failure: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     observed = []
@@ -172,9 +175,24 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
             observed.append(self)
 
     monkeypatch.setattr(runtime_module, "RuntimeState", ObservedState)
+    check_quiescence = runtime_module.check_quiescence
+
+    def check_closed(ir: WorkflowIR, state: RuntimeState) -> None:
+        assert not state.active_by_scope and not state.by_scope
+        assert not state.activated_scopes and not state.failed_scopes
+        assert not state.boundaries and not state.resolutions
+        assert not state.outputs and not state.consumers
+        assert all(not scope for _, scope in state.failed_loop_routes)
+        check_quiescence(ir, state)
+
+    monkeypatch.setattr(runtime_module, "check_quiescence", check_closed)
 
     def fail(value: int) -> int:
         raise ValueError("inner loop failed")
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        fail(ctx.output)
+        return False
 
     def join(ctx: InputMappingContext) -> int:
         seen.append("join")
@@ -189,7 +207,7 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
         "nested-failure",
         (
             *(Node(name, op) for name in ("start", "outer", "inner", "outside")),
-            Node("work", Operator("work", fail)),
+            Node("work", op if edge_failure else Operator("work", fail)),
             Node("latch", Operator("latch", latch)),
             Node("join", op, input_mapping=join),
         ),
@@ -199,7 +217,7 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
             Edge("open-inner", "outer", "inner"),
             Edge("work", "inner", "work"),
             Edge("inner-back", "work", "inner", route),
-            Edge("latch", "work", "latch", reject),
+            Edge("latch", "work", "latch", fail_route if edge_failure else reject),
             Edge("direct", "work", "join", reject),
             Edge("outer-back", "latch", "outer", route),
             Edge("loop-exit", "latch", "join", reject),
@@ -210,15 +228,19 @@ async def test_failed_nested_loop_releases_scopes_after_propagating_to_outer_joi
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
     assert result.state.status == "failed"
-    assert (result.errors[0].node_id, result.errors[0].message) == (
+    [error] = result.errors
+    assert (error.node_id, error.message) == (
         "work",
         "inner loop failed",
     )
+    assert error.edge_id == ("latch" if edge_failure else None)
+    assert error.scope == (("outer-back", 1), ("inner-back", 1))
     assert seen == []
     state = observed[0]
     assert not state.active_by_scope
     assert not state.activated_scopes
     assert not state.failed_scopes
+    assert not state.failed_loop_routes
     assert not state.by_scope
     assert not state.boundaries
     assert not state.resolutions
@@ -276,13 +298,19 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
 
 
 @pytest.mark.parametrize("fail_at_header", [False, True])
+@pytest.mark.parametrize("edge_failure", [False, True])
 async def test_shared_header_failure_settles_all_external_join_inputs(
     fail_at_header: bool,
+    edge_failure: bool,
 ) -> None:
     seen = []
 
     def fail(value: int) -> int:
         raise ValueError("shared loop failure")
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        fail(ctx.output)
+        return False
 
     def sibling(value: int) -> int:
         seen.append("sibling")
@@ -297,8 +325,13 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
         "shared-header-failure",
         (
             Node("s", op),
-            Node("header", Operator("header", fail if fail_at_header else identity)),
-            Node("first", Operator("fail", fail)),
+            Node(
+                "header",
+                Operator(
+                    "header", fail if fail_at_header and not edge_failure else identity
+                ),
+            ),
+            Node("first", op if edge_failure else Operator("fail", fail)),
             Node("second", Operator("sibling", sibling)),
             Node("join", op, input_mapping=join),
         ),
@@ -306,10 +339,15 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
             Edge("start", "s", "header"),
             Edge("input", "s", "join"),
             Edge("first", "header", "first", route),
-            Edge("second", "header", "second", reject),
+            Edge(
+                "second",
+                "header",
+                "second",
+                fail_route if edge_failure and fail_at_header else reject,
+            ),
             Edge("first-back", "first", "header", route),
             Edge("second-back", "second", "header", route),
-            Edge("first-exit", "first", "join", reject),
+            Edge("first-exit", "first", "join", fail_route if edge_failure else reject),
             Edge("second-exit", "second", "join", reject),
         ),
         failure_policy="continue_running_branch",
@@ -317,8 +355,12 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
     async with asyncio.timeout(2):
         result = await Invocation(workflow, input=0).run()
     assert result.state.status == "failed"
-    assert result.errors[0].node_id == ("header" if fail_at_header else "first")
-    assert result.errors[0].message == "shared loop failure"
+    [error] = result.errors
+    assert error.node_id == ("header" if fail_at_header else "first")
+    assert error.message == "shared loop failure"
+    assert error.edge_id == (
+        ("second" if fail_at_header else "first-exit") if edge_failure else None
+    )
     assert seen == []
 
 
@@ -940,6 +982,7 @@ async def test_loop_control_error_terminates_independent_work_under_all_policies
 ) -> None:
     entered, published, cleaned = (asyncio.Event() for _ in range(3))
     rerouted = []
+    completed = []
 
     async def healthy(value: int) -> int:
         entered.set()
@@ -958,6 +1001,13 @@ async def test_loop_control_error_terminates_independent_work_under_all_policies
         await published.wait()
         return value
 
+    def remember_head(ctx: OutputBindingContext) -> None:
+        completed.extend(
+            occurrence
+            for occurrence in state.occurrences.values()
+            if occurrence.node_id == "head"
+        )
+
     def tail(value: int) -> int:
         rerouted.append(value)
         return value
@@ -970,7 +1020,7 @@ async def test_loop_control_error_terminates_independent_work_under_all_policies
             Node("exit", op, output_binding=publish),
             Node("healthy", Operator("healthy", healthy)),
             Node("tail", Operator("tail", tail)),
-            Node("head", Operator("head", head)),
+            Node("head", Operator("head", head), output_binding=remember_head),
             Node("loop-exit", op),
         ),
         (
@@ -983,14 +1033,19 @@ async def test_loop_control_error_terminates_independent_work_under_all_policies
         ),
         failure_policy=policy,
     )
+    invocation = Invocation(workflow, input=5)
+    state = invocation._state
     async with asyncio.timeout(2):
-        result = await Invocation(workflow, input=5).run()
+        result = await invocation.run()
     assert (result.state.status, result.outputs) == ("failed", {"exit": 5})
     assert [(error.type, error.phase, error.code) for error in result.errors] == [
         ("LoopControlError", "scheduler", code)
     ]
     assert cleaned.is_set()
     assert rerouted == []
+    assert result.errors[0].edge_id is None
+    [source] = completed
+    assert source.status == "completed"
 
 
 async def test_parallel_loop_branches_cannot_both_continue_and_exit() -> None:
@@ -1401,7 +1456,10 @@ def test_closed_loop_iterations_release_scheduling_state() -> None:
         elif occurrence.node_id == "step":
             value += 1
             choices = {"repeat" if value < 10_000 else "exit"}
-        state.complete(occurrence, value, loop.complete(ir, state, key, choices))
+        occurrence.status = "completed"
+        state.settle_completed_route(
+            occurrence, value, loop.complete(ir, state, key, choices)
+        )
         assert len(state.occurrences) <= 2
         assert len(state.resolutions) <= 1
         assert len(state.boundaries) <= 1
@@ -1444,7 +1502,10 @@ def test_completed_root_occurrences_are_released_around_a_loop() -> None:
             choices = {"back" if value < 3 else "next-h"}
         else:
             choices = {edge.id for edge in ir.outgoing(occurrence.node_id)}
-        state.complete(occurrence, value, loop.complete(ir, state, key, choices))
+        occurrence.status = "completed"
+        state.settle_completed_route(
+            occurrence, value, loop.complete(ir, state, key, choices)
+        )
         if not occurrence.scope:
             assert key not in state.occurrences
     assert state.observation.outputs == {"end": 3}
@@ -1551,17 +1612,25 @@ async def test_suspended_loop_body_can_resolve_join_after_multiple_iterations(
     assert result.outputs == {"join": 6} and visits == [1, 3]
 
 
-async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration() -> (
-    None
-):
+@pytest.mark.parametrize("edge_failure", [False, True])
+async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration(
+    edge_failure: bool,
+) -> None:
+    resumed = []
+
     def suspend(value: int) -> Suspension:
         return RuntimeAPI.current().suspend(request=value, output=value)
 
     def route_again(value: int, response: int) -> int:
+        resumed.append(value + response)
         return value + response
 
     def fail(value: int) -> int:
         raise ValueError("loop body failed")
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        fail(ctx.output)
+        return False
 
     def join() -> int:
         pytest.fail("The failed branch must prevent the join from executing.")
@@ -1575,7 +1644,7 @@ async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration(
                 Node("start", echo),
                 Node("header", echo),
                 Node("peer", op),
-                Node("bad", Operator("bad", fail)),
+                Node("bad", echo if edge_failure else Operator("bad", fail)),
                 Node("join", Operator("join", join)),
                 Node("exit", echo),
             ),
@@ -1584,7 +1653,7 @@ async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration(
                 Edge("peer", "header", "peer"),
                 Edge("bad", "header", "bad"),
                 Edge("after-peer", "peer", "join"),
-                Edge("after-bad", "bad", "join"),
+                Edge("after-bad", "bad", "join", fail_route if edge_failure else None),
                 Edge("retry", "join", "header", route),
                 Edge("leave", "join", "exit", reject),
             ),
@@ -1592,14 +1661,24 @@ async def test_suspended_branch_inside_failed_loop_can_finish_current_iteration(
         ),
         input=1,
     )
+    state = inv._state
     pending = await inv.run()
     assert pending.state.status == "suspended"
     assert [(error.node_id, error.message) for error in pending.errors] == [
         ("bad", "loop body failed"),
     ]
+    [scope] = state.active_by_scope
+    assert state.active_by_scope[scope] == 1
+    assert scope in state.failed_scopes
+    bad = state.occurrences["bad", scope]
+    assert bad.status == ("completed" if edge_failure else "failed")
+    assert pending.errors[0].edge_id == ("after-bad" if edge_failure else None)
+    assert pending.errors[0].scope == (("retry", 1),)
     finished = await inv.resume({next(iter(pending.state.suspensions)): 3})
     assert finished.state.status == "failed" and finished.errors == pending.errors
     assert finished.state.suspensions == {} and finished.outputs == {}
+    assert resumed == [4]
+    assert not state.failed_loop_routes and not state.active_by_scope
 
 
 async def test_inner_suspension_preserves_self_and_outer_back_edges() -> None:

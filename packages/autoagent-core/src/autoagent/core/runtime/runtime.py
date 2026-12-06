@@ -42,7 +42,7 @@ from ..values import (
     freeze,
     prepare_context,
 )
-from ..workflow import ConditionContext, OutputBindingContext, Workflow
+from ..workflow import ConditionContext, OutputBinding, OutputBindingContext, Workflow
 from .result import (
     InvocationResult,
     InvocationState,
@@ -704,27 +704,31 @@ def _complete_node(
     output: Any,
     execution: NodeExecution,
 ) -> None:
-    continue_branch = ir.failure_policy == "continue_running_branch"
     try:
         if node.definition.map is not None:
             output = finish_map(
                 node, execution.inputs, execution.outputs, execution.context
             )
-        selected = _finalize(
-            node,
-            output,
-            ir,
-            state,
-            route=not state.observation.errors or continue_branch,
-        )
+        if (binding := node.definition.output_binding) is not None:
+            _commit_binding(binding, output, state)
     except ExecutionFailure as exc:
         _node_failed(ir, state, key, exc)
         return
-    scheduler = loop if state.uses_loops else dag
-    delta = (
-        scheduler.complete(ir, state, key, selected) if selected is not None else None
-    )
-    state.complete(state.occurrences[key], output, delta)
+
+    occurrence = state.occurrences[key]
+    # The Node has completed. Its Scope stays active until the routing delta
+    # is planned and committed, so the planner can project this departure.
+    occurrence.status = "completed"
+    delta = None
+    if not state.observation.errors or ir.failure_policy == "continue_running_branch":
+        try:
+            selected = _select_edges(ir, state, node.id, output)
+        except ExecutionFailure as exc:
+            _fail_route(ir, state, occurrence, _failure_info(exc, key))
+            return
+        scheduler = loop if state.uses_loops else dag
+        delta = scheduler.complete(ir, state, key, selected)
+    state.settle_completed_route(occurrence, output, delta)
 
 
 def _node_failed(
@@ -733,14 +737,27 @@ def _node_failed(
     key: OccurrenceKey,
     error: ExecutionFailure,
 ) -> None:
+    occurrence = state.occurrences[key]
+    state.consume_inputs(occurrence)
+    occurrence.status = "failed"
+    _fail_route(workflow, state, occurrence, _failure_info(error, key))
+
+
+def _fail_route(
+    workflow: WorkflowIR,
+    state: RuntimeState,
+    occurrence: Occurrence,
+    error: ErrorInfo,
+) -> None:
     errors = state.observation.errors
     first_failure = not errors
-    errors.append(_failure_info(error, key))
+    errors.append(error)
     if workflow.failure_policy == "continue_running_branch":
         scheduler = loop if state.uses_loops else dag
-        state.fail(state.occurrences[key], scheduler.fail(workflow, state, key))
+        delta = scheduler.fail(workflow, state, occurrence.id)
+        state.settle_failed_route(occurrence, delta)
     else:
-        state.fail(state.occurrences[key], None)
+        state.settle_failed_route(occurrence, None)
         if first_failure:
             state.stop_scheduling()
     state.observation.publish()
@@ -804,41 +821,34 @@ def _prepare_node(
     return prepared, execution_context
 
 
-def _finalize(
-    node: NodeIR,
-    output: Any,
-    workflow: WorkflowIR,
-    state: RuntimeState,
-    *,
-    route: bool,
-) -> set[str] | None:
-    if (binding := node.definition.output_binding) is not None:
-        edit = edit_context(state.context)
-        try:
-            result = call_hook(binding, OutputBindingContext(edit, output))
-            if result is not None:
-                raise ContractError("OutputBinding must return None.")
-            state.context = commit_context(edit)
-        except Exception as exc:
-            raise ExecutionFailure("output_binding", exc) from exc
+def _commit_binding(binding: OutputBinding, output: Any, state: RuntimeState) -> None:
+    edit = edit_context(state.context)
+    try:
+        result = call_hook(binding, OutputBindingContext(edit, output))
+        if result is not None:
+            raise ContractError("OutputBinding must return None.")
+        state.context = commit_context(edit)
+    except Exception as exc:
+        raise ExecutionFailure("output_binding", exc) from exc
 
-    if not route:
-        return None
 
+def _select_edges(
+    workflow: WorkflowIR, state: RuntimeState, node_id: str, output: Any
+) -> set[str]:
     selected = set()
     ctx = None
-    for edge in workflow.outgoing(node.id):
+    for edge in workflow.outgoing(node_id):
         if edge.condition is None:
             selected.add(edge.id)
             continue
         if ctx is None:
-            ctx = ConditionContext(state.context, node.id, output)
+            ctx = ConditionContext(state.context, node_id, output)
         try:
             decision = call_hook(edge.condition, ctx)
             if type(decision) is not bool:
                 raise ContractError("Condition must return bool.")
         except Exception as exc:
-            raise ExecutionFailure("condition", exc) from exc
+            raise ExecutionFailure("condition", exc, edge_id=edge.id) from exc
         if decision:
             selected.add(edge.id)
     return selected
@@ -867,6 +877,7 @@ def _failure_info(exc: Exception, key: OccurrenceKey | None) -> ErrorInfo:
             exc.unit_index,
             exc.error_code,
             location,
+            edge_id=exc.edge_id,
         )
     return ErrorInfo(
         type(exc).__name__,

@@ -7,7 +7,9 @@ from contextlib import aclosing
 import pytest
 
 from autoagent.core import (
+    ConditionContext,
     Edge,
+    FailurePolicy,
     Invocation,
     InvocationControlError,
     InvocationResult,
@@ -231,9 +233,21 @@ async def test_watch_can_respond_to_map_unit_while_its_peer_runs(eager: bool) ->
     assert consumed == [1]
 
 
-@pytest.mark.parametrize("stop", ["run", "cancel", "fail-fast"])
+@pytest.mark.parametrize(
+    ("stop", "edge_policy"),
+    [
+        ("run", None),
+        ("cancel", None),
+        ("fail-fast", None),
+        ("fail-fast", "fail_fast"),
+        ("run", "continue_running_node"),
+        ("run", "continue_running_branch"),
+        ("cancel", "continue_running_branch"),
+    ],
+)
 async def test_respond_while_pausing_stages_work_without_admitting_it(
     stop: str,
+    edge_policy: FailurePolicy | None,
 ) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
     consumed = []
@@ -241,26 +255,31 @@ async def test_respond_while_pausing_stages_work_without_admitting_it(
     async def hold(value: int) -> int:
         entered.set()
         await release.wait()
-        if stop == "fail-fast":
+        if stop == "fail-fast" and edge_policy is None:
             raise ValueError("peer failed while pausing")
         return value
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        raise ValueError("peer failed while pausing")
 
     def complete(value: int, response: int) -> int:
         consumed.append(value)
         return finish(value, response)
 
-    invocation = Invocation(
-        Workflow(
-            "pausing",
-            (
-                Node("start", Operator("identity", identity)),
-                Node("hold", Operator("hold", hold)),
-                Node("reply", Operator("ask", ask, continuations={"finish": complete})),
-            ),
-            (Edge("hold", "start", "hold"), Edge("reply", "start", "reply")),
-        ),
-        input=9,
+    op = Operator("identity", identity)
+    nodes = (
+        Node("start", op),
+        Node("hold", Operator("hold", hold)),
+        Node("reply", Operator("ask", ask, continuations={"finish": complete})),
     )
+    edges = (Edge("hold", "start", "hold"), Edge("reply", "start", "reply"))
+    if edge_policy is not None:
+        nodes = (*nodes, Node("blocked", op))
+        edges = (*edges, Edge("after-hold", "hold", "blocked", fail_route))
+    workflow = Workflow(
+        "pausing", nodes, edges, failure_policy=edge_policy or "fail_fast"
+    )
+    invocation = Invocation(workflow, input=9)
     async with (
         asyncio.timeout(2),
         aclosing(invocation.watch()) as watch,
@@ -282,6 +301,10 @@ async def test_respond_while_pausing_stages_work_without_admitting_it(
         release.set()
         boundary = await pause
         assert await drive is boundary
+        if edge_policy is not None:
+            [error] = boundary.errors
+            assert (error.phase, error.edge_id) == ("condition", "after-hold")
+        outputs = {} if edge_policy is not None else {"hold": 9}
         if stop == "fail-fast":
             assert await anext(watch) is boundary and boundary.state.status == "failed"
             assert [error.message for error in boundary.errors] == [
@@ -290,16 +313,19 @@ async def test_respond_while_pausing_stages_work_without_admitting_it(
             assert not boundary.state.suspensions and consumed == []
             return
         assert boundary.state.status == "paused"
-        assert boundary.outputs == {"hold": 9}
+        assert boundary.outputs == outputs
         assert (await anext(watch)).state.status == "paused"
         if stop == "cancel":
             final = await invocation.cancel()
-            assert final.outputs == {"hold": 9} and consumed == []
+            assert final.state.status == "cancelled"
+            assert final.outputs == outputs and consumed == []
         else:
             final = await invocation.run()
-            assert final.outputs == {"hold": 9, "reply": 10} and consumed == [9]
+            assert final.state.status == ("failed" if edge_policy else "completed")
+            assert final.outputs == {**outputs, "reply": 10} and consumed == [9]
         assert await anext(watch) is final
-        assert boundary.state.status == "paused" and boundary.outputs == {"hold": 9}
+        assert final.errors == boundary.errors
+        assert boundary.state.status == "paused" and boundary.outputs == outputs
 
 
 async def test_watch_sees_cancellation_invalidate_requests_before_cleanup_ends() -> (
@@ -392,11 +418,19 @@ async def test_watch_sees_map_failure_invalidate_requests_during_worker_cleanup(
         assert [error.message for error in final.errors] == ["map unit failed"]
 
 
-async def test_watch_notifies_of_confirmed_error_and_exit_while_running() -> None:
+@pytest.mark.parametrize("edge_failure", [False, True])
+async def test_watch_notifies_of_confirmed_error_and_exit_while_running(
+    edge_failure: bool,
+) -> None:
     entered, fail, publish, finish_hold = (asyncio.Event() for _ in range(4))
 
     async def broken(value: int) -> int:
         await fail.wait()
+        if edge_failure:
+            return value
+        raise ValueError("confirmed")
+
+    def fail_route(ctx: ConditionContext) -> bool:
         raise ValueError("confirmed")
 
     async def output(value: int) -> int:
@@ -416,11 +450,18 @@ async def test_watch_notifies_of_confirmed_error_and_exit_while_running() -> Non
                 Node("broken", Operator("broken", broken)),
                 Node("output", Operator("output", output)),
                 Node("hold", Operator("hold", hold)),
+                Node("blocked", Operator("identity", identity)),
             ),
             (
                 Edge("broken", "start", "broken"),
                 Edge("output", "start", "output"),
                 Edge("hold", "start", "hold"),
+                Edge(
+                    "after-broken",
+                    "broken",
+                    "blocked",
+                    fail_route if edge_failure else None,
+                ),
             ),
             failure_policy="continue_running_branch",
         ),
@@ -438,6 +479,7 @@ async def test_watch_notifies_of_confirmed_error_and_exit_while_running() -> Non
         failed = await anext(watch)
         assert failed.state.status == "running" and failed.outputs == {}
         assert [error.message for error in failed.errors] == ["confirmed"]
+        assert failed.errors[0].edge_id == ("after-broken" if edge_failure else None)
         publish.set()
         partial = await anext(watch)
         assert partial.state.status == "running" and partial.outputs == {"output": 3}

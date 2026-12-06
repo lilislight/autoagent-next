@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
+    ConditionContext,
     Edge,
     InputMappingContext,
     Invocation,
@@ -86,11 +87,13 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
         await asyncio.gather(task, return_exceptions=True)
 
 
-async def test_failed_join_releases_buffered_payload_before_the_last_input_arrives() -> (
-    None
-):
+@pytest.mark.parametrize("edge_failure", [False, True])
+async def test_failed_join_releases_buffered_payload_before_the_last_input_arrives(
+    edge_failure: bool,
+) -> None:
     published = asyncio.Event()
     refs = []
+    failed_source_refs = []
     visited = []
 
     def identity(value: int) -> int:
@@ -103,14 +106,22 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
         refs.append(weakref.ref(ctx.output))
         published.set()
 
-    async def fail(value: int) -> int:
+    async def fail(value: int) -> dict[str, str]:
         await published.wait()
         assert refs[0]() is not None
+        if edge_failure:
+            return {"payload": "y" * 2_000_000}
+        raise ValueError("dependency failed")
+
+    def fail_route(ctx: ConditionContext) -> bool:
+        failed_source_refs.append(weakref.ref(ctx.output))
         raise ValueError("dependency failed")
 
     async def arrive_late(value: int) -> int:
         await published.wait()
-        while refs[0]() is not None:
+        while refs[0]() is not None or any(
+            ref() is not None for ref in failed_source_refs
+        ):
             await asyncio.sleep(0)
         visited.append("late")
         return value
@@ -134,7 +145,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
             Edge("fail", "start", "bad"),
             Edge("late", "start", "late"),
             Edge("payload", "produce", "join"),
-            Edge("failed", "bad", "join"),
+            Edge("failed", "bad", "join", fail_route if edge_failure else None),
             Edge("last", "late", "join"),
         ),
         failure_policy="continue_running_branch",
@@ -148,6 +159,10 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     )
     assert visited == ["late"]
     assert refs[0]() is None
+    if edge_failure:
+        assert result.errors[0].edge_id == "failed"
+        [source] = failed_source_refs
+        assert source() is None
 
 
 async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() -> None:
