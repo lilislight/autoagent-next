@@ -719,16 +719,10 @@ def _complete_node(
     # The Node has completed. Its Scope stays active until the routing delta
     # is planned and committed, so the planner can project this departure.
     occurrence.status = "completed"
-    delta = None
-    if not state.observation.errors or ir.failure_policy == "continue_running_branch":
-        try:
-            selected = _select_edges(ir, state, node.id, output)
-        except ExecutionFailure as exc:
-            _fail_route(ir, state, occurrence, _failure_info(exc, key))
-            return
-        scheduler = loop if state.uses_loops else dag
-        delta = scheduler.complete(ir, state, key, selected)
-    state.settle_completed_route(occurrence, output, delta)
+    if state.observation.errors and ir.failure_policy != "continue_running_branch":
+        state.settle_completed_route(occurrence, output, None)
+        return
+    _settle_outgoing(ir, state, key, occurrence, output)
 
 
 def _node_failed(
@@ -832,11 +826,17 @@ def _commit_binding(binding: OutputBinding, output: Any, state: RuntimeState) ->
         raise ExecutionFailure("output_binding", exc) from exc
 
 
-def _select_edges(
-    workflow: WorkflowIR, state: RuntimeState, node_id: str, output: Any
-) -> set[str]:
+def _settle_outgoing(
+    workflow: WorkflowIR,
+    state: RuntimeState,
+    key: OccurrenceKey,
+    occurrence: Occurrence,
+    output: Any,
+) -> None:
     selected = set()
+    failed = None
     ctx = None
+    node_id = occurrence.node_id
     for edge in workflow.outgoing(node_id):
         if edge.condition is None:
             selected.add(edge.id)
@@ -847,11 +847,28 @@ def _select_edges(
             decision = call_hook(edge.condition, ctx)
             if type(decision) is not bool:
                 raise ContractError("Condition must return bool.")
-        except Exception as exc:
-            raise ExecutionFailure("condition", exc, edge_id=edge.id) from exc
-        if decision:
-            selected.add(edge.id)
-    return selected
+        except Exception as exc:  # noqa: BLE001 - Condition is user code.
+            error = _failure_info(
+                ExecutionFailure("condition", exc, edge_id=edge.id), key
+            )
+            if workflow.failure_policy != "continue_running_branch":
+                _fail_route(workflow, state, occurrence, error)
+                return
+            state.observation.errors.append(error)
+            if failed is None:
+                failed = set()
+            failed.add(edge.id)
+        else:
+            if decision:
+                selected.add(edge.id)
+    scheduler = loop if state.uses_loops else dag
+    if failed is None:
+        delta = scheduler.complete(workflow, state, key, selected)
+    else:
+        delta = scheduler.complete(workflow, state, key, selected, failed)
+    state.settle_completed_route(occurrence, output, delta)
+    if failed is not None:
+        state.observation.publish()
 
 
 def _failure_info(exc: Exception, key: OccurrenceKey | None) -> ErrorInfo:

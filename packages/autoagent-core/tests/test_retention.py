@@ -126,6 +126,11 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
         visited.append("late")
         return value
 
+    def project(ctx: InputMappingContext) -> int:
+        payload = ctx.incoming["survives"]
+        assert payload is failed_source_refs[0]()
+        return len(payload["payload"])
+
     def mapping(ctx: InputMappingContext) -> int:
         visited.append("join")
         return 0
@@ -139,6 +144,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
             Node("bad", Operator("fail", fail)),
             Node("late", Operator("late", arrive_late)),
             Node("join", op, input_mapping=mapping),
+            *((Node("survives", op, input_mapping=project),) if edge_failure else ()),
         ),
         (
             Edge("produce", "start", "produce"),
@@ -147,6 +153,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
             Edge("payload", "produce", "join"),
             Edge("failed", "bad", "join", fail_route if edge_failure else None),
             Edge("last", "late", "join"),
+            *((Edge("survives", "bad", "survives"),) if edge_failure else ()),
         ),
         failure_policy="continue_running_branch",
     )
@@ -159,6 +166,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     )
     assert visited == ["late"]
     assert refs[0]() is None
+    assert result.outputs == ({"survives": 2_000_000} if edge_failure else {})
     if edge_failure:
         assert result.errors[0].edge_id == "failed"
         [source] = failed_source_refs
