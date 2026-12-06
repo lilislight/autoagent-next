@@ -297,19 +297,21 @@ async def test_failed_loop_entry_discards_a_late_input_from_a_surviving_branch()
 
 
 @pytest.mark.parametrize(
-    ("fail_at_header", "edge_failure", "direct"),
+    ("fail_at_header", "edge_failure", "direct", "exit_at_header"),
     [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
-        (True, True, True),
+        (False, False, False, False),
+        (True, False, False, False),
+        (False, True, False, False),
+        (True, True, False, False),
+        (True, True, False, True),
+        (True, True, True, False),
     ],
 )
 async def test_shared_header_failure_settles_all_external_join_inputs(
     fail_at_header: bool,
     edge_failure: bool,
     direct: bool,
+    exit_at_header: bool,
 ) -> None:
     seen = []
     independent_first = edge_failure and fail_at_header and not direct
@@ -363,7 +365,7 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
         (
             Edge("start", "s", "header"),
             Edge("input", "s", "join"),
-            Edge("first", "header", "first", reject if direct else route),
+            Edge("first", "header", "first", reject if direct else again),
             Edge(
                 "second",
                 "header",
@@ -371,7 +373,10 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
                 second_route if independent_first or direct else reject,
             ),
             Edge(
-                "first-back", "first", "header", again if independent_first else route
+                "first-back",
+                "first",
+                "header",
+                again if independent_first and not exit_at_header else route,
             ),
             Edge("second-back", "second", "header", route),
             Edge(
@@ -382,7 +387,14 @@ async def test_shared_header_failure_settles_all_external_join_inputs(
             ),
             Edge("second-exit", "second", "join", reject),
             *(
-                (Edge("healthy", "first", "healthy", done),)
+                (
+                    Edge(
+                        "healthy",
+                        "header" if exit_at_header else "first",
+                        "healthy",
+                        done,
+                    ),
+                )
                 if independent_first
                 else ()
             ),
@@ -1133,9 +1145,15 @@ async def test_parallel_loop_branches_cannot_both_continue_and_exit() -> None:
     assert result.errors[0].code == "LOOP_BACK_EXIT_CONFLICT"
 
 
-async def test_nested_loop_rejects_exits_that_close_different_scope_sets() -> None:
+@pytest.mark.parametrize("edge_failure", [False, True])
+async def test_nested_loop_rejects_exits_that_close_different_scope_sets(
+    edge_failure: bool,
+) -> None:
     def mapped(ctx: InputMappingContext) -> int:
         return next(iter(ctx.incoming.values()))
+
+    def fail_exit(ctx: ConditionContext) -> bool:
+        raise ValueError("additional nested exit failed")
 
     noop = Operator("identity", identity)
     workflow = Workflow(
@@ -1146,6 +1164,7 @@ async def test_nested_loop_rejects_exits_that_close_different_scope_sets() -> No
                 for name in ("start", "outer", "inner", "left", "right", "latch", "end")
             ),
             Node("inner-latch", noop, input_mapping=mapped),
+            *((Node("broken-exit", noop),) if edge_failure else ()),
         ),
         (
             Edge("enter", "start", "outer"),
@@ -1158,12 +1177,21 @@ async def test_nested_loop_rejects_exits_that_close_different_scope_sets() -> No
             Edge("to-outer", "left", "latch", route),
             Edge("to-end", "right", "end", route),
             Edge("outer-back", "latch", "outer"),
+            *(
+                (Edge("broken", "right", "broken-exit", fail_exit),)
+                if edge_failure
+                else ()
+            ),
         ),
+        failure_policy="continue_running_branch" if edge_failure else "fail_fast",
     )
     result = await Invocation(workflow, input=1).run()
     assert result.state.status == "failed"
-    assert result.errors[0].code == "LOOP_CONTROL_CONFLICT"
-    assert "different scopes" in result.errors[0].message
+    assert [error.edge_id for error in result.errors] == (
+        ["broken", None] if edge_failure else [None]
+    )
+    assert result.errors[-1].code == "LOOP_CONTROL_CONFLICT"
+    assert "different scopes" in result.errors[-1].message
 
 
 async def test_zero_argument_header_can_follow_a_control_back_edge() -> None:
@@ -1789,6 +1817,84 @@ async def test_failed_exit_allows_current_round_work_and_preserves_real_loop_err
     assert [(item.phase, item.edge_id, item.code) for item in scheduler_errors] == (
         [("scheduler", None, "LOOP_CONTROL_CONFLICT")] if conflict else []
     )
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+@pytest.mark.parametrize("failure_first", [False, True])
+async def test_failed_loop_preserves_confirmed_boundary_conflicts(
+    resumed: bool, failure_first: bool
+) -> None:
+    def ask() -> Suspension:
+        return RuntimeAPI.current().suspend(request=1, output=1)
+
+    def answer(value: int, response: int) -> int:
+        return value + response
+
+    def latch() -> int:
+        return 1
+
+    def fail_exit(ctx: ConditionContext) -> bool:
+        raise ValueError("additional exit failed")
+
+    source = "choose-exit" if resumed else "latch"
+    failed_edge = Edge("broken", source, "broken-exit", fail_exit)
+    nodes = (
+        *(
+            Node(name, Operator("identity", identity))
+            for name in (
+                "start",
+                "header",
+                "choose-exit",
+                "end",
+                "broken-exit",
+            )
+        ),
+        Node(
+            "latch",
+            Operator("ask", ask, continuations={"answer": answer})
+            if resumed
+            else Operator("latch", latch),
+        ),
+    )
+    edges = (
+        Edge("enter", "start", "header"),
+        Edge("choose", "header", "choose-exit"),
+        Edge("body", "header", "latch"),
+        Edge("selected-exit", "choose-exit", "end", route),
+        Edge("skip-latch", "choose-exit", "latch", reject),
+        Edge("back", "latch", "header", route),
+    )
+    edges = (failed_edge, *edges) if failure_first else (*edges, failed_edge)
+    workflow = Workflow(
+        "mixed-boundary-conflict",
+        nodes,
+        edges,
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=1)
+    state = invocation._state
+    async with asyncio.timeout(2):
+        result = await invocation.run()
+        if resumed:
+            assert result.state.status == "suspended"
+            assert [error.edge_id for error in result.errors] == ["broken"]
+            assert tuple(state.failed_scope_choices.values()) == ({"selected-exit"},)
+            assert not state.boundaries and not state.outputs and not state.consumers
+            [key] = result.state.suspensions
+            result = await invocation.resume({key: 7})
+    assert result.state.status == "failed" and result.outputs == {}
+    error, conflict = result.errors
+    assert (error.node_id, error.edge_id, error.phase) == (
+        source,
+        "broken",
+        "condition",
+    )
+    assert (conflict.phase, conflict.edge_id, conflict.code) == (
+        "scheduler",
+        None,
+        "LOOP_BACK_EXIT_CONFLICT",
+    )
+    assert not state.failed_scope_choices
 
 
 async def test_inner_suspension_preserves_self_and_outer_back_edges() -> None:

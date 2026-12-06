@@ -119,6 +119,7 @@ class RuntimeState:
         self.active_by_scope: Counter[ExecutionScope] = Counter()
         self.activated_scopes: set[ExecutionScope] = set()
         self.failed_scopes: set[ExecutionScope] = set()
+        self.failed_scope_choices: dict[ExecutionScope, frozenset[str]] | None = None
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_ids = frozenset(workflow.exit_node_ids)
@@ -233,6 +234,7 @@ class RuntimeState:
         self.active_by_scope.clear()
         self.activated_scopes.clear()
         self.failed_scopes.clear()
+        self.failed_scope_choices = None
         if had_suspensions:
             self.observation.publish()
 
@@ -278,6 +280,11 @@ class RuntimeState:
         failure = delta.failure
         if failure is not None:
             self.failed_scopes.update(failure.failed_scopes)
+            if failure.failed_scope_choices:
+                if self.failed_scope_choices is None:
+                    self.failed_scope_choices = dict(failure.failed_scope_choices)
+                else:
+                    self.failed_scope_choices.update(failure.failed_scope_choices)
             for key in failure.discarded_boundary_ids:
                 self._release(self.boundaries.pop(key).activation)
             for target, remaining in failure.dag_failed_inputs:
@@ -347,6 +354,10 @@ class RuntimeState:
     def _discard_scope(self, scope: ExecutionScope) -> None:
         self.activated_scopes.discard(scope)
         self.failed_scopes.discard(scope)
+        if self.failed_scope_choices:
+            self.failed_scope_choices.pop(scope, None)
+            if not self.failed_scope_choices:
+                self.failed_scope_choices = None
         for key in self.by_scope.pop(scope, ()):
             occurrence = self.occurrences.pop(key)
             for activation in occurrence.activations:

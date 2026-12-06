@@ -74,6 +74,7 @@ class FailureDelta:
     discarded_boundary_ids: tuple[BoundaryKey, ...] = ()
     dag_failed_inputs: tuple[tuple[str, int], ...] = ()
     loop_failed_entries: tuple[tuple[OccurrenceKey, frozenset[str]], ...] = ()
+    failed_scope_choices: tuple[tuple[ExecutionScope, frozenset[str]], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
