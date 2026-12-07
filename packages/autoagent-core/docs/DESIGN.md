@@ -4,13 +4,14 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。Phase 4.2 Runtime Event 继续设计讨论，具体事件契约与其他恢复契约尚待确认。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。Phase 4.2 Runtime Event 需求已确认、待实现；User Event 与 Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
 - [Phase 3.1 需求](requirements/PHASE3.1.md)、[综合审查](reviews/PHASE3.1-REVIEW.md)、[语义保护补充审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
 - [Phase 3.2 需求](requirements/PHASE3.2.md)：Invocation Interaction，补充 Respond 与 Watch，扩展 Run 准入。
 - [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
+- [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -331,7 +332,20 @@ InvocationResult
 - 通知可合并；不保证每次变化均单独交付，不保留历史队列、Delta、回放游标或独立快照。不得丢失查询与等待之间的唤醒；慢观察者再次迭代应能读到最新变化。一次逻辑提交允许同时影响多个公开字段。
 - 每个 watch() 独立；多个观察者可在同一执行 event loop 中并行等待。观察不绑定或夺取 drive 的所有权。paused/suspended（包括已接受全部 Response）仍可继续观察；终态返回最终 Result 后结束，已终态新订阅同样只返回最终 Result 后结束。
 - 停止、关闭或取消观察只清理自身等待资源，不改变 Invocation、其他观察者或已接受的控制；发布不执行外部 callback、不等待消费者、不增加强制执行让步或后台执行任务。通知实际交付受 asyncio 协作调度限制，不承诺抢占同步 Handler。没有观察者时不积累通知或历史。
-- Watch 独立于未来 Runtime Event/Trace/Recovery 和业务输出 Stream；不要求事件记录已启用，不承担历史数据传输或逐 Token 输出。内部唤醒机制和表示由实现决定，不新增公开通知类型、过滤参数或 Revision API。外部可以在 watch 消费过程中合法调用 Control API，但 watch 本身始终只读。
+- Watch 独立于 Runtime Event/Trace/Recovery 和业务输出 Stream；不要求事件记录已启用，不承担历史数据传输或逐 Token 输出。内部唤醒机制和表示由实现决定，不新增公开通知类型、过滤参数或 Revision API。外部可以在 watch 消费过程中合法调用 Control API，但 watch 本身始终只读。
+
+### 12.2 Runtime Event 与 Sink
+
+Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行。它与 Watch、User Event 和 Recovery 独立，不是 RuntimeState 的镜像或 State Operation。外部根据 Workflow 定义及日志投影 Graph/Trace，不要求记录每个内部状态。
+
+- Invocation 可选接收同步 RuntimeEventSink；Level 由 Sink 提供并在构造时确定。无 Sink 不采集；Basic 记录整体执行路径、关键错误及挂起/响应，Standard 增加实际 OperatorCall、自定义 Hook、内部时间，Full 在 Standard 基础上增加业务 Data。共享 Sink 合法，各 Invocation 独立序号与统计。
+- Event 公共结构为 invocation_id、sequence、event_type、timestamp、timing、payload、data。没有独立 Event ID 或 Call ID。Occurrence、Scope、Unit index、Attempt、Segment、Handler 标识实际工作；不单独记录 Unit/Attempt/Segment 生命周期。payload 是非业务语义，data 仅 Full，直接表示相应业务对象。OutputBound 仅记录实际提交的 Context 修改，不保存完整 Context。
+- 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。单调时钟记录实际时间，区分日志开销，不调整既有 Timeout/Retry 或使用虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
+- 记录 24 种 Event（Basic 17 种）。Invocation 独立生命周期事件；Node 仅实际开始、完成、失败、取消；不记录 Ready/Blocked/Skip、pausing/cancelling 或独立 Loop/Watch 生命周期。RoutingResolved 合并一次路由的真实判断及提交事实，EdgeFailed/SchedulerFailed 独立真实错误。OperatorCallSuspended 合并调用结束与登记，SuspensionResponded 对原子接受批次只记一次。自定义 Hook 单条结果；默认聚合和逐 Stream Chunk 不记录。
+- 在采集前判断 Level，每条 Event 生成后立即同步交付，无 Core 缓存、异步 worker、ACK 或 retry。普通 Sink 异常隔离并尽力独立报告，继续执行与后续交付；不将其归为业务失败。同步 Sink 可以阻塞真实执行。存储及缓冲由外部负责。
+- Event 内容隔离，允许共享安全不可变业务快照；Core 不强制序列化、不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
+
+完整清单、记录位置、字段和验收要求见 [Phase 4.2](requirements/PHASE4.2.md)。
 
 ## 13. 完整执行流程
 
@@ -347,7 +361,7 @@ InvocationResult
 ## 14. 后续设计边界（尚非当前契约）
 
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
-- Phase 4：Runtime Event、User Event、State Operation/Transition、时间信息、Checkpoint、Replay、Recovery、Fork、Load/Unload。需明确顺序、可恢复/可 Fork 边界、外部副作用、状态表示和版本兼容性；旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
+- Phase 4 后续：User Event、Recovery（包括 Checkpoint、Replay、Fork、Load/Unload）。可恢复状态表示、顺序、可恢复/可 Fork 边界、外部副作用及版本兼容性仍待设计。Runtime Event 已明确为独立日志，不要求 State Operation，也不是恢复的前置条件；旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

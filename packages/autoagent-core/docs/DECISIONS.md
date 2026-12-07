@@ -202,7 +202,7 @@
 
 ## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
 
-**状态：方向已确认；Phase 3.2 的交互范围由 DEC-019–021 确认，Phase 4、5 具体设计仍未确认。**
+**状态：方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，其余 Phase 4 与 Phase 5 具体设计仍待确认。**
 
 决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
 
@@ -259,3 +259,15 @@
 后果：保留既有三种 FailurePolicy 及 LoopControlError 终止行为，但按独立 Edge 失败应用策略。fail_fast/continue_running_node 在失败后停止剩余出边评估与新准入；continue_running_branch 继续评估其他出边，成功且依赖合法的同源分支继续，失败边按实际影响传播。原整组出边失败行为不再适用于 continue_running_branch。仍遵守 Join、Loop/Scope 及资源所有权规则，不要求逐边物理提交，不新增失败策略。实现不得依赖未来 Runtime Event 或 Recovery，不增加已完成工作历史驻存。
 
 依据：[Phase 4.1 需求](requirements/PHASE4.1.md)；负责人确认的 Node/Edge 结算分离设计。后续确认：多出边部分成功、部分失败时，后继激活应遵循 FailurePolicy，而不是统一否决所有出边；替代初版保留整组路由失败的约束。
+
+## DEC-023 — Runtime Event 是分级、即时交付的独立执行日志
+
+**状态：已确认（Phase 4.2，待实现）；收敛 DEC-018 的 Event 方向，补充 DEC-020/022。**
+
+决策：在直接执行 Core 上增加可选同步 RuntimeEventSink，Level 为 Basic/Standard/Full，不配置即关闭。Basic 覆盖 Graph 实际运行事实及必要等待；Standard 补充实际调用、Hook 和内部计时；Full 仅补充业务 Data。统一公共身份、timestamp、Timing、非业务 Payload 与直接业务 Data；不增加 Event UUID 或 Call ID。合并 Routing 的实际判断和提交，不逐 Edge 记录正常结果；Call 身份表达 Unit/Attempt/Segment，合并挂起与 Call 终点，整批响应只记录一次；不记录 Ready/Blocked/Skip、独立 Loop/Watch、默认聚合或逐 Chunk。OutputBinding 只记录实际提交的修改。
+
+原因：Runtime Event 服务于执行观察，不是每个 Runtime 内部状态的复制。参考 V2 的 OperatorCall、Routing 合并记录，避免 V2 的 Event/Delta 驱动、重复生命周期和全量状态驻存。保留 Basic 是为了大规模 Map 等高频工作可在不记录每个调用的情况下获得有用的 Workflow 视图；Standard 与 Full 区别为业务数据采集。同步即时交付减少 Core 缓存、ACK 和并发机制；Sink 普通失败不影响业务执行，外部自行管理存储及容量。真实计时与日志开销分别表达，不修改执行时钟语义。
+
+后果：日志可能缺失，外部不得以此作为完整恢复记录；同步 Sink 可阻塞实际执行。核心执行、Watch、控制、失败及所有权语义保持不变。未启用时跳过专用采集，启用时仅保留必要在途信息；不为未来 Recovery 预建机制。后续 User Event/Recovery 独立设计。
+
+依据：[Phase 4.2 需求](requirements/PHASE4.2.md) 及负责人逐项确认的记录级别、Event、Timing、Data、交付和所有权方案。

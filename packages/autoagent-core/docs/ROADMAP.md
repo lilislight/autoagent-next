@@ -19,7 +19,7 @@ Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收�
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
 | 4 | Event & State Recovery | 设计讨论中 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
-| 4.2 | Runtime Event | 设计讨论中 |
+| 4.2 | Runtime Event | 需求已确认，待实现 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -87,8 +87,8 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
 待共同设计：
-- Runtime Event / User Event；State Operation 或其他状态迁移表示及有序提交。
-- 执行时间、调度等待、诊断及 trace 所需信息。
+- Runtime Event、执行时间和 trace：Phase 4.2 需求已确认；User Event 仍待设计。
+- Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
 - Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
 - Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
 
@@ -106,9 +106,11 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 资料：[Phase 4.1 需求](requirements/PHASE4.1.md) · [实现与 R1 修复报告](reports/REPORT-PHASE4.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md) · [DEC-022](DECISIONS.md#dec-022--node-完成与-edge调度结算语义分离)。
 
-### Phase 4.2 — Runtime Event（设计讨论中）
+### Phase 4.2 — Runtime Event
 
-目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。继续确定事件对象、记录级别、采集/交付时机及时间统计；不提前实现 User Event 或 Recovery，不将日志变成执行或恢复的强制前置条件。具体需求待负责人确认后另发。
+目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。范围：Basic/Standard/Full、24 种 Event（Basic 17 种）、公共结构与 Timing/Payload/Data、同步 Sink 交付与异常隔离、按级别采集、数据所有权及性能验证。不提前实现 User Event 或 Recovery。
+
+状态：**需求已确认，待 Coding Agent 实现**。基线 `4c84005`。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -118,6 +120,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.1 已验收结束。以 `4c84005` 为基线继续 Phase 4.2 Runtime Event 设计讨论，先确定事件类型、粒度与记录边界，形成需求后再实现。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
+Phase 4.1 已验收结束。以 `4c84005` 为基线实现已确认的 [Phase 4.2](requirements/PHASE4.2.md)，完成报告、测试及性能验证后交 Review Agent 审查，由负责人验收。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
