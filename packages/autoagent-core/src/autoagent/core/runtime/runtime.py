@@ -472,8 +472,8 @@ def _publish_boundary(
         if error is not None:
             payload["terminal_error"] = event_exception(error)
     elif status == "cancelled":
-        reason = "native_cancellation" if native else "cancel"
-        payload = {"reason": reason}
+        payload = {"reason": "native_cancellation" if native else "cancel"}
+        reason = "invocation_cancelled"
     for key in tuple(events.nodes):
         events.end_node(key, "NodeCancelled", {"reason": reason} if reason else None)
     started = monotonic_ns()
@@ -750,15 +750,15 @@ async def _run_slot(
                     if options is not None:
                         exc.unit_index = index
                     execution.failure = exc
+                    state.abandon_units(key, execution)
+                    if options is not None:
+                        drive.cancel_map(key)
                     if call is not None:
                         call.end(
                             "OperatorCallFailed",
                             error=exc.info(key, unit_index=index),
                             stopped_ns=stopped,
                         )
-                    state.abandon_units(key, execution)
-                    if options is not None:
-                        drive.cancel_map(key)
                     return
                 if fresh:
                     unit = Unit(index, attempt=attempt + 1, budget=initial_budget)
@@ -860,7 +860,9 @@ async def _run_slot(
         access.owner = None
         _current.reset(token)
         if trace is not None:
-            trace.close_slot()
+            trace.close_slot(
+                invocation_cancelled=state.observation.status == "cancelling"
+            )
 
 
 def _cancelled_call(

@@ -241,13 +241,17 @@ class NodeTrace:
             return self.progress.pop(unit, (1, self.units_ready_ns))
         return 1, self.units_ready_ns
 
-    def close_slot(self) -> None:
+    def close_slot(self, *, invocation_cancelled: bool) -> None:
         self.active_slots -= 1
         if (
             self.active_slots == 0
             and (reason := self.recorder.cancel_reason) is not None
         ):
-            self.recorder.end_node(self.key, "NodeCancelled", {"reason": reason})
+            self.recorder.end_node(
+                self.key,
+                "NodeCancelled",
+                {"reason": "invocation_cancelled" if invocation_cancelled else reason},
+            )
 
     def emit(
         self,

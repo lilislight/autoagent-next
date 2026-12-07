@@ -19,6 +19,14 @@
 
 本次相关回归 216 项、Core 全量 524 项通过，均启用 `-W error::RuntimeWarning`。Ruff lint 和变更文件的格式检查通过。本次验证限于这些测试与检查，未重跑隔离 Core、workspace 全量、构建和 Benchmark。修复后源码树为 `15a9e5fd261a33e42ed308a32e2adba27c53fc59`，下文归档的性能数据仍对应原有源码树。
 
+### Map 失败与取消原因复审
+
+在 `9b5cae0` 上，三组定向测试共复现 5 项失败。Map Unit 不可重试失败时，事件 Sink 可以接受包含同一 Map 已待失效挂起的批次。修复后先放弃该 Map 的待执行工作，移除公开和内部挂起索引，并请求取消同级 slot，再交付 `OperatorCallFailed`。混合批次会整体被拒绝，独立分支仍可单独接受响应和继续执行。
+
+从 running、paused 或 suspended 显式取消时，`NodeCancelled.reason` 均为 `invocation_cancelled`。fail-fast 清理期间观察到原生 Drive 取消后，尚未结算的 Node 按取消时的 Invocation 状态记录原因。此前已交付的 `invocation_abandoned` 事件保持原样，已确认的业务失败仍保留在结果中。Invocation 终态继续通过 `cancel` 和 `native_cancellation` 区分两种取消入口。
+
+三组定向回归 13 项、相关控制与驻存回归 181 项、Core 全量 529 项通过，均启用 `-W error::RuntimeWarning`。Ruff lint 与变更文件格式检查通过。本次未重跑隔离 Core、workspace 全量、构建和 Benchmark。修复后源码树为 `54b6c26f594ee19fc490e55f1ad6116eb08b8a2f`，历史测量继续对应原有源码树。
+
 ## 成本定位
 
 使用 10,000 Unit、容量 16 的 Map 和 1,000 节点链。普通计数 Sink 的端到端耗时独立于探针采集。另用 cProfile 记录函数独占时间，用交付探针按 Event Type 汇总开始采集至交付结束的区间，再扣除探针测得的 Sink 函数体。探针带固定成本，下表用于比较相同探针下的构成，不与端到端耗时求和。另有四种短 Workflow 的 50 轮样本，覆盖全部 24 种 Event 的次数、单条平均所需的原始分子及累计开销。

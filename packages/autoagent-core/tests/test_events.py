@@ -497,14 +497,113 @@ async def test_only_actual_calls_settle_on_cancellation(mode: str, eager: bool) 
         assert not sink.of("NodeFailed")
         assert cancelled.sequence < node.sequence < sink.events[-1].sequence
         assert node.timing.elapsed_ns >= cancelled.timing.execution_ns
+        assert node.payload["reason"] == "invocation_cancelled"
         assert sink.of("InvocationCancelled")[0].payload["reason"] == (
             "native_cancellation" if mode == "native" else "cancel"
         )
 
 
+@pytest.mark.parametrize("status", ["paused", "suspended"])
+async def test_stopped_node_uses_the_same_explicit_cancel_reason(status: str) -> None:
+    def park(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request="waiting", output=value)
+
+    def resume(output: int, response: int) -> int:
+        return output + response
+
+    sink = Sink("standard")
+    invocation = Invocation(
+        single(Operator("park", park, continuations={"resume": resume})),
+        input=1,
+        event_sink=sink,
+    )
+    result = await invocation.run()
+    if status == "paused":
+        result = await invocation.pause()
+    assert result.state.status == status
+    assert (await invocation.cancel()).state.status == "cancelled"
+    [node] = sink.of("NodeCancelled")
+    assert node.payload["reason"] == "invocation_cancelled"
+    assert not sink.of("OperatorCallCancelled")
+    [boundary] = sink.of("InvocationCancelled")
+    assert boundary.payload["reason"] == "cancel"
+
+
+async def test_map_failure_sink_only_sees_live_suspensions() -> None:
+    parked = asyncio.Event()
+    requests = {}
+    deliveries = []
+
+    class Responding(Sink):
+        def append(self, event: RuntimeEvent) -> None:
+            super().append(event)
+            if event.event_type == "OperatorCallSuspended":
+                requests[event.payload["node_id"]] = event.payload["suspension_id"]
+                if len(requests) == 2:
+                    parked.set()
+            if event.event_type == "OperatorCallFailed":
+                sibling, peer = requests["map"], requests["peer"]
+                before = tuple(invocation.result.state.suspensions)
+                try:
+                    invocation.respond({peer: 1, sibling: 2})
+                except InvocationControlError:
+                    rejected = True
+                else:
+                    rejected = False
+                deliveries.append(
+                    (rejected, before, tuple(invocation.result.state.suspensions))
+                )
+                if rejected:
+                    invocation.respond({peer: 1})
+
+    def park(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request="waiting", output=value)
+
+    async def map_work(value: int) -> int | Suspension:
+        if value == 0:
+            return park(value)
+        await parked.wait()
+        raise ValueError("unit failed")
+
+    def resume(output: int, response: int) -> int:
+        return output + response
+
+    def units(ctx: InputMappingContext) -> list[int]:
+        return [0, 1]
+
+    sink = Responding("full")
+    workflow = Workflow(
+        "map-failure-respond",
+        (
+            Node("start", Operator("id", identity)),
+            Node(
+                "map",
+                Operator("map", map_work, continuations={"resume": resume}),
+                map=Map(2),
+                input_mapping=units,
+            ),
+            Node("peer", Operator("park", park, continuations={"resume": resume})),
+        ),
+        (Edge("map", "start", "map"), Edge("peer", "start", "peer")),
+        failure_policy="continue_running_branch",
+    )
+    invocation = Invocation(workflow, input=6, event_sink=sink)
+    async with asyncio.timeout(2):
+        result = await invocation.run()
+    assert deliveries == [(True, (requests["peer"],), (requests["peer"],))]
+    [response] = sink.of("SuspensionResponded")
+    assert response.payload["suspension_ids"] == (requests["peer"],)
+    assert response.sequence > sink.of("OperatorCallFailed")[0].sequence
+    assert result.outputs == {"peer": 7} and not result.state.suspensions
+    assert result.state.status == "failed"
+    assert [error.message for error in result.errors] == ["unit failed"]
+
+
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+@pytest.mark.parametrize("native", [False, True], ids=["fail-fast", "native-cancel"])
 async def test_fail_fast_cancelled_node_sink_cannot_consume_stale_responses(
     batch: bool,
+    native: bool,
 ) -> None:
     parked, active, cleaning, release = (asyncio.Event() for _ in range(4))
     requests = {}
@@ -575,20 +674,35 @@ async def test_fail_fast_cancelled_node_sink_cannot_consume_stale_responses(
                 "a",
                 "b",
             }
+            if native:
+                drive.cancel()
+                while invocation.result.state.status != "cancelling":
+                    await asyncio.sleep(0)
         finally:
             release.set()
-            settled = await drive
+            if drive.cancelling():
+                with pytest.raises(asyncio.CancelledError):
+                    await drive
+                settled = invocation.result
+            else:
+                settled = await drive
     assert deliveries == [(InvocationControlError, (), ())]
     assert not sink.of("SuspensionResponded")
     assert len(sink.of("OperatorCallSuspended")) == 2
     [call] = sink.of("OperatorCallCancelled")
-    [peer_cancelled] = [
-        event
-        for event in sink.of("NodeCancelled")
-        if event.payload["node_id"] == "peer"
-    ]
+    cancelled = {event.payload["node_id"]: event for event in sink.of("NodeCancelled")}
+    assert len(sink.of("NodeCancelled")) == len(cancelled) == 3
+    assert all(
+        cancelled[key].payload["reason"] == "invocation_abandoned" for key in ("a", "b")
+    )
+    peer_cancelled = cancelled["peer"]
     assert call.payload["node_id"] == "peer" and call.sequence < peer_cancelled.sequence
-    assert settled.state.status == "failed"
+    reason = "invocation_cancelled" if native else "invocation_abandoned"
+    assert call.payload["reason"] == peer_cancelled.payload["reason"] == reason
+    if native:
+        [terminal] = sink.of("InvocationCancelled")
+        assert terminal.payload["reason"] == "native_cancellation"
+    assert settled.state.status == ("cancelled" if native else "failed")
     assert [error.message for error in settled.errors] == ["stop the invocation"]
 
 
