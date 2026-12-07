@@ -432,7 +432,7 @@ async def test_retry_facts_and_timing(outcome: str) -> None:
 @pytest.mark.parametrize("eager", [False, True], ids=["normal", "eager"])
 async def test_only_actual_calls_settle_on_cancellation(mode: str, eager: bool) -> None:
     sink = Sink("standard")
-    entered, fail, cleaned = (asyncio.Event() for _ in range(3))
+    entered, fail, cleaning, release = (asyncio.Event() for _ in range(4))
 
     async def work(value: int) -> int:
         if value:
@@ -442,7 +442,8 @@ async def test_only_actual_calls_settle_on_cancellation(mode: str, eager: bool) 
         try:
             await asyncio.Event().wait()
         finally:
-            cleaned.set()
+            cleaning.set()
+            await release.wait()
 
     options = {"map": Map(2)} if mode == "map-failure" else {}
     value = [0, 1, 2] if options else 0
@@ -457,20 +458,28 @@ async def test_only_actual_calls_settle_on_cancellation(mode: str, eager: bool) 
         async with asyncio.timeout(2):
             drive = asyncio.create_task(invocation.run())
             await entered.wait()
+            cancel = None
             if mode == "native":
                 drive.cancel()
+            elif mode == "explicit":
+                cancel = asyncio.create_task(invocation.cancel())
+            else:
+                fail.set()
+            await cleaning.wait()
+            try:
+                assert not sink.of("NodeCancelled") and not sink.of("NodeFailed")
+            finally:
+                release.set()
+            if mode == "native":
                 with pytest.raises(asyncio.CancelledError):
                     await drive
                 result = invocation.result
-            elif mode == "explicit":
-                result = await invocation.cancel()
-                assert await drive is result
             else:
-                fail.set()
                 result = await drive
+                if cancel is not None:
+                    assert await cancel is result
     finally:
         loop.set_task_factory(factory)
-    assert cleaned.is_set()
     [cancelled] = sink.of("OperatorCallCancelled")
     assert cancelled.payload["unit_index"] == 0 and not cancelled.has_data
     assert cancelled.timing.execution_ns >= 0
@@ -484,10 +493,176 @@ async def test_only_actual_calls_settle_on_cancellation(mode: str, eager: bool) 
         assert not sink.of("NodeCancelled")
     else:
         assert result.state.status == "cancelled" and not result.errors
-        assert len(sink.of("NodeCancelled")) == 1 and not sink.of("NodeFailed")
+        [node] = sink.of("NodeCancelled")
+        assert not sink.of("NodeFailed")
+        assert cancelled.sequence < node.sequence < sink.events[-1].sequence
+        assert node.timing.elapsed_ns >= cancelled.timing.execution_ns
         assert sink.of("InvocationCancelled")[0].payload["reason"] == (
             "native_cancellation" if mode == "native" else "cancel"
         )
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_fail_fast_cancelled_node_sink_cannot_consume_stale_responses(
+    batch: bool,
+) -> None:
+    parked, active, cleaning, release = (asyncio.Event() for _ in range(4))
+    requests = {}
+    deliveries = []
+
+    class Responding(Sink):
+        def append(self, event: RuntimeEvent) -> None:
+            super().append(event)
+            if event.event_type == "OperatorCallSuspended":
+                requests[event.payload["node_id"]] = event.payload["suspension_id"]
+                if len(requests) == 2:
+                    parked.set()
+            if event.event_type != "NodeCancelled" or deliveries:
+                return
+            current = event.payload["node_id"]
+            other = next(node for node in requests if node != current)
+            targets = (other, current) if batch else (current,)
+            visible = tuple(invocation.result.state.suspensions)
+            try:
+                invocation.respond({requests[node]: 1 for node in targets})
+            except (InvocationControlError, AttributeError) as error:
+                deliveries.append(
+                    (type(error), visible, tuple(invocation.result.state.suspensions))
+                )
+            else:
+                deliveries.append(
+                    (None, visible, tuple(invocation.result.state.suspensions))
+                )
+
+    def park(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request="waiting", output=value)
+
+    def resume(output: int, response: int) -> int:
+        pytest.fail("Abandoned work must never resume.")
+
+    async def fail(value: int) -> int:
+        await parked.wait()
+        await active.wait()
+        raise ValueError("stop the invocation")
+
+    async def peer(value: int) -> int:
+        active.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    sink = Responding("full")
+    waiting = Operator("park", park, continuations={"resume": resume})
+    workflow = Workflow(
+        "cancel-cleanup",
+        (
+            Node("start", Operator("id", identity)),
+            Node("a", waiting),
+            Node("b", waiting),
+            Node("fail", Operator("fail", fail)),
+            Node("peer", Operator("peer", peer)),
+        ),
+        tuple(Edge(target, "start", target) for target in ("a", "b", "fail", "peer")),
+    )
+    invocation = Invocation(workflow, input=1, event_sink=sink)
+    async with asyncio.timeout(2):
+        drive = asyncio.create_task(invocation.run())
+        try:
+            await cleaning.wait()
+            assert {event.payload["node_id"] for event in sink.of("NodeCancelled")} == {
+                "a",
+                "b",
+            }
+        finally:
+            release.set()
+            settled = await drive
+    assert deliveries == [(InvocationControlError, (), ())]
+    assert not sink.of("SuspensionResponded")
+    assert len(sink.of("OperatorCallSuspended")) == 2
+    [call] = sink.of("OperatorCallCancelled")
+    [peer_cancelled] = [
+        event
+        for event in sink.of("NodeCancelled")
+        if event.payload["node_id"] == "peer"
+    ]
+    assert call.payload["node_id"] == "peer" and call.sequence < peer_cancelled.sequence
+    assert settled.state.status == "failed"
+    assert [error.message for error in settled.errors] == ["stop the invocation"]
+
+
+@pytest.mark.parametrize("at", ["segment", "scheduler"])
+async def test_event_diagnostics_preserve_non_formattable_kernel_defect(
+    at: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autoagent.core.executor import unit
+    from autoagent.core.runtime import runtime
+
+    class BrokenMessage(RuntimeError):
+        def __str__(self) -> str:
+            raise asyncio.CancelledError
+
+    fault = BrokenMessage("original failure")
+
+    if at == "segment":
+
+        async def broken_invoke(*args, **kwargs):
+            raise fault
+
+        monkeypatch.setattr(unit, "_invoke", broken_invoke)
+    else:
+
+        def broken_quiescence(*args, **kwargs):
+            raise fault
+
+        monkeypatch.setattr(runtime, "check_quiescence", broken_quiescence)
+
+    sink = Sink("standard")
+    invocation = Invocation(single(Operator("id", identity)), input=1, event_sink=sink)
+    with pytest.raises(BrokenMessage) as received:
+        await invocation.run()
+    assert received.value is fault and invocation.result.state.status == "failed"
+    [terminal] = sink.of("InvocationFailed")
+    assert terminal.payload["terminal_error"].message == "original failure"
+    if at == "segment":
+        [call] = sink.of("OperatorCallFailed")
+        assert call.payload["error"].message == "original failure"
+
+
+async def test_retry_queue_uses_the_scheduler_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    advancement = 0.0
+    calls = 0
+
+    class AdvanceClock(Sink):
+        def append(self, event: RuntimeEvent) -> None:
+            nonlocal advancement
+            super().append(event)
+            if event.event_type == "OperatorCallFailed":
+                advancement = 12.0
+
+    def work(value: int) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ValueError("retry")
+        return value
+
+    monkeypatch.setattr(loop, "time", lambda: clock() + advancement)
+    sink = AdvanceClock("standard")
+    invocation = Invocation(
+        single(Operator("work", work), retry=RetryPolicy(2, backoff_seconds=10)),
+        input=1,
+        event_sink=sink,
+    )
+    assert (await invocation.run()).outputs == {"exit": 1}
+    [_, retry] = sink.of("OperatorCallStarted")
+    assert retry.timing.queue_ns >= 2_000_000_000
 
 
 async def test_synchronous_delivery_timing_excludes_its_own_terminal_append() -> None:
@@ -536,10 +711,14 @@ async def test_sink_and_logger_failures_do_not_change_results(
 ) -> None:
     import logging
 
+    class BrokenMessage(ValueError):
+        def __str__(self) -> str:
+            raise asyncio.CancelledError
+
     class Broken(Sink):
         def append(self, event: RuntimeEvent) -> None:
             if 2 <= event.sequence <= 4:
-                raise ValueError("delivery failed")
+                raise BrokenMessage("delivery failed")
             super().append(event)
 
     reports = []

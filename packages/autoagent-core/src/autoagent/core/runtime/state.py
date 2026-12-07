@@ -227,17 +227,9 @@ class RuntimeState:
 
     def discard_execution(self) -> None:
         self.cancel_ready()
-        events = self.events
         for key, execution in self.executions.items():
             self.cancel(self.occurrences[key])
             execution.abandon()
-            if events is not None:
-                reason = (
-                    "invocation_cancelled"
-                    if self.observation.status == "cancelling"
-                    else "invocation_abandoned"
-                )
-                events.end_node(key, "NodeCancelled", {"reason": reason})
         self.executions.clear()
         self.runnable.clear()
         self.suspensions.clear()

@@ -1,0 +1,180 @@
+{
+  "environment": {
+    "revision": "4c84005eab623511b5075eff570bf9a7f03b8292 (src tree 60b238f47b3a7547220eebaa2374cbc68dc4e73d)",
+    "source": "/tmp/autoagent-phase421.wAq29j/phase41/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "script_sha256": "f6c344e7d861e425499decca4599ee73cf1dafba5c8f0f5999595fccc6c61c32",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "packages/autoagent-core/benchmarks/phase4.2-runtime-event/run_events.py",
+      "--baseline",
+      "--revision",
+      "4c84005eab623511b5075eff570bf9a7f03b8292 (src tree 60b238f47b3a7547220eebaa2374cbc68dc4e73d)",
+      "--output",
+      "packages/autoagent-core/benchmarks/phase4.2-runtime-event/review-fixes/phase41-reverse.json"
+    ]
+  },
+  "parameters": {
+    "repeats": 5,
+    "warmups": 1,
+    "size": 2000,
+    "map_units": 50000,
+    "chunks": 100000,
+    "payload_bytes": 16777216,
+    "slow_sink_sleep_s": 0.0001,
+    "failure_sink_every": 4,
+    "failure_logger": "disabled for reproducibility"
+  },
+  "results": {
+    "sync_chain/off/count": {
+      "samples_ns": [
+        66938746,
+        67500602,
+        66983032,
+        67171749,
+        66892697
+      ],
+      "median_ns": 66983032,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 640,
+        "peak_bytes": 121621
+      }
+    },
+    "async_chain/off/count": {
+      "samples_ns": [
+        71911847,
+        72852157,
+        71436955,
+        71482629,
+        71061431
+      ],
+      "median_ns": 71482629,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 640,
+        "peak_bytes": 121429
+      }
+    },
+    "join/off/count": {
+      "samples_ns": [
+        49357318,
+        40048304,
+        39898415,
+        50719698,
+        39976268
+      ],
+      "median_ns": 40048304,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 2280,
+        "peak_bytes": 3354189
+      }
+    },
+    "loop/off/count": {
+      "samples_ns": [
+        165531788,
+        165118561,
+        165491744,
+        165093296,
+        168023539
+      ],
+      "median_ns": 165491744,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 640,
+        "peak_bytes": 121333
+      }
+    },
+    "map/off/count": {
+      "samples_ns": [
+        132564627,
+        131441118,
+        132749509,
+        132161157,
+        132098472
+      ],
+      "median_ns": 132161157,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 1261573
+      }
+    },
+    "stream/off/count": {
+      "samples_ns": [
+        116865563,
+        117705007,
+        116895406,
+        116449224,
+        116394783
+      ],
+      "median_ns": 116865563,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 14853
+      }
+    },
+    "large_output/off/count": {
+      "samples_ns": [
+        5780538,
+        870244,
+        990134,
+        856951,
+        846039
+      ],
+      "median_ns": 870244,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 16792414
+      }
+    },
+    "small_chain/off/count": {
+      "samples_ns": [
+        552507,
+        562312,
+        575838,
+        553488,
+        542875
+      ],
+      "median_ns": 553488,
+      "event_counts": {},
+      "sink_samples_ns": [],
+      "json_bytes": 0,
+      "failed_appends": 0,
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 20637
+      }
+    }
+  }
+}

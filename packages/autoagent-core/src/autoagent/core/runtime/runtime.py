@@ -20,6 +20,8 @@ from .._event_recording import (
     call_identity,
     event_data,
     event_error,
+    event_exception,
+    seconds_ns,
 )
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
@@ -468,9 +470,7 @@ def _publish_boundary(
         reason = "invocation_failed" if error is None else "runtime_error"
         payload = {"errors": tuple(event_error(error) for error in result.errors)}
         if error is not None:
-            payload["terminal_error"] = ErrorInfo(
-                type(error).__name__, str(error), phase="runtime"
-            )
+            payload["terminal_error"] = event_exception(error)
     elif status == "cancelled":
         reason = "native_cancellation" if native else "cancel"
         payload = {"reason": reason}
@@ -499,6 +499,13 @@ async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
     try:
         state.discard_execution()
         state.context = EMPTY_CONTEXT
+        if (events := state.events) is not None:
+            reason = (
+                "invocation_cancelled"
+                if state.observation.status == "cancelling"
+                else "invocation_abandoned"
+            )
+            events.begin_cancelling_nodes(reason)
     finally:
         try:
             await cancel_tasks(
@@ -636,6 +643,7 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     state.runnable[key] = None
     if trace is not None:
         trace.units_ready_ns = monotonic_ns()
+        events.charge(trace.units_ready_ns, trace)
 
 
 def _take_unit(execution: NodeExecution) -> int | Unit | None:
@@ -678,27 +686,41 @@ async def _run_slot(
     steps = 0
     events = state.events
     trace = events.nodes[key] if events is not None else None
-    record_calls = events is not None and events.standard
+    call = None
+    if trace is not None:
+        trace.active_slots += 1
+        if events.standard:
+            bookkeeping = monotonic_ns()
+            call = CallTrace(trace)
+            events.charge(bookkeeping, trace)
     access = _SlotAccess(asyncio.current_task())
     token = _current.set(access)
     try:
         while not execution.abandoned and state.observation.status != "cancelling":
-            if type(unit) is int:
+            fresh = type(unit) is int
+            if fresh:
                 index, budget, continuation = unit, initial_budget, None
             else:
                 index, budget, continuation = unit.index, unit.budget, unit.continuation
                 unit.continuation = None
-            call = None
             segment_index = 1
             handler_name = None
-            if record_calls or (trace is not None and continuation is not None):
-                segment_index, queued_ns = trace.take_progress(index)
+            if call is not None or (trace is not None and continuation is not None):
+                bookkeeping = monotonic_ns()
+                if fresh:
+                    queued = trace.units_ready_ns
+                else:
+                    segment_index, queued = trace.take_progress(index)
                 handler_name = None if continuation is None else continuation[0]
-                if record_calls:
-                    attempt = 1 if type(unit) is int else unit.attempt
-                    call = CallTrace(
-                        trace, index, attempt, segment_index, handler_name, queued_ns
+                if call is not None:
+                    call.prepare(
+                        index,
+                        1 if fresh else unit.attempt,
+                        segment_index,
+                        handler_name,
+                        queued,
                     )
+                events.charge(bookkeeping, trace)
             segment = execute_segment(
                 node,
                 execution.inputs[index] if options is not None else execution.inputs,
@@ -722,7 +744,7 @@ async def _run_slot(
                     if call is not None:
                         _cancelled_call(call, state, execution, stopped)
                     return
-                attempt = 1 if type(unit) is int else unit.attempt
+                attempt = 1 if fresh else unit.attempt
                 delay = retry_delay(node, attempt, exc)
                 if delay is None:
                     if options is not None:
@@ -738,18 +760,20 @@ async def _run_slot(
                     if options is not None:
                         drive.cancel_map(key)
                     return
-                if type(unit) is int:
+                if fresh:
                     unit = Unit(index, attempt=attempt + 1, budget=initial_budget)
                 else:
                     unit.attempt += 1
                     unit.budget = initial_budget
+                deadline = None
                 if delay:
                     state.retry_order += 1
                     execution.delayed += 1
+                    deadline = asyncio.get_running_loop().time() + delay
                     heappush(
                         state.retries,
                         (
-                            asyncio.get_running_loop().time() + delay,
+                            deadline,
                             state.retry_order,
                             key,
                             unit,
@@ -759,11 +783,12 @@ async def _run_slot(
                 else:
                     execution.enqueue(unit)
                 if call is not None:
-                    seconds = int(delay)
-                    backoff = seconds * 1_000_000_000 + round(
-                        (delay - seconds) * 1_000_000_000
+                    bookkeeping = monotonic_ns()
+                    backoff = seconds_ns(delay)
+                    trace.save_progress(
+                        index, 1, bookkeeping if deadline is None else float(deadline)
                     )
-                    trace.save_progress(index, 1, monotonic_ns() + backoff)
+                    events.charge(bookkeeping, trace)
                     call.end(
                         "OperatorCallFailed",
                         error=exc.info(key, unit_index=index),
@@ -779,17 +804,7 @@ async def _run_slot(
                 if call is not None and call.started_ns is not None:
                     call.end(
                         "OperatorCallFailed",
-                        error=ErrorInfo(
-                            type(exc).__name__,
-                            str(exc),
-                            key[0],
-                            "runtime",
-                            index,
-                            scope=tuple(
-                                (frame.loop_region_id, frame.iteration)
-                                for frame in key[1]
-                            ),
-                        ),
+                        error=event_exception(exc, key, index),
                     )
                 raise
             else:
@@ -799,7 +814,7 @@ async def _run_slot(
                         _cancelled_call(call, state, execution, stopped)
                     return
                 if isinstance(output, SegmentSuspension):
-                    if type(unit) is int:
+                    if fresh:
                         unit = Unit(index)
                     suspension_id = _suspend(state, key, node, execution, unit, output)
                     if trace is not None:
@@ -844,6 +859,8 @@ async def _run_slot(
     finally:
         access.owner = None
         _current.reset(token)
+        if trace is not None:
+            trace.close_slot()
 
 
 def _cancelled_call(
