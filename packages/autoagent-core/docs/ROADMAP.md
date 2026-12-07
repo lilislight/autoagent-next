@@ -19,7 +19,8 @@ Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收�
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
 | 4 | Event & State Recovery | 设计讨论中 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
-| 4.2 | Runtime Event | 需求已确认，待实现 |
+| 4.2 | Runtime Event | 初版已实现，待修复及验收 |
+| 4.2.1 | Runtime Event 修复与性能优化 | 需求已确认，待实现 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -110,7 +111,11 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。范围：Basic/Standard/Full、24 种 Event（Basic 17 种）、公共结构与 Timing/Payload/Data、同步 Sink 交付与异常隔离、按级别采集、数据所有权及性能验证。不提前实现 User Event 或 Recovery。
 
-状态：**需求已确认，待 Coding Agent 实现**。基线 `4c84005`。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
+状态：**初版已实现，尚未验收**。基线 `4c84005`，初版 `1522c15`。Review 核对源码、测试和原始 Benchmark，发现取消清理与异常传播、时间统计等待修复问题；未独立运行测试。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [实现报告](reports/REPORT-PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
+
+#### Phase 4.2.1 — 修复与性能优化
+
+状态：**需求已确认，待实现**。以 `1522c15` 为基线修复 Review 问题，调查各 Event 的实际成本与主要瓶颈，优先无损精简；涉及已确认记录契约的删减另行确认。详见 [Phase 4.2.1 需求](requirements/PHASE4.2.1.md)。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -120,6 +125,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.1 已验收结束。以 `4c84005` 为基线实现已确认的 [Phase 4.2](requirements/PHASE4.2.md)，完成报告、测试及性能验证后交 Review Agent 审查，由负责人验收。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
+Phase 4.1 已验收结束，Phase 4.2 初版已实现。先完成 [Phase 4.2.1](requirements/PHASE4.2.1.md) 的修复、性能调查及优化，提交报告后复审，由负责人验收。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
