@@ -6,8 +6,10 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
+from time import monotonic_ns
 from typing import Any, Literal
 
+from .._event_recording import EventRecorder
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
@@ -97,6 +99,7 @@ class RuntimeState:
         input_value: Any,
         context: Mapping[str, Any],
     ) -> None:
+        self.events: EventRecorder | None = None
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
@@ -194,6 +197,8 @@ class RuntimeState:
     def cancel_ready(self) -> None:
         while self.ready:
             self.cancel(self.occurrences[self.ready.popleft()])
+        if self.events is not None and self.events.ready is not None:
+            self.events.ready.clear()
 
     def stop_scheduling(self) -> None:
         self.cancel_ready()
@@ -215,14 +220,24 @@ class RuntimeState:
             heapify(self.retries)
             execution.delayed = 0
         execution.abandon()
+        if self.events is not None:
+            self.events.nodes[key].progress = None
         if suspensions:
             self.observation.publish()
 
     def discard_execution(self) -> None:
         self.cancel_ready()
+        events = self.events
         for key, execution in self.executions.items():
             self.cancel(self.occurrences[key])
             execution.abandon()
+            if events is not None:
+                reason = (
+                    "invocation_cancelled"
+                    if self.observation.status == "cancelling"
+                    else "invocation_abandoned"
+                )
+                events.end_node(key, "NodeCancelled", {"reason": reason})
         self.executions.clear()
         self.runnable.clear()
         self.suspensions.clear()
@@ -353,6 +368,10 @@ class RuntimeState:
                 self.activated_scopes.add(scope)
         if status == "ready":
             self.ready.append(plan.id)
+            if self.events is not None and self.events.ready is not None:
+                started = monotonic_ns()
+                self.events.ready[plan.id] = started
+                self.events.charge(started)
 
     def _discard_scope(self, scope: ExecutionScope) -> None:
         self.activated_scopes.discard(scope)

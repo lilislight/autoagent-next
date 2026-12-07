@@ -8,9 +8,11 @@ from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mappi
 from dataclasses import dataclass
 from typing import Any
 
+from .._event_recording import CallTrace
 from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
-from ..errors import ContractError, UnitTimeoutError
+from ..errors import ContractError, ErrorInfo, UnitTimeoutError
+from ..scheduler.models import OccurrenceKey
 from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
 from ..values import freeze, materialize
 from ..workflow import StreamContext
@@ -42,6 +44,18 @@ class ExecutionFailure(Exception):
         self.__context__ = None
         self.__traceback__ = None
 
+    def info(self, key: OccurrenceKey, *, unit_index: int | None = None) -> ErrorInfo:
+        return ErrorInfo(
+            self.error_type,
+            str(self),
+            key[0],
+            self.phase,
+            self.unit_index if unit_index is None else unit_index,
+            self.error_code,
+            tuple((frame.loop_region_id, frame.iteration) for frame in key[1]),
+            self.edge_id,
+        )
+
 
 def retry_delay(node: NodeIR, attempt: int, failure: ExecutionFailure) -> float | None:
     policy = node.definition.retry
@@ -70,6 +84,7 @@ async def execute_segment(
     budget: float | None,
     continuation: tuple[str, Any, Any] | None,
     access: _SlotAccess,
+    call: CallTrace | None = None,
 ) -> Any:
     if continuation is None:
         handler = node.entry
@@ -78,13 +93,19 @@ async def execute_segment(
         name, output, response = continuation
         handler = node.continuations[name]
         args = materialize(output), materialize(response)
-        del continuation, output, response
+        del output, response
+
+    if call is not None:
+        call.start(input_value, continuation, streaming=handler.stream_kind is not None)
+    del continuation
 
     access.streaming = handler.stream_kind is not None
     remaining = None
     try:
         if budget is None:
-            result = await _invoke(node, handler, args, input_value, context, None)
+            result = await _invoke(
+                node, handler, args, input_value, context, None, call
+            )
         else:
             clock = asyncio.get_running_loop().time
             deadline = clock() + budget
@@ -94,7 +115,7 @@ async def execute_segment(
                 async with timer:
                     try:
                         result = await _invoke(
-                            node, handler, args, input_value, context, deadline
+                            node, handler, args, input_value, context, deadline, call
                         )
                     except TimeoutError:
                         body_raised_timeout = True
@@ -173,6 +194,7 @@ async def _invoke(
     input_value: Any,
     context: Mapping[str, Any],
     deadline: float | None,
+    call: CallTrace | None,
 ) -> Any:
     try:
         result = (
@@ -192,7 +214,7 @@ async def _invoke(
         except Exception as exc:
             raise _handler_failure(exc) from exc
         del result
-        return await _reduce(node, kind, stream, input_value, context, deadline)
+        return await _reduce(node, kind, stream, input_value, context, deadline, call)
     # Only exact built-ins can skip checking the returned object's protocols.
     kind = type(result)
     if (
@@ -224,6 +246,7 @@ async def _reduce(
     input_value: Any,
     context: Mapping[str, Any],
     deadline: float | None,
+    call: CallTrace | None,
 ) -> Any:
     reducer = node.definition.stream.reducer
     ctx = StreamContext(context, None if input_value is UNSET else input_value)
@@ -236,6 +259,15 @@ async def _reduce(
             raise ExecutionFailure("chunk_contract", exc) from exc
         return _reducer_call(reducer.add, ctx, state, captured)
 
+    add_chunk = add
+    if call is not None:
+
+        def counted_add(state: Any, chunk: Any) -> Any:
+            call.chunks += 1
+            return add(state, chunk)
+
+        add_chunk = counted_add
+
     failed = True
     try:
         _check_deadline(deadline)
@@ -243,11 +275,11 @@ async def _reduce(
         try:
             if kind == "async":
                 async for chunk in source:
-                    state = add(state, chunk)
+                    state = add_chunk(state, chunk)
                     del chunk
             else:
                 for chunk in source:
-                    state = add(state, chunk)
+                    state = add_chunk(state, chunk)
                     del chunk
         except ExecutionFailure:
             raise

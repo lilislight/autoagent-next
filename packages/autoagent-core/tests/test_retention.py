@@ -19,13 +19,25 @@ from autoagent.core import (
     Operator,
     OutputBindingContext,
     RetryPolicy,
+    RuntimeEvent,
+    RuntimeEventLevel,
     Stream,
     StreamContext,
     Workflow,
 )
 
 
-async def test_output_is_retained_through_join_and_released_after_mapping() -> None:
+class DiscardEvents:
+    level: RuntimeEventLevel = "full"
+
+    def append(self, event: RuntimeEvent) -> None:
+        pass
+
+
+@pytest.mark.parametrize("events", [None, DiscardEvents()], ids=["off", "full"])
+async def test_output_is_retained_through_join_and_released_after_mapping(
+    events,
+) -> None:
     mapped = asyncio.Event()
     unblock = asyncio.Event()
     first_started = asyncio.Event()
@@ -73,7 +85,7 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
             Edge("watch-join", "watch", "join"),
         ),
     )
-    task = asyncio.create_task(Invocation(workflow, input=0).run())
+    task = asyncio.create_task(Invocation(workflow, input=0, event_sink=events).run())
     try:
         async with asyncio.timeout(2):
             await first_started.wait()
@@ -88,8 +100,10 @@ async def test_output_is_retained_through_join_and_released_after_mapping() -> N
 
 
 @pytest.mark.parametrize("edge_failure", [False, True])
+@pytest.mark.parametrize("events", [None, DiscardEvents()], ids=["off", "full"])
 async def test_failed_join_releases_buffered_payload_before_the_last_input_arrives(
     edge_failure: bool,
+    events,
 ) -> None:
     published = asyncio.Event()
     refs = []
@@ -158,7 +172,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
         failure_policy="continue_running_branch",
     )
     async with asyncio.timeout(2):
-        result = await Invocation(workflow, input=0).run()
+        result = await Invocation(workflow, input=0, event_sink=events).run()
     assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
@@ -357,8 +371,10 @@ class Last:
 
 
 @pytest.mark.parametrize("aggregate_inputs", [False, True])
+@pytest.mark.parametrize("events", [None, DiscardEvents()], ids=["off", "full"])
 async def test_map_releases_each_input_at_its_last_consumer(
     aggregate_inputs: bool,
+    events,
 ) -> None:
     refs = []
 
@@ -388,6 +404,7 @@ async def test_map_releases_each_input_at_its_last_consumer(
             map=Map(1, aggregate if aggregate_inputs else None),
         ),
         input=0,
+        event_sink=events,
     ).run()
     assert result.state.status == "completed", result.errors
     assert result.outputs["work"] == [1, 1]
@@ -452,3 +469,39 @@ async def test_retried_map_releases_aggregate_inputs_and_outputs_before_its_peer
         finally:
             release.set()
     assert drive.result().outputs == {"map": 1, "peer": 7}
+
+
+@pytest.mark.parametrize("settle", ["consume", "cancel"])
+async def test_full_event_does_not_keep_accepted_response_after_settlement(
+    settle: str,
+) -> None:
+    from autoagent.core import RuntimeAPI, Suspension
+
+    references = []
+
+    class ObserveResponse(DiscardEvents):
+        def append(self, event: RuntimeEvent) -> None:
+            if event.event_type == "SuspensionResponded":
+                [response] = event.data.values()
+                references.append(weakref.ref(response))
+
+    def ask() -> Suspension:
+        return RuntimeAPI.current().suspend(request=None, output=1)
+
+    def finish(value: int, response: Payload) -> int:
+        return value + len(response.content)
+
+    inv = Invocation(
+        single(Operator("ask", ask, continuations={"finish": finish})),
+        event_sink=ObserveResponse(),
+    )
+    stopped = await inv.run()
+    [key] = stopped.state.suspensions
+    inv.respond({key: Payload(content="x" * 1_000_000)})
+    [response] = references
+    assert response() is not None
+    if settle == "consume":
+        assert (await inv.run()).outputs == {"work": 1_000_001}
+    else:
+        assert (await inv.cancel()).state.status == "cancelled"
+    assert response() is None

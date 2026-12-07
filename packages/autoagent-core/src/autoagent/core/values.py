@@ -279,6 +279,21 @@ def commit_context(edit: MutableMapping[str, Any]) -> Mapping[str, Any]:
     return freeze(edit)
 
 
+def context_changes(edit: _MappingEdit, committed: Mapping[str, Any]) -> _OwnedMap:
+    """Describe committed top-level replacements and deletions from an edit."""
+    replacements = {}
+    deleted = []
+    for key, value in edit._changes.items():
+        if value is _DELETED:
+            deleted.append(key)
+        else:
+            replacements[key] = committed[key]
+    for key in edit._children:
+        if committed[key] is not edit._base[key]:
+            replacements[key] = committed[key]
+    return _OwnedMap({"set": _OwnedMap(replacements), "deleted": _FrozenList(deleted)})
+
+
 def _editable(value: Any) -> Any:
     if isinstance(value, _OwnedMap):
         return _MappingEdit(freeze(value))

@@ -13,6 +13,13 @@ from .errors import (
     WorkflowNoOutput,
     WorkflowStalled,
 )
+from .events import (
+    RuntimeEvent,
+    RuntimeEventLevel,
+    RuntimeEventSink,
+    RuntimeEventTiming,
+    RuntimeEventType,
+)
 from .operator import Operator
 from .runtime import (
     Invocation,
@@ -76,6 +83,11 @@ __all__ = [
     "OutputBindingContext",
     "RetryPolicy",
     "RuntimeAPI",
+    "RuntimeEvent",
+    "RuntimeEventLevel",
+    "RuntimeEventSink",
+    "RuntimeEventTiming",
+    "RuntimeEventType",
     "Stream",
     "StreamContext",
     "StreamReducer",

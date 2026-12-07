@@ -18,6 +18,8 @@ from autoagent.core import (
     OperatorContract,
     RetryPolicy,
     RuntimeAPI,
+    RuntimeEvent,
+    RuntimeEventLevel,
     Stream,
     StreamContext,
     Suspension,
@@ -387,8 +389,19 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
     assert original == [3]
 
 
-async def test_unretained_chunk_is_released_before_next_async_read() -> None:
+@pytest.mark.parametrize("level", [None, "full"], ids=["off", "full"])
+async def test_unretained_chunk_is_released_before_next_async_read(
+    level: RuntimeEventLevel | None,
+) -> None:
     references = []
+    records = []
+
+    class Record:
+        def __init__(self, level: RuntimeEventLevel) -> None:
+            self.level = level
+
+        def append(self, event: RuntimeEvent) -> None:
+            records.append(event)
 
     async def send(value: int) -> AsyncIterator[Chunk]:
         yield Chunk(number=value)
@@ -402,9 +415,17 @@ async def test_unretained_chunk_is_released_before_next_async_read() -> None:
             return chunk.number
 
     result = await Invocation(
-        single(Operator("send", send), stream=Stream(Remember())), input=2
+        single(Operator("send", send), stream=Stream(Remember())),
+        input=2,
+        event_sink=Record(level) if level is not None else None,
     ).run()
     assert result.outputs["work"] == 3
+    assert all(reference() is None for reference in references)
+    if level is not None:
+        [completed] = [
+            event for event in records if event.event_type == "OperatorCallCompleted"
+        ]
+        assert completed.payload["chunk_count"] == 2 and completed.data == 3
 
 
 @pytest.mark.parametrize(

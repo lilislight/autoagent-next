@@ -17,6 +17,7 @@ from autoagent.core import (
     Operator,
     OutputBindingContext,
     RuntimeAPI,
+    RuntimeEvent,
     Suspension,
     Workflow,
     WorkflowCompileError,
@@ -26,6 +27,16 @@ from autoagent.core import (
 from autoagent.core.runtime import runtime as runtime_module
 from autoagent.core.runtime.state import RuntimeState
 from autoagent.core.scheduler import loop
+
+
+class LoopEvents:
+    level = "basic"
+
+    def __init__(self) -> None:
+        self.events: list[RuntimeEvent] = []
+
+    def append(self, event: RuntimeEvent) -> None:
+        self.events.append(event)
 
 
 def identity(value: int) -> int:
@@ -967,7 +978,8 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     )
     ir = WorkflowCompiler().compile(workflow)
     assert len(ir.loop_regions) == siblings + 1
-    invocation = Invocation(ir, input=0)
+    sink = LoopEvents()
+    invocation = Invocation(ir, input=0, event_sink=sink)
     result = await invocation.run()
     if suspend_header:
         for value in range(limit):
@@ -978,6 +990,21 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     assert result.state.status == "completed", result.errors
     assert result.outputs["end"] == limit
     assert seen == list(range(limit))
+    starts = [
+        event.payload for event in sink.events if event.event_type == "NodeStarted"
+    ]
+    outer = [payload["scope"] for payload in starts if payload["node_id"] == "outer"]
+    header_scopes = {
+        payload["scope"] for payload in starts if payload["node_id"] == "h"
+    }
+    assert [scope[0].iteration for scope in outer] == [1, 2, 3]
+    assert set(outer) <= header_scopes and all(
+        len(scope) in (1, 2) for scope in header_scopes
+    )
+    assert {scope[0].iteration for scope in header_scopes} == {1, 2, 3}
+    assert {scope[1].loop_region_id for scope in header_scopes if len(scope) == 2} == (
+        {"a-h", "b-h", "c-h"} if siblings == 3 else {"a-h", "b-h"}
+    )
 
 
 async def test_join_waits_across_switch_away_from_a_sibling_and_back() -> None:
@@ -1309,7 +1336,8 @@ async def test_mixed_loop_failures_validate_the_same_confirmed_exits_in_either_o
         ),
         failure_policy="continue_running_branch",
     )
-    invocation = Invocation(workflow, input=1)
+    sink = LoopEvents()
+    invocation = Invocation(workflow, input=1, event_sink=sink)
     state = invocation._state
     async with asyncio.timeout(2):
         result = await invocation.run()
@@ -1348,6 +1376,20 @@ async def test_mixed_loop_failures_validate_the_same_confirmed_exits_in_either_o
         else []
     )
     assert not state.failed_scope_choices and not state.active_by_scope
+    errors_from_events = [
+        event.payload["error"]
+        for event in sink.events
+        if event.event_type in ("NodeFailed", "EdgeFailed", "SchedulerFailed")
+    ]
+    assert tuple(errors_from_events) == result.errors
+    if select_second_exit and condition_fails:
+        [conflict] = [
+            event for event in sink.events if event.event_type == "SchedulerFailed"
+        ]
+        route = sink.events[sink.events.index(conflict) - 1]
+        assert route.event_type == "RoutingResolved"
+        assert route.payload["evaluated"]["to-end"] is True
+        assert not route.payload["committed"] and route.payload["resolutions"] == ()
 
 
 async def test_zero_argument_header_can_follow_a_control_back_edge() -> None:
