@@ -739,7 +739,9 @@ async def test_sink_and_logger_failures_do_not_change_results(
     assert len(reports) == 3
 
 
-@pytest.mark.parametrize("at", ["InvocationStarted", "InvocationCompleted"])
+@pytest.mark.parametrize(
+    "at", ["InvocationStarted", "NodeStarted", "NodeCompleted", "InvocationCompleted"]
+)
 async def test_sink_control_signals_propagate_without_duplicate_terminal_events(
     at: str,
 ) -> None:
@@ -749,14 +751,108 @@ async def test_sink_control_signals_propagate_without_duplicate_terminal_events(
             if event.event_type == at:
                 raise asyncio.CancelledError
 
-    sink = Stop("basic")
+    sink = Stop("standard" if at.startswith("Node") else "basic")
     invocation = Invocation(single(Operator("id", identity)), input=1, event_sink=sink)
     with pytest.raises(asyncio.CancelledError):
         await invocation.run()
-    status = "cancelled" if at == "InvocationStarted" else "completed"
+    status = "completed" if at == "InvocationCompleted" else "cancelled"
     assert invocation.result.state.status == status
     assert len(sink.of("InvocationCancelled") + sink.of("InvocationCompleted")) == 1
     assert not invocation.result.errors
+    if at == "NodeStarted":
+        assert len(sink.of("NodeCancelled")) == 1
+        assert not sink.of("NodeCompleted") and not sink.of("OperatorCallStarted")
+    elif at == "NodeCompleted":
+        assert len(sink.of("NodeCompleted")) == 1 and not sink.of("NodeCancelled")
+
+
+@pytest.mark.parametrize(
+    ("interrupted", "signal", "terminal"),
+    [
+        ("OperatorCallStarted", "slot-cancel", "OperatorCallCancelled"),
+        ("OperatorCallStarted", "driver-cancel", "OperatorCallCancelled"),
+        ("OperatorCallStarted", "defect", "OperatorCallFailed"),
+        ("OperatorCallCompleted", "slot-cancel", "OperatorCallCompleted"),
+        ("OperatorCallSuspended", "slot-cancel", "OperatorCallSuspended"),
+    ],
+)
+async def test_operator_call_settles_once_when_event_delivery_is_interrupted(
+    interrupted: str,
+    signal: str,
+    terminal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autoagent.core import _event_recording
+    from autoagent.core.runtime import runtime, state
+
+    class SinkDefect(BaseException):
+        pass
+
+    defect = SinkDefect("interrupted append")
+    invoked = []
+    clock = 0
+    delivery_ns = 10_000_000
+
+    def monotonic_ns() -> int:
+        return clock
+
+    for module in (_event_recording, runtime, state):
+        monkeypatch.setattr(module, "monotonic_ns", monotonic_ns)
+
+    class Interrupt(Sink):
+        def append(self, event: RuntimeEvent) -> None:
+            nonlocal clock
+            super().append(event)
+            if event.event_type == interrupted:
+                clock += delivery_ns
+                if signal == "defect":
+                    raise defect
+                if signal == "driver-cancel":
+                    drive.cancel()
+                raise asyncio.CancelledError
+
+    def work(value: int) -> int | Suspension:
+        invoked.append(value)
+        if interrupted == "OperatorCallSuspended":
+            return RuntimeAPI.current().suspend(request=value, output=value)
+        return value
+
+    def finish(value: int, answer: int) -> int:
+        return value + answer
+
+    sink = Interrupt("standard")
+    invocation = Invocation(
+        single(Operator("work", work, continuations={"finish": finish})),
+        input=1,
+        event_sink=sink,
+    )
+    drive = asyncio.create_task(invocation.run())
+    if signal == "driver-cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await drive
+        assert invocation.result.state.status == "cancelled"
+    elif signal == "defect":
+        with pytest.raises(SinkDefect) as received:
+            await drive
+        assert received.value is defect
+        assert invocation.result.state.status == "failed"
+    else:
+        with pytest.raises(RuntimeError, match="Execution segment was cancelled"):
+            await drive
+        assert invocation.result.state.status == "failed"
+
+    assert invoked == ([] if interrupted == "OperatorCallStarted" else [1])
+    assert not invocation.result.errors and not invocation.result.state.suspensions
+    calls = [
+        event for event in sink.events if event.event_type.startswith("OperatorCall")
+    ]
+    assert [event.event_type for event in calls] == ["OperatorCallStarted", terminal]
+    started, settled = calls
+    assert all(settled.payload[key] == value for key, value in started.payload.items())
+    assert settled.timing.execution_ns == 0
+    [node] = sink.of("NodeCancelled")
+    assert node.timing.event_overhead_ns == delivery_ns
+    assert settled.sequence < node.sequence < sink.events[-1].sequence
 
 
 async def test_running_response_is_delivered_at_acceptance_without_resumed_event() -> (

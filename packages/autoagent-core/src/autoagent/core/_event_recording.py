@@ -122,7 +122,8 @@ class EventRecorder:
         data: Any = _NO_DATA,
         started: int | None = None,
         node: NodeTrace | None = None,
-    ) -> int:
+        starting_call: CallTrace | None = None,
+    ) -> None:
         if started is None:
             started = monotonic_ns()
         previous_overhead = self.overhead_ns
@@ -161,7 +162,9 @@ class EventRecorder:
             if node is not None:
                 node.overhead_ns += duration - (self.overhead_ns - previous_overhead)
             self.overhead_ns = previous_overhead + duration
-        return finished
+            if starting_call is not None:
+                # Settle the recorded start even if delivery interrupted the call.
+                starting_call.started_ns = finished
 
     def start_node(self, key: OccurrenceKey, incoming: tuple[Activation, ...]) -> None:
         now = monotonic_ns()
@@ -358,13 +361,14 @@ class CallTrace:
             queue_ns = now - self.ready
         timing = RuntimeEventTiming(queue_ns=queue_ns) if queue_ns is not None else None
         self.chunks = 0 if streaming else None
-        self.started_ns = self.node.recorder.emit(
+        self.node.recorder.emit(
             "OperatorCallStarted",
             self.payload,
             timing=timing,
             data=data,
             started=now,
             node=self.node,
+            starting_call=self,
         )
 
     def end(

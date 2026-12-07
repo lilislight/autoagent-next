@@ -11,6 +11,14 @@
 
 原版的定向审查用例出现 9 项失败。修复后的用例覆盖单条与批量响应、fail-fast 时同时存在挂起和活跃工作、显式与原生取消、Map 同级失败、普通与 eager Task Factory。Retry 和 Timeout 的实际调度及预算计算保持原路径。计时统计覆盖明确的采集窗口，间接 event loop 阻塞仍属于真实经过时间，Event 尚未发生的自身交付开销不计入自己的汇总。
 
+### 最终复审修复
+
+在 `642aaff` 上确认，`OperatorCallStarted` 已进入 Sink 后，交付抛出 `CancelledError` 或其他 `BaseException` 会使 `started_ns` 留空。两个取消场景缺少 `OperatorCallCancelled`，另一个异常场景缺少 `OperatorCallFailed`。Recorder 现在在交付的 `finally` 中用已有的交付结束时间记录调用标记，既有取消与失败路径据此发出一次配对事件。该时间点在 Sink 之后，确定性计时用例确认耗时只计入日志开销。
+
+复核并测试了 `OperatorCallCompleted`、`OperatorCallSuspended`、Node 开始与完成，以及 Invocation 开始与终态的交付中断。调用和 Node 的已结算事件保持单次交付。原生 Drive 取消、slot 意外取消及其他 `BaseException` 沿用原有传播路径。
+
+本次相关回归 216 项、Core 全量 524 项通过，均启用 `-W error::RuntimeWarning`。Ruff lint 和变更文件的格式检查通过。本次验证限于这些测试与检查，未重跑隔离 Core、workspace 全量、构建和 Benchmark。修复后源码树为 `15a9e5fd261a33e42ed308a32e2adba27c53fc59`，下文归档的性能数据仍对应原有源码树。
+
 ## 成本定位
 
 使用 10,000 Unit、容量 16 的 Map 和 1,000 节点链。普通计数 Sink 的端到端耗时独立于探针采集。另用 cProfile 记录函数独占时间，用交付探针按 Event Type 汇总开始采集至交付结束的区间，再扣除探针测得的 Sink 函数体。探针带固定成本，下表用于比较相同探针下的构成，不与端到端耗时求和。另有四种短 Workflow 的 50 轮样本，覆盖全部 24 种 Event 的次数、单条平均所需的原始分子及累计开销。
