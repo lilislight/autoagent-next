@@ -47,6 +47,15 @@
 
 每轮 30 项核心负载各预热一次、测量五次；相对耗时变化中位数 +0.13%、+0.85%（正反顺序），未发现需扩大优化范围的性能问题。交互及驻存样本、限制以报告为准。
 
+## Phase 4.1 Node & Edge Settlement Semantics
+
+验收源码：[`4c84005`](https://github.com/lilislight/autoagent-next/commit/4c84005eab623511b5075eff570bf9a7f03b8292)，Core 源码树 `60b238f47b3a7547220eebaa2374cbc68dc4e73d`。最后一轮测量候选为 `a4e024494d4199fa3dbf30bb0960065afb8def10`（源码树 `179524317a05db3e7179c299650bef7073f6b0ea`），基线为 `4892ff6`。最终 R1 失败路径修复未重测。
+
+- [归档目录](../../benchmarks/phase4.1-settlement-semantics/) · [比较脚本](../../benchmarks/phase4.1-settlement-semantics/run_comparison.py) · [实现与验证报告](REPORT-PHASE4.1.md)。
+- 最新四批：[基线首批](../../benchmarks/phase4.1-settlement-semantics/review-fixes/phase3-baseline-first.json) · [候选首批](../../benchmarks/phase4.1-settlement-semantics/review-fixes/phase41-candidate-first.json) · [候选第二批](../../benchmarks/phase4.1-settlement-semantics/review-fixes/phase41-candidate-second.json) · [基线第二批](../../benchmarks/phase4.1-settlement-semantics/review-fixes/phase3-baseline-second.json)。
+
+30 项 quick 负载每批预热一次、测量九次；合并每侧 18 个样本，逐项相对耗时变化中位数 -0.69%，22/30 降低。原始 JSON 已核对，未独立重跑；仅代表前一候选源码及指定环境，最终修复的性能接受基于变更范围和已有证据。
+
 ## 使用当前 Phase 3.1 脚本
 
 从仓库根目录运行，根据需求选择工作负载，不需要每次修改都执行全部 Benchmark。以下使用新结果文件名，正式测量将 LOCAL 替换为实际 revision；Invocation Control 脚本的历史接口不接受 --revision，需另行记录 revision、环境和参数。

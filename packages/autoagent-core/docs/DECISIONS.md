@@ -250,7 +250,7 @@
 
 ## DEC-022 — Node 完成与 Edge/调度结算语义分离
 
-**状态：已确认（Phase 4.1，待实现）；补充 DEC-006、DEC-010。出边整体失败的初版范围约束由负责人后续确认替代。**
+**状态：已验收（Phase 4.1，`4c84005`）；补充 DEC-006、DEC-010。出边整体失败的初版范围约束由负责人后续确认替代。**
 
 决策：Node 在最终业务输出有效、OutputBinding（如有）成功提交后完成。Edge Condition 属于 Edge 而非 Node；其失败不撤销 Source Node 完成或已提交 Context，确认错误独立标识 Edge。后续 Scheduler 错误保持原 Invocation 级归属，不回退已完成 Node。逻辑边界分离不要求物理执行拆分、额外 Task、独立持久状态或新的控制边界。
 

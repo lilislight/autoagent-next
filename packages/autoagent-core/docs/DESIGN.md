@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892ff66e971eb66c59f6baa20a2b15babdcaddf`。Phase 4 已进入设计讨论；Phase 4.1 的 Node 与 Edge 结算语义修正已确认、待实现，其他记录与恢复契约尚待设计。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。Phase 4.2 Runtime Event 继续设计讨论，具体事件契约与其他恢复契约尚待确认。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。

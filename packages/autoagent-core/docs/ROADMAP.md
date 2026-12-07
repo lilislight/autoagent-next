@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892ff66e971eb66c59f6baa20a2b15babdcaddf`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据，并单独验证了最新通知原语的同 loop 唤醒、异 loop 隔离、合并版本检测和等待取消，未独立执行完整 Core 测试套件。
+Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 3.2 曾单独验证通知原语；本次 Phase 4.1 复审未独立执行测试套件。
 
 ## 2. 里程碑总览
 
@@ -18,7 +18,8 @@ Phase 1、2、3（含 3.1、3.2）已验收，当前源码验收基线为 `4892f
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
 | 4 | Event & State Recovery | 设计讨论中 |
-| 4.1 | Node & Edge Settlement Semantics | 需求已确认，待实现 |
+| 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
+| 4.2 | Runtime Event | 设计讨论中 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -97,9 +98,17 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 在 Runtime Event 实现前修正已有执行语义：Node 业务完成与 Edge/调度结算独立，Condition 失败归属 Edge，不回退 Source Node 完成；按既有 FailurePolicy 结算独立 Edge 结果，continue_running_branch 允许同源成功且依赖合法的后继继续；保持 Join/Loop 调度规则和数据驻存机制。无需新增事件系统、恢复机制或新的执行控制。
 
-状态：需求已确认，待 Coding Agent 实现。基线源码 `4892ff6`。
+状态：**已验收（负责人确认）**。基线 `4892ff6`，混合出边需求 `f9e4875`，最终验收提交 [`4c84005`](https://github.com/lilislight/autoagent-next/commit/4c84005eab623511b5075eff570bf9a7f03b8292)，Core 源码树 `60b238f47b3a7547220eebaa2374cbc68dc4e73d`。
 
-资料：[Phase 4.1 需求](requirements/PHASE4.1.md) · [DEC-022](DECISIONS.md#dec-022--node-完成与-edge调度结算语义分离)。
+验收依据：Node 完成与 Edge failure 独立、三种 FailurePolicy、混合出边、Join、Loop、Scope 清理及数据释放通过源码与测试审查。R1 混合失败顺序风险由实现方在旧版复现（三个漏报用例），最终修复保留成功边界 ID 和 Condition failure 来源，避免首次失败类型决定冲突校验；不保留业务载荷。最终报告 Core 全量 467、Loop 79 tests 通过，lint、Python 格式及 diff 检查通过；此前版本 workspace/isolated 各 457、build 通过。最终小修复未重跑 workspace/isolated/build 或 Benchmark。Review Agent 未独立执行上述测试。
+
+性能：最终小修复之前的 `a4e0244` 对比 `4892ff6`，同环境 quick 矩阵四批，每项每侧 18 样本；Review Agent 从原始 JSON 重算 30 项逐项相对耗时中位数 -0.69%，22 项降低，驻存样例无明显退化。接受该证据及最终失败路径修复范围，不把历史测量写成最终源码实测。
+
+资料：[Phase 4.1 需求](requirements/PHASE4.1.md) · [实现与 R1 修复报告](reports/REPORT-PHASE4.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md) · [DEC-022](DECISIONS.md#dec-022--node-完成与-edge调度结算语义分离)。
+
+### Phase 4.2 — Runtime Event（设计讨论中）
+
+目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。继续确定事件对象、记录级别、采集/交付时机及时间统计；不提前实现 User Event 或 Recovery，不将日志变成执行或恢复的强制前置条件。具体需求待负责人确认后另发。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -109,6 +118,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 3 已验收结束。以 `4892ff6` 为基线先实现并审查 Phase 4.1 的 Node/Edge 结算语义修复。其余 Phase 4 的 Runtime Event、User Event、Recovery 仍在设计讨论中；未确认的事件类型、记录契约与恢复机制不启动实现。Phase 5 仍待设计。
+Phase 4.1 已验收结束。以 `4c84005` 为基线继续 Phase 4.2 Runtime Event 设计讨论，先确定事件类型、粒度与记录边界，形成需求后再实现。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
