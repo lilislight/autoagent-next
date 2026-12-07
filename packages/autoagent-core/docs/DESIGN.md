@@ -4,14 +4,14 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。Phase 4.2 Runtime Event 需求已确认、待实现；User Event 与 Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。Phase 4.3 User Event 进入设计讨论，Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
 - [Phase 3.1 需求](requirements/PHASE3.1.md)、[综合审查](reviews/PHASE3.1-REVIEW.md)、[语义保护补充审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
 - [Phase 3.2 需求](requirements/PHASE3.2.md)：Invocation Interaction，补充 Respond 与 Watch，扩展 Run 准入。
 - [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
-- [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink。
+- [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink；[Phase 4.2.1](requirements/PHASE4.2.1.md) 修复及性能优化、[最终报告](reports/REPORT-PHASE4.2.1.md)。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 

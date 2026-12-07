@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收基线为 `4c84005eab623511b5075eff570bf9a7f03b8292`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 3.2 曾单独验证通知原语；本次 Phase 4.1 复审未独立执行测试套件。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 4.2 最终复审未独立执行测试套件。
 
 ## 2. 里程碑总览
 
@@ -19,8 +19,9 @@ Phase 1、2、3（含 3.1、3.2）及 Phase 4.1 已验收，当前源码验收�
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
 | 4 | Event & State Recovery | 设计讨论中 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
-| 4.2 | Runtime Event | 初版已实现，待修复及验收 |
-| 4.2.1 | Runtime Event 修复与性能优化 | 需求已确认，待实现 |
+| 4.2 | Runtime Event | 已验收：3cded05 |
+| 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
+| 4.3 | User Event | 设计讨论中 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -88,7 +89,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
 待共同设计：
-- Runtime Event、执行时间和 trace：Phase 4.2 需求已确认；User Event 仍待设计。
+- Runtime Event、执行时间和 trace：Phase 4.2 已验收；User Event 进入 Phase 4.3 设计讨论。
 - Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
 - Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
 - Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
@@ -111,11 +112,21 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。范围：Basic/Standard/Full、24 种 Event（Basic 17 种）、公共结构与 Timing/Payload/Data、同步 Sink 交付与异常隔离、按级别采集、数据所有权及性能验证。不提前实现 User Event 或 Recovery。
 
-状态：**初版已实现，尚未验收**。基线 `4c84005`，初版 `1522c15`。Review 核对源码、测试和原始 Benchmark，发现取消清理与异常传播、时间统计等待修复问题；未独立运行测试。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [实现报告](reports/REPORT-PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
+状态：**已验收（负责人确认）**。基线 `4c84005`，初版 `1522c15`，最终验收提交 [`3cded05`](https://github.com/lilislight/autoagent-next/commit/3cded05c08249308692c7c323a3e10eb76d4529a)，Core 源码树 `54b6c26f594ee19fc490e55f1ad6116eb08b8a2f`。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [实现报告](reports/REPORT-PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
 
 #### Phase 4.2.1 — 修复与性能优化
 
-状态：**需求已确认，待实现**。以 `1522c15` 为基线修复 Review 问题，调查各 Event 的实际成本与主要瓶颈，优先无损精简；涉及已确认记录契约的删减另行确认。详见 [Phase 4.2.1 需求](requirements/PHASE4.2.1.md)。
+状态：**已验收，Phase 4.2 结束**。以 `1522c15` 为基线修复 R1–R4，调查各 Event 成本，复用 slot 级 CallTrace 与不可变身份，减少重复构造。性能候选 `642aaff`；后续 `9b5cae0` 修复 Started 交付中断，`3cded05` 修复 Map 失败时挂起失效与交付顺序、取消原因一致性。未删除已确认的 Event 或字段。
+
+验收证据：最终实现方报告定向 13、相关控制/驻存 181、Core 全量 529 tests 通过，lint/变更文件格式检查通过；此前 `642aaff` 报告 Core/workspace/isolated 各 517、build 通过。最终两次小修复未重跑 workspace/isolated、build 或 Benchmark；Review Agent 未独立运行测试。最终接受基于源码差异、针对性测试、已有性能证据及变更范围。
+
+性能：`642aaff` 源码树 `06bff2e801f9354625591547b25406a82e899bee`，三版本正反两轮各五个样本；Review Agent 重算 50K Map Standard 489.99→406.60 ms（-17.02%）、Full 504.08→421.39 ms（-16.40%），Off 133.65→134.36 ms，Basic 133.64→133.94 ms，Event 数量不变。接受当前成本，不继续扩大优化范围；不将前一候选的测量标成最终源码实测。
+
+资料：[Phase 4.2.1 需求](requirements/PHASE4.2.1.md) · [修复与性能报告](reports/REPORT-PHASE4.2.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md)。
+
+### Phase 4.3 — User Event（设计讨论中）
+
+目标：讨论独立于 Runtime Event、Watch 和 Recovery 的业务/UI 事件能力。具体使用场景、是否及如何由 Operator/Hook/Stream 发出、数据契约、交付和错误处理、与执行边界的关系均待负责人确认。先讨论，不启动实现，不预设用户事件必须具备持久化、回放或控制能力。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -125,6 +136,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.1 已验收结束，Phase 4.2 初版已实现。先完成 [Phase 4.2.1](requirements/PHASE4.2.1.md) 的修复、性能调查及优化，提交报告后复审，由负责人验收。User Event、Recovery 与 Phase 5 仍待后续设计；未确认契约不启动实现。
+Phase 4.2（含 4.2.1）已验收结束。以 `3cded05` 为源码基线进入 Phase 4.3 User Event 设计讨论；具体需求经负责人确认后再实现。Recovery 与 Phase 5 仍待后续设计。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

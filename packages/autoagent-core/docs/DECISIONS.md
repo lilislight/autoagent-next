@@ -262,7 +262,7 @@
 
 ## DEC-023 — Runtime Event 是分级、即时交付的独立执行日志
 
-**状态：已确认（Phase 4.2，待实现）；收敛 DEC-018 的 Event 方向，补充 DEC-020/022。**
+**状态：已验收（Phase 4.2/4.2.1，`3cded05`）；收敛 DEC-018 的 Event 方向，补充 DEC-020/022。**
 
 决策：在直接执行 Core 上增加可选同步 RuntimeEventSink，Level 为 Basic/Standard/Full，不配置即关闭。Basic 覆盖 Graph 实际运行事实及必要等待；Standard 补充实际调用、Hook 和内部计时；Full 仅补充业务 Data。统一公共身份、timestamp、Timing、非业务 Payload 与直接业务 Data；不增加 Event UUID 或 Call ID。合并 Routing 的实际判断和提交，不逐 Edge 记录正常结果；Call 身份表达 Unit/Attempt/Segment，合并挂起与 Call 终点，整批响应只记录一次；不记录 Ready/Blocked/Skip、独立 Loop/Watch、默认聚合或逐 Chunk。OutputBinding 只记录实际提交的修改。
 

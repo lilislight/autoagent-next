@@ -56,6 +56,15 @@
 
 30 项 quick 负载每批预热一次、测量九次；合并每侧 18 个样本，逐项相对耗时变化中位数 -0.69%，22/30 降低。原始 JSON 已核对，未独立重跑；仅代表前一候选源码及指定环境，最终修复的性能接受基于变更范围和已有证据。
 
+## Phase 4.2 Runtime Event / Phase 4.2.1
+
+验收源码：[`3cded05`](https://github.com/lilislight/autoagent-next/commit/3cded05c08249308692c7c323a3e10eb76d4529a)，Core 源码树 `54b6c26f594ee19fc490e55f1ad6116eb08b8a2f`。初版 `1522c15` 源码树 `663b7f025dbebdadc14acfaa3a33fdcf8a372acb`，修复性能候选 `642aaff` 源码树 `06bff2e801f9354625591547b25406a82e899bee`。最终 `9b5cae0` 与 `3cded05` 小修复未重跑 Benchmark。
+
+- [初版归档及脚本](../../benchmarks/phase4.2-runtime-event/) · [初版报告](REPORT-PHASE4.2.md)。
+- [三版本对照、成本探针、原始数据与仅修复补丁](../../benchmarks/phase4.2-runtime-event/review-fixes/) · [最终修复报告](REPORT-PHASE4.2.1.md)。
+
+同环境三版本正反两轮，每轮每个场景预热一次、测量五次。合并每侧十个样本，50K Map Standard 489.99→406.60 ms（-17.02%），Full 504.08→421.39 ms（-16.40%）；全部 44 项配置 Event 数量不变，指定驻存样例无明显退化。原始数据已核对，未独立重测。以上仅对应 `642aaff` 与历史基线；最终验收接受小修复范围及已有证据。
+
 ## 使用当前 Phase 3.1 脚本
 
 从仓库根目录运行，根据需求选择工作负载，不需要每次修改都执行全部 Benchmark。以下使用新结果文件名，正式测量将 LOCAL 替换为实际 revision；Invocation Control 脚本的历史接口不接受 --revision，需另行记录 revision、环境和参数。
