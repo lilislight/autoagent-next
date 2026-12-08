@@ -85,6 +85,7 @@ async def execute_segment(
     continuation: tuple[str, Any, Any] | None,
     access: _SlotAccess,
     call: CallTrace | None = None,
+    on_chunk: Callable[[Any], None] | None = None,
 ) -> Any:
     if continuation is None:
         handler = node.entry
@@ -104,7 +105,7 @@ async def execute_segment(
     try:
         if budget is None:
             result = await _invoke(
-                node, handler, args, input_value, context, None, call
+                node, handler, args, input_value, context, None, call, on_chunk
             )
         else:
             clock = asyncio.get_running_loop().time
@@ -115,7 +116,14 @@ async def execute_segment(
                 async with timer:
                     try:
                         result = await _invoke(
-                            node, handler, args, input_value, context, deadline, call
+                            node,
+                            handler,
+                            args,
+                            input_value,
+                            context,
+                            deadline,
+                            call,
+                            on_chunk,
                         )
                     except TimeoutError:
                         body_raised_timeout = True
@@ -195,6 +203,7 @@ async def _invoke(
     context: Mapping[str, Any],
     deadline: float | None,
     call: CallTrace | None,
+    on_chunk: Callable[[Any], None] | None,
 ) -> Any:
     try:
         result = (
@@ -214,7 +223,9 @@ async def _invoke(
         except Exception as exc:
             raise _handler_failure(exc) from exc
         del result
-        return await _reduce(node, kind, stream, input_value, context, deadline, call)
+        return await _reduce(
+            node, kind, stream, input_value, context, deadline, call, on_chunk
+        )
     # Only exact built-ins can skip checking the returned object's protocols.
     kind = type(result)
     if (
@@ -247,16 +258,20 @@ async def _reduce(
     context: Mapping[str, Any],
     deadline: float | None,
     call: CallTrace | None,
+    on_chunk: Callable[[Any], None] | None,
 ) -> Any:
     reducer = node.definition.stream.reducer
     ctx = StreamContext(context, None if input_value is UNSET else input_value)
+    capture_chunk = node.contract.chunk.capture
 
     def add(state: Any, chunk: Any) -> Any:
         _check_deadline(deadline)
         try:
-            captured = node.contract.chunk.capture(chunk)
+            captured = capture_chunk(chunk)
         except ContractError as exc:
             raise ExecutionFailure("chunk_contract", exc) from exc
+        if on_chunk is not None:
+            on_chunk(captured)
         return _reducer_call(reducer.add, ctx, state, captured)
 
     add_chunk = add
@@ -272,25 +287,58 @@ async def _reduce(
     try:
         _check_deadline(deadline)
         state = _reducer_call(reducer.initial, ctx)
-        try:
-            if kind == "async":
-                async for chunk in source:
-                    state = add_chunk(state, chunk)
-                    del chunk
-            else:
-                for chunk in source:
-                    state = add_chunk(state, chunk)
-                    del chunk
-        except ExecutionFailure:
-            raise
-        except Exception as exc:
-            raise _handler_failure(exc) from exc
+        if on_chunk is not None:
+            # Catch source failures at the pull site so recorder defects escape
+            # as Core errors instead of being classified as operator failures.
+            state = await _consume_mapped(kind, source, add_chunk, state)
+        else:
+            try:
+                if kind == "async":
+                    async for chunk in source:
+                        state = add_chunk(state, chunk)
+                        del chunk
+                else:
+                    for chunk in source:
+                        state = add_chunk(state, chunk)
+                        del chunk
+            except ExecutionFailure:
+                raise
+            except Exception as exc:
+                raise _handler_failure(exc) from exc
         _check_deadline(deadline)
         result = _reducer_call(reducer.finish, ctx, state)
         failed = False
         return result
     finally:
         await _close_stream(source, suppress=failed)
+
+
+async def _consume_mapped(
+    kind: StreamKind,
+    source: Iterable[Any] | AsyncIterator[Any],
+    add: Callable[[Any, Any], Any],
+    state: Any,
+) -> Any:
+    is_async = kind == "async"
+    try:
+        iterator = aiter(source) if is_async else iter(source)
+    except ExecutionFailure:
+        raise
+    except Exception as exc:
+        raise _handler_failure(exc) from exc
+    while True:
+        try:
+            chunk = await anext(iterator) if is_async else next(iterator)
+        except (StopIteration, StopAsyncIteration) as exc:
+            if is_async == isinstance(exc, StopAsyncIteration):
+                return state
+            raise _handler_failure(exc) from exc
+        except ExecutionFailure:
+            raise
+        except Exception as exc:
+            raise _handler_failure(exc) from exc
+        state = add(state, chunk)
+        del chunk
 
 
 async def _close_stream(source: Any, *, suppress: bool) -> None:

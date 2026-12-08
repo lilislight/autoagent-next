@@ -31,6 +31,15 @@ from .runtime import (
     SuspensionInfo,
 )
 from .suspension import RuntimeAPI, Suspension
+from .user_events import (
+    UserEvent,
+    UserEventContext,
+    UserEventHandler,
+    UserEventMapper,
+    UserEventPhase,
+    UserEventSink,
+    UserEventSpec,
+)
 from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
@@ -98,6 +107,13 @@ __all__ = [
     "SuspensionInfo",
     "TimeoutPolicy",
     "UnitTimeoutError",
+    "UserEvent",
+    "UserEventContext",
+    "UserEventHandler",
+    "UserEventMapper",
+    "UserEventPhase",
+    "UserEventSink",
+    "UserEventSpec",
     "ValueContract",
     "Workflow",
     "WorkflowCompileError",

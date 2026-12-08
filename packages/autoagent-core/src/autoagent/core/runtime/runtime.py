@@ -7,6 +7,7 @@ import logging
 from collections import defaultdict
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from heapq import heappush
 from time import monotonic_ns
 from typing import Any
@@ -23,6 +24,7 @@ from .._event_recording import (
     event_exception,
     seconds_ns,
 )
+from .._user_event_recording import UserEventCall, UserEventRecorder
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
 from ..contract import UNSET
@@ -48,6 +50,7 @@ from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
+from ..user_events import UserEventSink
 from ..values import (
     EMPTY_CONTEXT,
     _FrozenList,
@@ -131,6 +134,7 @@ class Invocation:
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
         event_sink: RuntimeEventSink | None = None,
+        user_event_sink: UserEventSink | None = None,
     ) -> None:
         if invocation_id is not None and (
             not isinstance(invocation_id, str) or not invocation_id.strip()
@@ -155,6 +159,8 @@ class Invocation:
         self._terminal: InvocationResult | None = None
         self._owner: asyncio.AbstractEventLoop | None = None
         self._active: _Drive | None = None
+        if user_event_sink is not None:
+            self._state.user_events = UserEventRecorder(self.id, user_event_sink)
         if event_sink is not None:
             events = self._state.events = EventRecorder(self.id, event_sink)
             started = monotonic_ns()
@@ -312,6 +318,7 @@ class Invocation:
                 )
         events = state.events
         ready_ns = monotonic_ns() if events is not None and events.standard else None
+        user_responses = None
         for suspension_id, response in batch.items():
             waiting = state.suspensions.pop(suspension_id)
             del state.observation.suspensions[suspension_id]
@@ -324,6 +331,18 @@ class Invocation:
                 events.nodes[waiting.occurrence].accept_response(
                     waiting.unit.index, ready_ns
                 )
+            if waiting.user_call is not None:
+                if user_responses is None:
+                    user_responses = []
+                user_responses.append(
+                    (
+                        suspension_id,
+                        waiting.occurrence,
+                        waiting.continuation,
+                        waiting.user_call,
+                    )
+                )
+        del waiting
         state.observation.publish()
         if events is not None:
             started = monotonic_ns()
@@ -333,6 +352,17 @@ class Invocation:
                 data=event_data(batch) if events.full else _NO_DATA,
                 started=started,
             )
+        if user_responses is not None:
+            for suspension_id, key, continuation, user_call in user_responses:
+                state.user_events.map(
+                    ir.node(key[0]).user_events["responded"],
+                    "responded",
+                    key,
+                    batch[suspension_id],
+                    call=user_call,
+                    suspension_id=suspension_id,
+                    continuation_name=continuation,
+                )
         return owner, state
 
     def _admit(
@@ -685,6 +715,22 @@ async def _run_slot(
     initial_budget = None if timeout is None else timeout.seconds
     steps = 0
     events = state.events
+    user_events = state.user_events
+    mappers = node.user_events if user_events is not None else None
+    chunk_mapper = call_mapper = suspend_mapper = response_mapper = None
+    if mappers is not None:
+        chunk_mapper = mappers.get("chunk")
+        call_mapper = mappers.get("call_output")
+        suspend_mapper = mappers.get("suspended")
+        response_mapper = mappers.get("responded")
+    track_segments = (
+        any(
+            mapper is not None
+            for mapper in (chunk_mapper, call_mapper, suspend_mapper, response_mapper)
+        )
+        if mappers is not None
+        else False
+    )
     trace = events.nodes[key] if events is not None else None
     call = None
     if trace is not None:
@@ -721,6 +767,26 @@ async def _run_slot(
                         queued,
                     )
                 events.charge(bookkeeping, trace)
+            user_call = on_chunk = None
+            if track_segments:
+                segment_index = 1 if fresh else unit.user_segment
+                handler_name = None if continuation is None else continuation[0]
+                if chunk_mapper is not None:
+                    handler = (
+                        node.entry
+                        if handler_name is None
+                        else node.continuations[handler_name]
+                    )
+                    if handler.stream_kind is not None:
+                        user_call = UserEventCall(
+                            index,
+                            1 if fresh else unit.attempt,
+                            segment_index,
+                            handler_name,
+                        )
+                        on_chunk = partial(
+                            user_events.map, chunk_mapper, "chunk", key, call=user_call
+                        )
             segment = execute_segment(
                 node,
                 execution.inputs[index] if options is not None else execution.inputs,
@@ -729,6 +795,7 @@ async def _run_slot(
                 continuation,
                 access,
                 call,
+                on_chunk,
             )
             del continuation
             try:
@@ -765,6 +832,8 @@ async def _run_slot(
                 else:
                     unit.attempt += 1
                     unit.budget = initial_budget
+                    if track_segments:
+                        unit.user_segment = 1
                 deadline = None
                 if delay:
                     state.retry_order += 1
@@ -816,7 +885,21 @@ async def _run_slot(
                 if isinstance(output, SegmentSuspension):
                     if fresh:
                         unit = Unit(index)
-                    suspension_id = _suspend(state, key, node, execution, unit, output)
+                    if track_segments:
+                        unit.user_segment = segment_index + 1
+                    if suspend_mapper is not None or response_mapper is not None:
+                        user_call = UserEventCall(
+                            index, unit.attempt, segment_index, handler_name
+                        )
+                    suspension_id = _suspend(
+                        state,
+                        key,
+                        node,
+                        execution,
+                        unit,
+                        output,
+                        user_call if response_mapper is not None else None,
+                    )
                     if trace is not None:
                         _record_suspension(
                             trace,
@@ -827,6 +910,17 @@ async def _run_slot(
                             handler_name,
                             call,
                             stopped,
+                        )
+                    if suspend_mapper is not None:
+                        user_events.map(
+                            suspend_mapper,
+                            "suspended",
+                            key,
+                            output.output,
+                            call=user_call,
+                            suspension_id=suspension_id,
+                            continuation_name=output.continuation,
+                            request=output.request,
                         )
                 else:
                     execution.remaining -= 1
@@ -843,6 +937,17 @@ async def _run_slot(
                             "OperatorCallCompleted",
                             data=output if trace.full else _NO_DATA,
                             stopped_ns=stopped,
+                        )
+                    if call_mapper is not None:
+                        if user_call is None:
+                            user_call = UserEventCall(
+                                index,
+                                1 if fresh else unit.attempt,
+                                segment_index,
+                                handler_name,
+                            )
+                        user_events.map(
+                            call_mapper, "call_output", key, output, call=user_call
                         )
                 del output
             finally:
@@ -918,11 +1023,12 @@ def _suspend(
     execution: NodeExecution,
     unit: Unit,
     suspended: SegmentSuspension,
+    user_call: UserEventCall | None,
 ) -> str:
     suspension_id = uuid4().hex
     unit.budget = suspended.budget
     state.suspensions[suspension_id] = WaitingSegment(
-        key, unit, suspended.continuation, suspended.output
+        key, unit, suspended.continuation, suspended.output, user_call
     )
     state.observation.suspensions[suspension_id] = SuspensionInfo(
         suspension_id, suspended.request
@@ -1009,6 +1115,12 @@ def _complete_node(
     occurrence.status = "completed"
     if events is not None:
         events.end_node(key, "NodeCompleted", data=output if events.full else _NO_DATA)
+    if (
+        state.user_events is not None
+        and node.user_events is not None
+        and (mapper := node.user_events.get("node_output")) is not None
+    ):
+        state.user_events.map(mapper, "node_output", key, output)
     if state.observation.errors and ir.failure_policy != "continue_running_branch":
         state.settle_completed_route(occurrence, output, None)
         return
@@ -1035,6 +1147,10 @@ def _node_failed(
     if state.events is not None:
         state.events.end_node(key, "NodeFailed", {"error": event_error(info)})
     _fail_route(workflow, state, occurrence, info)
+    if state.user_events is not None:
+        mappers = workflow.node(key[0]).user_events
+        if mappers is not None and (mapper := mappers.get("error")) is not None:
+            state.user_events.map(mapper, "error", key, event_error(info))
 
 
 def _fail_route(

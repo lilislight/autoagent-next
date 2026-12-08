@@ -10,6 +10,7 @@ from time import monotonic_ns
 from typing import Any, Literal
 
 from .._event_recording import EventRecorder
+from .._user_event_recording import UserEventCall, UserEventRecorder
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
@@ -51,6 +52,7 @@ class Unit:
     attempt: int = 1
     continuation: tuple[str, Any, Any] | None = None
     budget: float | None = None
+    user_segment: int = 1
 
 
 @dataclass(slots=True)
@@ -89,6 +91,7 @@ class WaitingSegment:
     unit: Unit
     continuation: str
     output: Any
+    user_call: UserEventCall | None = None
 
 
 class RuntimeState:
@@ -100,6 +103,7 @@ class RuntimeState:
         context: Mapping[str, Any],
     ) -> None:
         self.events: EventRecorder | None = None
+        self.user_events: UserEventRecorder | None = None
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value

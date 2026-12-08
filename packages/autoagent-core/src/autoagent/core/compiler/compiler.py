@@ -38,6 +38,7 @@ from ..contract import OperatorContract, ValueContract, callable_signature
 from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..suspension import Suspension
+from ..user_events import UserEventMapper, UserEventPhase
 from ..values import JsonValue
 from ..workflow import Workflow
 from .graph import analyze_loops
@@ -51,6 +52,7 @@ _UNIONS = {Union, UnionType}
 _JSON_ANNOTATIONS = (JsonValue, PydanticJsonValue)
 _JSON_SCALARS = (type(None), bool, int, float, str)
 _NO_EXTRA_ITEMS = getattr(typing_extensions, "NoExtraItems", None)
+_USER_EVENT_PHASES = frozenset(get_args(UserEventPhase))
 
 
 class WorkflowCompiler:
@@ -196,12 +198,13 @@ class WorkflowCompiler:
                                 "Aggregation requires a return annotation."
                             )
                         final = ValueContract(returned)
+                user_events = _user_event_mappers(node.user_events)
             except ContractError as exc:
                 raise WorkflowCompileError(
                     f"Node {node.id!r}: {exc}", code="NODE_CONTRACT_INVALID"
                 ) from exc
             compiled[node.id] = NodeIR(
-                node, contract, unit_output, final, entry, continuations
+                node, contract, unit_output, final, entry, continuations, user_events
             )
 
         for target_id, predecessors in incoming.items():
@@ -241,6 +244,22 @@ class WorkflowCompiler:
 def _identifier(value: str, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
+
+
+def _user_event_mappers(
+    mappers: Mapping[UserEventPhase, UserEventMapper] | None,
+) -> Mapping[UserEventPhase, UserEventMapper] | None:
+    if mappers is None:
+        return None
+    if not isinstance(mappers, Mapping):
+        raise ContractError("Node user_events must be a phase-to-mapper mapping.")
+    compiled = {}
+    for phase, mapper in mappers.items():
+        if not isinstance(phase, str) or phase not in _USER_EVENT_PHASES:
+            raise ContractError(f"Unknown User Event phase {phase!r}.")
+        _hook(mapper, 1, f"UserEventMapper[{phase}]")
+        compiled[phase] = mapper
+    return MappingProxyType(compiled) if compiled else None
 
 
 def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:
