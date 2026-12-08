@@ -271,3 +271,13 @@
 后果：日志可能缺失，外部不得以此作为完整恢复记录；同步 Sink 可阻塞实际执行。核心执行、Watch、控制、失败及所有权语义保持不变。未启用时跳过专用采集，启用时仅保留必要在途信息；不为未来 Recovery 预建机制。后续 User Event/Recovery 独立设计。
 
 依据：[Phase 4.2 需求](requirements/PHASE4.2.md) 及负责人逐项确认的记录级别、Event、Timing、Data、交付和所有权方案。
+
+## DEC-024 — User Event 在 Node 上按阶段声明式映射
+
+**状态：主要设计已确认（Phase 4.3，待实现）。**
+
+决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，不设置 persist。
+
+原因：Operator 可被不同 Node 复用，业务表达应独立于计算；Map 单 Call 输出可即时映射，无关高频 Chunk 不需要调用 Mapper；不为观察延长业务数据生命周期。
+
+后果：独立可选 Sink，按真实结算边界映射，保留执行控制与数据所有权。同步 Mapper/Sink、阶段名称、公开结果结构及异常处理是本轮落地方案，详见 [Phase 4.3](requirements/PHASE4.3.md)，若有契约冲突先确认。

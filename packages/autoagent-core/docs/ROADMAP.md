@@ -21,7 +21,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，�
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
-| 4.3 | User Event | 设计讨论中 |
+| 4.3 | User Event | 需求已整理，待实现 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -89,7 +89,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
 待共同设计：
-- Runtime Event、执行时间和 trace：Phase 4.2 已验收；User Event 进入 Phase 4.3 设计讨论。
+- Runtime Event、执行时间和 trace：Phase 4.2 已验收；Phase 4.3 User Event 需求已整理。
 - Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
 - Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
 - Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
@@ -124,9 +124,13 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 资料：[Phase 4.2.1 需求](requirements/PHASE4.2.1.md) · [修复与性能报告](reports/REPORT-PHASE4.2.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md)。
 
-### Phase 4.3 — User Event（设计讨论中）
+补充：7c5eeeeb 新增可选 LoggingRuntimeEventSink、测试与示例。源码审查确认保持 Off 和原有交付路径，未独立运行测试。
 
-目标：讨论独立于 Runtime Event、Watch 和 Recovery 的业务/UI 事件能力。具体使用场景、是否及如何由 Operator/Hook/Stream 发出、数据契约、交付和错误处理、与执行边界的关系均待负责人确认。先讨论，不启动实现，不预设用户事件必须具备持久化、回放或控制能力。
+### Phase 4.3 — User Event
+
+目标：独立业务/UI 事件。Node 分阶段绑定 Mapper，覆盖 Chunk、Call Output、Node Output、挂起/响应与最终 Node 错误，仅提供当前结果及身份，不提供原始 Input 或完整 Invocation Context，不设计持久化。
+
+状态：**需求已整理，待实现**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink）。详见 [Phase 4.3 需求](requirements/PHASE4.3.md)。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -136,6 +140,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）已验收结束。以 `3cded05` 为源码基线进入 Phase 4.3 User Event 设计讨论；具体需求经负责人确认后再实现。Recovery 与 Phase 5 仍待后续设计。
+Phase 4.2（含 4.2.1）已验收结束。以 7c5eeeeb 为实现基线推进 [Phase 4.3 User Event](requirements/PHASE4.3.md)，完成后交审查验收。Recovery 与 Phase 5 仍待后续设计。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
