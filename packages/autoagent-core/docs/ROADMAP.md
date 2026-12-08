@@ -90,7 +90,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
 待共同设计：
-- Runtime Event、执行时间和 trace：Phase 4.2 已验收；Phase 4.3 User Event 初版已实现，4.3.1 待实现。
+- Runtime Event、执行时间和 trace、User Event：Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）均已验收。
 - Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
 - Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
 - Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
@@ -131,11 +131,17 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 目标：独立业务/UI 事件。Node 分阶段绑定 Mapper，覆盖 Chunk、Call Output、Node Output、挂起/响应与最终 Node 错误，仅提供当前结果及身份，不提供原始 Input 或完整 Invocation Context，不设计持久化。
 
-状态：**初版已实现，尚未验收**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink），候选 d0d0098。实现方报告 workspace/isolated 各 572 tests 通过，Off 相对基线变化 −0.17% 至 +1.20%；Review Agent 核对源码与报告，未独立执行测试。发现响应唤醒及异常隔离问题，Stream 路径一致性待验证。资料：[Phase 4.3 需求](requirements/PHASE4.3.md) · [实现报告](reports/REPORT-PHASE4.3.md)。
+状态：**已验收（负责人确认，含 Phase 4.3.1）**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink），候选 d0d0098。实现方报告 workspace/isolated 各 572 tests 通过，Off 相对基线变化 −0.17% 至 +1.20%；Review Agent 核对源码与报告，未独立执行测试。初版审查发现的响应唤醒、异常隔离及 Stream 路径一致性问题已在 Phase 4.3.1 中处理，最终验收以该阶段基线为准。资料：[Phase 4.3 需求](requirements/PHASE4.3.md) · [实现报告](reports/REPORT-PHASE4.3.md)。
 
 #### Phase 4.3.1 — EventSink 统一、配置与审查修复
 
-状态：**需求已确认，待实现**。基于 d0d0098 统一 EventSink（独立开关、两种 append、可选 LoggingEventSink），以 UserEvents 配置对象替代字典，并完成 R1–R3 验证及必要修复。不重新设计 Event 语义，不单独开启性能优化阶段。详见 [Phase 4.3.1 需求](requirements/PHASE4.3.1.md) 与 DEC-025。
+状态：**已验收（负责人于 2026-12-08 确认），Phase 4.3 结束**。基线 `d0d0098`，最终源码验收提交 [`1c573ae`](https://github.com/lilislight/autoagent-next/commit/1c573ae44df43a956c94ef61d0cc4348b7de6161)。统一 EventSink（独立开关、两种 append、可选 LoggingEventSink），以 UserEvents 配置对象替代字典，保留两类 Event 独立采集及语义。
+
+验收依据：R1–R5 已完成针对性修复及源码审查，未发现新增阻塞性问题。实现方报告 Core 全量、隔离及 workspace 各 676 tests 通过（RuntimeWarning 视为错误），Ruff lint、变更文件格式检查及 sdist/wheel 构建通过。Review Agent 未独立运行测试；最终修复未重跑全仓格式检查和 Benchmark。Sink 签名校验默认追踪 `__wrapped__`，对实际可接受 Event 但装饰器元数据签名不一致的同步适配函数可能误拒绝，列为低优先级非阻塞事项，不扩大本阶段修复范围。
+
+性能：前一候选相对 `d0d0098` 的主要 Off 工作负载耗时变化为 −0.05% 至 +0.66%，事件数量一致，Python 分配峰值及 GC 后驻存无明显退化；部分 Stream 启用配置有小幅开销上升。接受已有证据与最终修复范围，不将前一候选的测量视为最终提交实测，不单独开启性能优化阶段。
+
+资料：[Phase 4.3.1 需求](requirements/PHASE4.3.1.md) · [实现及 R1–R5 修复报告](reports/REPORT-PHASE4.3.1.md) · DEC-025。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -145,6 +151,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）已验收结束。Phase 4.3 初版已实现，先完成 [Phase 4.3.1](requirements/PHASE4.3.1.md) 统一接口、配置及审查修复，再由负责人验收。Recovery 与 Phase 5 仍待后续设计。
+Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。Recovery 与 Phase 5 仍待后续设计及负责人确认，不预设具体方案或启动实现。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
