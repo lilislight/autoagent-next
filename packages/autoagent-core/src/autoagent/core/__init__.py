@@ -14,6 +14,7 @@ from .errors import (
     WorkflowStalled,
 )
 from .events import (
+    LoggingRuntimeEventSink,
     RuntimeEvent,
     RuntimeEventLevel,
     RuntimeEventSink,
@@ -74,6 +75,7 @@ __all__ = [
     "InvocationState",
     "InvocationStatus",
     "JsonValue",
+    "LoggingRuntimeEventSink",
     "LoopControlError",
     "Map",
     "Node",
