@@ -36,7 +36,13 @@ from ..errors import (
     WorkflowNoOutput,
     WorkflowStalled,
 )
-from ..events import _NO_DATA, EventSink, RuntimeEventTiming, RuntimeEventType
+from ..events import (
+    _NO_DATA,
+    EventSink,
+    RuntimeEventTiming,
+    RuntimeEventType,
+    _sink_configuration,
+)
 from ..executor.hooks import call_hook
 from ..executor.node import finish_map, prepare_input, prepare_map
 from ..executor.unit import (
@@ -159,10 +165,13 @@ class Invocation:
         self._active: _Drive | None = None
         if event_sink is None:
             return
-        if event_sink.user_event_enabled:
+        runtime_level, user_enabled = _sink_configuration(event_sink)
+        if user_enabled:
             self._state.user_events = UserEventRecorder(self.id, event_sink)
-        if event_sink.runtime_event_enabled:
-            events = self._state.events = EventRecorder(self.id, event_sink)
+        if runtime_level is not None:
+            events = self._state.events = EventRecorder(
+                self.id, event_sink, runtime_level
+            )
             started = monotonic_ns()
             data = _NO_DATA
             if events.full:
@@ -389,8 +398,7 @@ class Invocation:
             )
 
     def _begin_cancellation(self, state: RuntimeState) -> None:
-        state.observation.suspensions.clear()
-        state.suspensions.clear()
+        state.invalidate_suspensions()
         state.observation.set_status("cancelling")
 
     def _finish(
@@ -629,6 +637,7 @@ async def _drive_segments(
     except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
         info = _failure_info(exc, key)
         errors.append(info)
+        state.invalidate_suspensions()
         if state.events is not None and not isinstance(exc, WorkflowNoOutput):
             state.events.emit(
                 "SchedulerFailed",
@@ -1130,6 +1139,10 @@ def _complete_node(
         routing = RoutingTrace(events, key)
         try:
             _settle_outgoing(ir, state, key, occurrence, output, routing)
+        except BaseException:
+            # An interrupted route ends the drive before it can admit responses.
+            state.invalidate_suspensions()
+            raise
         finally:
             routing.finish()
 
@@ -1144,9 +1157,13 @@ def _node_failed(
     state.consume_inputs(occurrence)
     occurrence.status = "failed"
     info = _failure_info(error, key)
+    fail_fast = workflow.failure_policy == "fail_fast"
+    if fail_fast:
+        _fail_route(workflow, state, occurrence, info)
     if state.events is not None:
         state.events.end_node(key, "NodeFailed", {"error": event_error(info)})
-    _fail_route(workflow, state, occurrence, info)
+    if not fail_fast:
+        _fail_route(workflow, state, occurrence, info)
     if state.user_events is not None:
         mappers = workflow.node(key[0]).user_events
         if mappers is not None and (mapper := mappers.error) is not None:
@@ -1169,6 +1186,8 @@ def _fail_route(
     else:
         state.settle_failed_route(occurrence, None)
         if first_failure:
+            if workflow.failure_policy == "fail_fast":
+                state.invalidate_suspensions()
             state.stop_scheduling()
     state.observation.publish()
 
@@ -1294,9 +1313,14 @@ def _settle_outgoing(
             error = _failure_info(
                 ExecutionFailure("condition", exc, edge_id=edge.id), key
             )
+            policy = workflow.failure_policy
+            if policy == "fail_fast":
+                _fail_route(workflow, state, occurrence, error)
             if routing is not None:
                 routing.edge_failed(edge.id, error, timing)
-            if workflow.failure_policy != "continue_running_branch":
+            if policy == "fail_fast":
+                return
+            if policy == "continue_running_node":
                 _fail_route(workflow, state, occurrence, error)
                 return
             state.observation.errors.append(error)

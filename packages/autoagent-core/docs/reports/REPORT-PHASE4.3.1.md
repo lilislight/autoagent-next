@@ -46,3 +46,14 @@ Node 的 `user_events` 使用冻结的 `UserEvents`，例如 `UserEvents(chunk=c
 表中每项工作的 Off Python 分配峰值均与基线相同。两类 Sink 同时开启时，50,000 Unit Map 的峰值为 1,265,989 B，较首轮基线少 232 B。100,000 Chunk 逐条映射的峰值为 30,229 B，较首轮基线少 176 B。所有候选组结束并 GC 后的驻存在 432–640 B。
 
 上述结果来自单机顺序测量，反映本次采样。内存统计覆盖 Python 分配。本轮未测量进程 RSS、实际日志写入、外部编码及保留历史的 Sink。
+
+## 最后一轮审查修复 R4–R5
+
+本轮以 `38e764af7ddc1541b87e38ee8adf977b58cc670c` 为复现基线。
+
+- **R4**。用异步方法实现 `append_runtime_event` 时，基线允许构造 Invocation，运行 7 次 Runtime Event 交付并产生 7 条未等待协程警告。现在在首次交付前验证两个 Enable 都是布尔值，按启用类别检查 Runtime Level、交付方法及可检查的调用签名。支持结构化实现，关闭的类别跳过专属配置。Runtime Event 交付复用同步 Hook 边界，拒绝动态返回的 awaitable、generator 和 async generator，并关闭实际返回的 Coroutine 或同步 Generator。普通交付错误继续隔离，BaseException 和控制信号沿原路径传播。
+- **R5**。基线在两个 Node 已挂起时，可以从 `NodeFailed`、`error` Mapper、User Event Sink、`EdgeFailed`、`SchedulerFailed` 以及 Loop 路由失败后的 `RoutingResolved` 同步接受整批回复，随后清理这些回复。现在 fail-fast 的最终 Node/Edge 失败先提交错误并失效挂起，再交付事件。终止性 Scheduler 失败按相同原则结算，异常展开产生的 `RoutingResolved` 发出前也已失效挂起。失效同时清除全局索引、公开 Observation 和相关 NodeExecution 的挂起索引。两种继续执行策略仍可响应存活挂起，Call 和 Retry 的中间结果与 Node 最终结算保持各自的触发点。
+
+新增 65 项回归用例，覆盖两类 Sink 独立启用与同时启用、无效方法、首次交付顺序、同步重入、批量接受或拒绝、三个挂起索引及取消清理。Core 全量、隔离和工作区测试各通过 676 项，均将 `RuntimeWarning` 提升为错误。Ruff lint、变更文件格式检查及 Core sdist/wheel 构建通过。
+
+本轮未重跑全仓格式检查或 Benchmark 矩阵。上文 Benchmark 对应前一轮源码，保留其原始数据和结论。

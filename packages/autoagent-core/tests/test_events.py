@@ -1,8 +1,11 @@
 """Runtime Event delivery at public execution boundaries."""
 
 import asyncio
+import inspect
 from collections.abc import Iterator
+from functools import partial
 from time import sleep, time_ns
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +13,7 @@ from autoagent.core import (
     AggregationContext,
     ConditionContext,
     Edge,
+    EventSink,
     InputMappingContext,
     Invocation,
     InvocationControlError,
@@ -26,6 +30,9 @@ from autoagent.core import (
     Suspension,
     TimeoutPolicy,
     UserEvent,
+    UserEventContext,
+    UserEvents,
+    UserEventSpec,
     Workflow,
 )
 
@@ -58,6 +65,167 @@ def single(operator: Operator, **options) -> Workflow:
 
 def stop_with_none(value: int) -> None:
     pass
+
+
+@pytest.mark.parametrize("flag", ["runtime_event_enabled", "user_event_enabled"])
+@pytest.mark.parametrize("value", [None, 1, "false", "missing"])
+def test_sink_requires_boolean_enable_flags(flag: str, value: object) -> None:
+    flags = {"runtime_event_enabled": False, "user_event_enabled": False}
+    if value == "missing":
+        del flags[flag]
+    else:
+        flags[flag] = value
+    with pytest.raises(TypeError, match=flag):
+        Invocation(
+            single(Operator("id", identity)),
+            input=1,
+            event_sink=SimpleNamespace(**flags),
+        )
+
+
+@pytest.mark.parametrize("level", [None, "off", "invalid", 1])
+def test_enabled_runtime_sink_requires_a_runtime_level(level: object) -> None:
+    sink = Sink("basic")
+    sink.runtime_level = level
+    with pytest.raises(ValueError, match="Runtime Event level"):
+        Invocation(single(Operator("id", identity)), input=1, event_sink=sink)
+    assert not sink.events
+
+
+@pytest.mark.parametrize("category", ["runtime", "user"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing",
+        "non-callable",
+        "coroutine",
+        "generator",
+        "async-generator",
+        "partial-coroutine",
+        "partial-async-object",
+        "no-event-argument",
+    ],
+)
+def test_enabled_sink_method_requires_synchronous_event_callable(
+    category: str, invalid: str
+) -> None:
+    async def coroutine(event) -> None:
+        pass
+
+    def generator(event):
+        yield event
+
+    async def async_generator(event):
+        yield event
+
+    class AsyncCallable:
+        async def __call__(self, event) -> None:
+            pass
+
+    method = f"append_{category}_event"
+    sink = SimpleNamespace(
+        runtime_event_enabled=category == "runtime",
+        user_event_enabled=category == "user",
+        runtime_level="basic",
+    )
+    if invalid != "missing":
+        setattr(
+            sink,
+            method,
+            {
+                "non-callable": 7,
+                "coroutine": coroutine,
+                "generator": generator,
+                "async-generator": async_generator,
+                "partial-coroutine": partial(coroutine),
+                "partial-async-object": partial(AsyncCallable()),
+                "no-event-argument": lambda: None,
+            }[invalid],
+        )
+    with pytest.raises(TypeError, match=method):
+        Invocation(single(Operator("id", identity)), input=1, event_sink=sink)
+
+
+def test_inherited_protocol_stub_does_not_count_as_sink_implementation() -> None:
+    class Missing(EventSink):
+        runtime_event_enabled = False
+        user_event_enabled = True
+
+    with pytest.raises(TypeError, match="append_user_event"):
+        Invocation(single(Operator("id", identity)), input=1, event_sink=Missing())
+
+
+def test_checks_all_enabled_methods_before_delivering_invocation_created() -> None:
+    sink = Sink("basic")
+    sink.user_event_enabled = True
+    sink.append_user_event = None
+    with pytest.raises(TypeError, match="append_user_event"):
+        Invocation(single(Operator("id", identity)), input=1, event_sink=sink)
+    assert not sink.events
+
+
+@pytest.mark.parametrize("runtime_on", [False, True])
+@pytest.mark.parametrize("user_on", [False, True])
+async def test_sink_only_reads_configuration_for_enabled_categories(
+    runtime_on: bool, user_on: bool
+) -> None:
+    class StructuralSink:
+        def __getattr__(self, name: str) -> None:
+            pytest.fail(f"Read disabled Sink configuration {name}")
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("result", ctx.value)
+
+    runtime, user = [], []
+    sink = StructuralSink()
+    sink.runtime_event_enabled = runtime_on
+    sink.user_event_enabled = user_on
+    if runtime_on:
+        sink.runtime_level = "basic"
+        sink.append_runtime_event = partial(runtime.append)
+    if user_on:
+        sink.append_user_event = user.append
+    result = await Invocation(
+        single(Operator("id", identity), user_events=UserEvents(node_output=mapper)),
+        input=7,
+        event_sink=sink,
+    ).run()
+    assert result.outputs == {"exit": 7}
+    assert bool(runtime) is runtime_on and bool(user) is user_on
+
+
+async def test_runtime_sink_rejects_dynamic_async_returns_and_continues_delivery(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def coroutine():
+        pytest.fail("Sink return must never be executed.")
+
+    def generator():
+        yield pytest.fail("Sink return must never be executed.")
+
+    async def async_generator():
+        yield pytest.fail("Sink return must never be executed.")
+
+    returns = [coroutine(), generator(), async_generator()]
+
+    class UnexpectedReturn(Sink):
+        def append_runtime_event(self, event: RuntimeEvent):
+            super().append_runtime_event(event)
+            if event.sequence <= len(returns):
+                return returns[event.sequence - 1]
+
+    sink = UnexpectedReturn("standard")
+    result = await Invocation(
+        single(Operator("id", identity)), input=8, event_sink=sink
+    ).run()
+    assert result.outputs == {"exit": 8} and not result.errors
+    assert sink.events[-1].event_type == "InvocationCompleted"
+    assert inspect.getcoroutinestate(returns[0]) == inspect.CORO_CLOSED
+    assert inspect.getgeneratorstate(returns[1]) == inspect.GEN_CLOSED
+    assert (
+        sum("Runtime Event sink failed" in record.message for record in caplog.records)
+        == 3
+    )
 
 
 @pytest.mark.parametrize("level", ["basic", "standard", "full"])
@@ -604,6 +772,180 @@ async def test_map_failure_sink_only_sees_live_suspensions() -> None:
     assert result.outputs == {"peer": 7} and not result.state.suspensions
     assert result.state.status == "failed"
     assert [error.message for error in result.errors] == ["unit failed"]
+
+
+@pytest.mark.parametrize(
+    ("boundary", "runtime_on", "user_on"),
+    [
+        ("NodeFailed", True, False),
+        ("NodeFailed", True, True),
+        ("mapper", False, True),
+        ("mapper", True, True),
+        ("user", False, True),
+        ("user", True, True),
+        ("EdgeFailed", True, True),
+        ("RoutingResolved", True, True),
+        ("SchedulerFailed", True, False),
+        ("OperatorCallFailed", True, True),
+    ],
+)
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+async def test_failure_delivery_only_accepts_responses_for_live_work(
+    boundary: str, runtime_on: bool, user_on: bool, policy: str
+) -> None:
+    parked = asyncio.Event()
+    requests = []
+    entries = []
+    responded = []
+    samples = []
+    retries = []
+    scheduler_error = boundary in ("RoutingResolved", "SchedulerFailed")
+    edge_error = boundary == "EdgeFailed"
+
+    def ask(value: int) -> Suspension:
+        entries.append(value)
+        if len(entries) == 2:
+            parked.set()
+        return RuntimeAPI.current().suspend(request="pending", output=value)
+
+    def resume(output: int, response: int) -> int:
+        return output + response
+
+    async def work(value: int) -> int:
+        await parked.wait()
+        if not requests:
+            requests.extend(invocation.result.state.suspensions)
+        if scheduler_error or edge_error:
+            return value
+        raise ValueError("node failed")
+
+    def hook(ctx: ConditionContext) -> bool:
+        if edge_error:
+            raise ValueError("edge failed")
+        return False
+
+    def indexes() -> tuple[set[str], set[str], set[str]]:
+        state = invocation._state
+        return (
+            set(invocation.result.state.suspensions),
+            set(state.suspensions),
+            {
+                suspension_id
+                for execution in state.executions.values()
+                for suspension_id in execution.suspensions or ()
+            },
+        )
+
+    def probe() -> None:
+        before = indexes()
+        status = invocation.result.state.status
+        errors = tuple(error.phase for error in invocation.result.errors)
+        first, second = requests
+        try:
+            invocation.respond({first: 1, "unknown-request": 1})
+        except InvocationControlError:
+            rejected = True
+        else:
+            rejected = False
+        after_invalid = indexes()
+        try:
+            invocation.respond({first: 1, second: 1})
+        except InvocationControlError:
+            accepted = False
+        else:
+            accepted = True
+        samples.append(
+            (status, errors, before, rejected, after_invalid, accepted, indexes())
+        )
+
+    def error_message(ctx: UserEventContext) -> UserEventSpec:
+        if boundary == "mapper":
+            probe()
+        return UserEventSpec("error", ctx.value.phase)
+
+    def response_message(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("answer", ctx.value)
+
+    class ReentrantSink(Sink):
+        runtime_event_enabled = runtime_on
+        user_event_enabled = user_on
+
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
+            if event.event_type != boundary or event.payload.get("node_id") != "work":
+                return
+            if boundary == "OperatorCallFailed":
+                retries.append((event.payload["will_retry"], indexes()))
+                if event.payload["will_retry"]:
+                    return
+            probe()
+
+        def append_user_event(self, event: UserEvent) -> None:
+            if event.phase == "responded":
+                responded.append(event.suspension_id)
+            if event.phase == "error" and boundary == "user":
+                probe()
+
+    waiting = Operator("park", ask, continuations={"resume": resume})
+    nodes = [
+        Node("start", Operator("id", identity)),
+        *(
+            Node(node, waiting, user_events=UserEvents(responded=response_message))
+            for node in ("a", "b")
+        ),
+        Node(
+            "work",
+            Operator("work", work),
+            retry=RetryPolicy(2) if boundary == "OperatorCallFailed" else None,
+            user_events=UserEvents(error=error_message),
+        ),
+    ]
+    edges = [Edge(node, "start", node) for node in ("a", "b", "work")]
+    if scheduler_error or edge_error:
+        nodes.append(Node("exit", Operator("id", identity)))
+        edges.append(Edge("exit", "work", "exit", hook))
+    if scheduler_error:
+        edges.append(Edge("back", "work", "work", hook))
+    sink = ReentrantSink("standard")
+    invocation = Invocation(
+        Workflow("failure-response", tuple(nodes), tuple(edges), failure_policy=policy),
+        input=1,
+        event_sink=sink,
+    )
+    async with asyncio.timeout(2):
+        result = await invocation.run()
+
+    terminal = scheduler_error or policy == "fail_fast"
+    can_respond = not terminal or boundary == "OperatorCallFailed"
+    live = (set(requests),) * 3
+    empty = (set(),) * 3
+    expected_before = live if can_respond else empty
+    expected_phase = (
+        "scheduler" if scheduler_error else "condition" if edge_error else "operator"
+    )
+    [(status, errors, before, rejected, after_invalid, accepted, after)] = samples
+    assert status == "running"
+    assert rejected and before == after_invalid == expected_before
+    assert accepted is can_respond and after == empty
+    assert result.state.status == "failed" and not result.state.suspensions
+    assert [error.phase for error in result.errors] == [expected_phase]
+    if terminal and boundary not in ("OperatorCallFailed", "RoutingResolved"):
+        assert errors == (expected_phase,)
+    if scheduler_error:
+        assert result.errors[0].code == "LOOP_NO_ROUTE"
+    if boundary == "OperatorCallFailed":
+        assert retries == [(True, live), (False, live)]
+    assert result.outputs == ({} if terminal else {"a": 2, "b": 2})
+    if runtime_on:
+        assert [
+            event.payload["suspension_ids"] for event in sink.of("SuspensionResponded")
+        ] == ([tuple(requests)] if can_respond else [])
+        assert {event.payload["node_id"] for event in sink.of("NodeCancelled")} == (
+            {"a", "b"} if terminal else set()
+        )
+    assert responded == (requests if user_on and can_respond else [])
 
 
 @pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])

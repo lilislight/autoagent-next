@@ -16,9 +16,11 @@ from .events import (
     _NO_DATA,
     EventSink,
     RuntimeEvent,
+    RuntimeEventLevel,
     RuntimeEventTiming,
     RuntimeEventType,
 )
+from .executor.hooks import call_hook
 from .scheduler.models import (
     Activation,
     EdgeResolution,
@@ -90,11 +92,10 @@ class EventRecorder:
         "standard",
     )
 
-    def __init__(self, invocation_id: str, sink: EventSink) -> None:
+    def __init__(
+        self, invocation_id: str, sink: EventSink, level: RuntimeEventLevel
+    ) -> None:
         self.created_ns = monotonic_ns()
-        level = sink.runtime_level
-        if level not in ("basic", "standard", "full"):
-            raise ValueError(f"Unknown Runtime Event level {level!r}.")
         self.standard = level != "basic"
         self.full = level == "full"
         self.sink = sink
@@ -142,7 +143,7 @@ class EventRecorder:
             data,
         )
         try:
-            self.sink.append_runtime_event(event)
+            call_hook(self.sink.append_runtime_event, event)
         except Exception as exc:  # noqa: BLE001 - Sink code owns delivery failures.
             try:
                 _logger.error(

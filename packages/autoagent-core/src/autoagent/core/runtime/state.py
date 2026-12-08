@@ -229,6 +229,12 @@ class RuntimeState:
         if suspensions:
             self.observation.publish()
 
+    def invalidate_suspensions(self) -> None:
+        for waiting in self.suspensions.values():
+            self.executions[waiting.occurrence].suspensions = None
+        self.suspensions.clear()
+        self.observation.suspensions.clear()
+
     def discard_execution(self) -> None:
         self.cancel_ready()
         for key, execution in self.executions.items():
