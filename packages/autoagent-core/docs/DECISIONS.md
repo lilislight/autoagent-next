@@ -274,10 +274,20 @@
 
 ## DEC-024 — User Event 在 Node 上按阶段声明式映射
 
-**状态：主要设计已确认（Phase 4.3，待实现）。**
+**状态：主要设计已确认，Phase 4.3 初版已实现，待修复验收；公开配置及 Sink 接口由 DEC-025 更新。**
 
 决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，不设置 persist。
 
 原因：Operator 可被不同 Node 复用，业务表达应独立于计算；Map 单 Call 输出可即时映射，无关高频 Chunk 不需要调用 Mapper；不为观察延长业务数据生命周期。
 
 后果：独立可选 Sink，按真实结算边界映射，保留执行控制与数据所有权。同步 Mapper/Sink、阶段名称、公开结果结构及异常处理是本轮落地方案，详见 [Phase 4.3](requirements/PHASE4.3.md)，若有契约冲突先确认。
+
+## DEC-025 — 统一 EventSink 与类型化 UserEvents 配置
+
+**状态：已确认（Phase 4.3.1，待实现）；替代 DEC-023/024 中双 Sink 公开接口和字典配置形态，不改变事件职责及采集语义。**
+
+决策：Invocation 只注入一个可选 EventSink，提供独立 runtime_event_enabled、user_event_enabled 及两个同步 append 方法；仅 Runtime Event 启用时读取 runtime_level，Level 不含 None/off。提供可选 LoggingEventSink。Node 通过不可变 UserEvents 六字段配置 Mapper，不继续维护字符串字典或双 Sink 兼容接口。Context 仍只提供当前输出/结果及身份。
+
+原因：统一外部交付入口，保留日志和业务消息的独立消费策略；具名配置字段支持 IDE 补全与静态检查，避免用户猜测字符串键。
+
+后果：两类 Event 的 Recorder、序号、采集策略和异常隔离仍独立，无 Sink 或各自关闭时跳过采集。迁移旧 API 的测试与示例，保留所有合法业务执行和控制语义，不引入持久化或新的执行边界。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。

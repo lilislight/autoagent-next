@@ -21,7 +21,8 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，�
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
-| 4.3 | User Event | 需求已整理，待实现 |
+| 4.3 | User Event | 初版已实现，待修复验收 |
+| 4.3.1 | EventSink 统一、配置与审查修复 | 需求已确认，待实现 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -89,7 +90,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
 待共同设计：
-- Runtime Event、执行时间和 trace：Phase 4.2 已验收；Phase 4.3 User Event 需求已整理。
+- Runtime Event、执行时间和 trace：Phase 4.2 已验收；Phase 4.3 User Event 初版已实现，4.3.1 待实现。
 - Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
 - Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
 - Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
@@ -130,7 +131,11 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 目标：独立业务/UI 事件。Node 分阶段绑定 Mapper，覆盖 Chunk、Call Output、Node Output、挂起/响应与最终 Node 错误，仅提供当前结果及身份，不提供原始 Input 或完整 Invocation Context，不设计持久化。
 
-状态：**需求已整理，待实现**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink）。详见 [Phase 4.3 需求](requirements/PHASE4.3.md)。
+状态：**初版已实现，尚未验收**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink），候选 d0d0098。实现方报告 workspace/isolated 各 572 tests 通过，Off 相对基线变化 −0.17% 至 +1.20%；Review Agent 核对源码与报告，未独立执行测试。发现响应唤醒及异常隔离问题，Stream 路径一致性待验证。资料：[Phase 4.3 需求](requirements/PHASE4.3.md) · [实现报告](reports/REPORT-PHASE4.3.md)。
+
+#### Phase 4.3.1 — EventSink 统一、配置与审查修复
+
+状态：**需求已确认，待实现**。基于 d0d0098 统一 EventSink（独立开关、两种 append、可选 LoggingEventSink），以 UserEvents 配置对象替代字典，并完成 R1–R3 验证及必要修复。不重新设计 Event 语义，不单独开启性能优化阶段。详见 [Phase 4.3.1 需求](requirements/PHASE4.3.1.md) 与 DEC-025。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -140,6 +145,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）已验收结束。以 7c5eeeeb 为实现基线推进 [Phase 4.3 User Event](requirements/PHASE4.3.md)，完成后交审查验收。Recovery 与 Phase 5 仍待后续设计。
+Phase 4.2（含 4.2.1）已验收结束。Phase 4.3 初版已实现，先完成 [Phase 4.3.1](requirements/PHASE4.3.1.md) 统一接口、配置及审查修复，再由负责人验收。Recovery 与 Phase 5 仍待后续设计。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

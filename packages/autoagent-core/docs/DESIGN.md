@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。Phase 4.3 User Event 需求已整理，待实现；Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。Phase 4.3 User Event 初版已实现，Phase 4.3.1 统一接口及审查修复待实现；Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -12,7 +12,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，�
 - [Phase 3.2 需求](requirements/PHASE3.2.md)：Invocation Interaction，补充 Respond 与 Watch，扩展 Run 准入。
 - [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
 - [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink；[Phase 4.2.1](requirements/PHASE4.2.1.md) 修复及性能优化、[最终报告](reports/REPORT-PHASE4.2.1.md)。
-- [Phase 4.3 需求](requirements/PHASE4.3.md)：Node 分阶段 User Event Mapper。
+- [Phase 4.3 需求](requirements/PHASE4.3.md)：Node 分阶段 User Event Mapper；[Phase 4.3.1](requirements/PHASE4.3.1.md)：统一 EventSink、类型化配置及修复。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -339,18 +339,18 @@ InvocationResult
 
 Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行。它与 Watch、User Event 和 Recovery 独立，不是 RuntimeState 的镜像或 State Operation。外部根据 Workflow 定义及日志投影 Graph/Trace，不要求记录每个内部状态。
 
-- Invocation 可选接收同步 RuntimeEventSink；Level 由 Sink 提供并在构造时确定。无 Sink 不采集；Basic 记录整体执行路径、关键错误及挂起/响应，Standard 增加实际 OperatorCall、自定义 Hook、内部时间，Full 在 Standard 基础上增加业务 Data。共享 Sink 合法，各 Invocation 独立序号与统计。
+- Invocation 可选接收同步 EventSink；runtime_event_enabled 与 user_event_enabled 独立，在构造时确定。无 Sink 不采集；Runtime Event 启用时才读取 runtime_level，Level 仅有 Basic/Standard/Full；Basic 记录整体执行路径、关键错误及挂起/响应，Standard 增加实际 OperatorCall、自定义 Hook、内部时间，Full 在 Standard 基础上增加业务 Data。共享 Sink 合法，各 Invocation 独立序号与统计。
 - Event 公共结构为 invocation_id、sequence、event_type、timestamp、timing、payload、data。没有独立 Event ID 或 Call ID。Occurrence、Scope、Unit index、Attempt、Segment、Handler 标识实际工作；不单独记录 Unit/Attempt/Segment 生命周期。payload 是非业务语义，data 仅 Full，直接表示相应业务对象。OutputBound 仅记录实际提交的 Context 修改，不保存完整 Context。
 - 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。单调时钟记录实际时间，区分日志开销，不调整既有 Timeout/Retry 或使用虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
 - 记录 24 种 Event（Basic 17 种）。Invocation 独立生命周期事件；Node 仅实际开始、完成、失败、取消；不记录 Ready/Blocked/Skip、pausing/cancelling 或独立 Loop/Watch 生命周期。RoutingResolved 合并一次路由的真实判断及提交事实，EdgeFailed/SchedulerFailed 独立真实错误。OperatorCallSuspended 合并调用结束与登记，SuspensionResponded 对原子接受批次只记一次。自定义 Hook 单条结果；默认聚合和逐 Stream Chunk 不记录。
 - 在采集前判断 Level，每条 Event 生成后立即同步交付，无 Core 缓存、异步 worker、ACK 或 retry。普通 Sink 异常隔离并尽力独立报告，继续执行与后续交付；不将其归为业务失败。同步 Sink 可以阻塞真实执行。存储及缓冲由外部负责。
 - Event 内容隔离，允许共享安全不可变业务快照；Core 不强制序列化、不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
 
-完整清单、记录位置、字段和验收要求见 [Phase 4.2](requirements/PHASE4.2.md)。内置可选 LoggingRuntimeEventSink 使用标准 logging，配置采集 Level、Logger 和日志严重程度；未传入 Sink 仍为 Off。
+完整清单、记录位置、字段和验收要求见 [Phase 4.2](requirements/PHASE4.2.md)。Phase 4.3.1 统一为内置可选 LoggingEventSink，支持两类 Event 独立开关、Runtime Level、Logger 和日志严重程度；未传入 Sink 仍全部 Off。
 
 ### 12.3 User Event
 
-User Event 独立于 Runtime Event、Watch、Recovery。Node 按阶段配置统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。
+User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
 
 ## 13. 完整执行流程
 
