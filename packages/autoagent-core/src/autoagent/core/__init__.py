@@ -14,10 +14,10 @@ from .errors import (
     WorkflowStalled,
 )
 from .events import (
-    LoggingRuntimeEventSink,
+    EventSink,
+    LoggingEventSink,
     RuntimeEvent,
     RuntimeEventLevel,
-    RuntimeEventSink,
     RuntimeEventTiming,
     RuntimeEventType,
 )
@@ -37,7 +37,7 @@ from .user_events import (
     UserEventHandler,
     UserEventMapper,
     UserEventPhase,
-    UserEventSink,
+    UserEvents,
     UserEventSpec,
 )
 from .values import JsonValue, deserialize_value, serialize_value
@@ -74,6 +74,7 @@ __all__ = [
     "ContractError",
     "Edge",
     "ErrorInfo",
+    "EventSink",
     "FailurePolicy",
     "InputMapping",
     "InputMappingContext",
@@ -84,7 +85,7 @@ __all__ = [
     "InvocationState",
     "InvocationStatus",
     "JsonValue",
-    "LoggingRuntimeEventSink",
+    "LoggingEventSink",
     "LoopControlError",
     "Map",
     "Node",
@@ -96,7 +97,6 @@ __all__ = [
     "RuntimeAPI",
     "RuntimeEvent",
     "RuntimeEventLevel",
-    "RuntimeEventSink",
     "RuntimeEventTiming",
     "RuntimeEventType",
     "Stream",
@@ -112,8 +112,8 @@ __all__ = [
     "UserEventHandler",
     "UserEventMapper",
     "UserEventPhase",
-    "UserEventSink",
     "UserEventSpec",
+    "UserEvents",
     "ValueContract",
     "Workflow",
     "WorkflowCompileError",

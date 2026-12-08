@@ -36,14 +36,38 @@ from autoagent.core import (
 _REFERENCE = (
     Path(__file__).resolve().parents[1] / "phase4.2-runtime-event" / "run_events.py"
 )
+_USER_EVENTS = getattr(core, "UserEvents", None)
 
 
-class UserSink:
+class LegacyRuntimeSink:
+    level = "standard"
+
     def __init__(self) -> None:
-        self.count: Counter[str] = Counter()
+        self.runtime_counts: Counter[str] = Counter()
 
     def append(self, event: Any) -> None:
-        self.count[event.phase] += 1
+        self.runtime_counts[event.event_type] += 1
+
+
+class LegacyUserSink:
+    def __init__(self) -> None:
+        self.user_counts: Counter[str] = Counter()
+
+    def append(self, event: Any) -> None:
+        self.user_counts[event.phase] += 1
+
+
+class Sink:
+    runtime_level = "standard"
+
+    def __init__(self, mode: str) -> None:
+        self.runtime_event_enabled = mode in ("runtime", "both")
+        self.user_event_enabled = mode in ("user", "both")
+        self.runtime_counts: Counter[str] = Counter()
+        self.user_counts: Counter[str] = Counter()
+
+    append_runtime_event = LegacyRuntimeSink.append
+    append_user_event = LegacyUserSink.append
 
 
 async def run(
@@ -52,18 +76,24 @@ async def run(
     exit_id: str,
     expected: Any,
     mode: str,
-    runtime_sink: Any,
 ) -> tuple[Counter[str], Counter[str]]:
-    runtime = runtime_sink("standard") if mode in ("runtime", "both") else None
-    user = UserSink() if mode in ("user", "both") else None
-    options = {} if user is None else {"user_event_sink": user}
-    invocation = Invocation(ir, input=value, event_sink=runtime, **options)
+    if _USER_EVENTS is None:
+        # Replay the archived pre-unification sources with their original API.
+        runtime = LegacyRuntimeSink() if mode in ("runtime", "both") else None
+        user = LegacyUserSink() if mode in ("user", "both") else None
+        options = {} if user is None else {"user_event_sink": user}
+        sink = runtime
+    else:
+        sink = None if mode == "off" else Sink(mode)
+        runtime = user = sink
+        options = {}
+    invocation = Invocation(ir, input=value, event_sink=sink, **options)
     result = await invocation.run()
     assert result.state.status == "completed"
     assert result.outputs == {exit_id: expected}
     return (
-        Counter() if runtime is None else runtime.count,
-        Counter() if user is None else user.count,
+        Counter() if runtime is None else runtime.runtime_counts,
+        Counter() if user is None else user.user_counts,
     )
 
 
@@ -122,26 +152,27 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     for name, (graph, value, expected, phases) in cases.items():
         if not args.baseline:
             mappers = dict.fromkeys(phases, map_output)
+            config = mappers if _USER_EVENTS is None else _USER_EVENTS(**mappers)
             graph = replace(
                 graph,
-                nodes=tuple(replace(node, user_events=mappers) for node in graph.nodes),
+                nodes=tuple(replace(node, user_events=config) for node in graph.nodes),
             )
         ir = compiler.compile(graph)
         [exit_id] = ir.exit_node_ids
 
         for mode in modes:
-            await run(ir, value, exit_id, expected, mode, ref["Sink"])
+            await run(ir, value, exit_id, expected, mode)
             samples = []
             for _ in range(args.repeats):
                 started = perf_counter_ns()
                 runtime_counts, user_counts = await run(
-                    ir, value, exit_id, expected, mode, ref["Sink"]
+                    ir, value, exit_id, expected, mode
                 )
                 samples.append(perf_counter_ns() - started)
             gc.collect()
             tracemalloc.start()
             try:
-                await run(ir, value, exit_id, expected, mode, ref["Sink"])
+                await run(ir, value, exit_id, expected, mode)
                 gc.collect()
                 current, peak = tracemalloc.get_traced_memory()
             finally:

@@ -24,6 +24,10 @@ from autoagent.core import (
     StreamContext,
     Suspension,
     TimeoutPolicy,
+    UserEvent,
+    UserEventContext,
+    UserEvents,
+    UserEventSpec,
     ValueContract,
     Workflow,
     WorkflowCompileError,
@@ -44,6 +48,202 @@ class Last:
 
     def finish(self, ctx: StreamContext, state: int) -> int:
         return state
+
+
+class StreamMessages:
+    runtime_event_enabled = False
+    user_event_enabled = True
+    runtime_level = "basic"
+
+    def __init__(self) -> None:
+        self.chunks: list[tuple[int, int]] = []
+
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
+        pytest.fail("Runtime Event collection is disabled.")
+
+    def append_user_event(self, event: UserEvent) -> None:
+        if event.phase == "chunk":
+            self.chunks.append((event.attempt, event.payload))
+
+
+def stream_message(ctx: UserEventContext) -> UserEventSpec:
+    return UserEventSpec(ctx.phase, ctx.value)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("scenario", "phase"),
+    [
+        ("exhausted", None),
+        ("wrong_stop", "operator"),
+        ("retry", None),
+        ("invalid_chunk", "chunk_contract"),
+        ("reducer", "stream_reducer"),
+        ("timeout", "timeout"),
+        ("close", "operator"),
+        ("source_and_close", "operator"),
+    ],
+)
+async def test_sync_and_async_stream_parity_with_a_chunk_mapper(
+    asynchronous: bool, scenario: str, phase: str | None
+) -> None:
+    class Exhausted(StopIteration, StopAsyncIteration):
+        pass
+
+    async def run(mode: str):
+        trace = []
+        attempts = 0
+
+        class Source:
+            def __init__(self) -> None:
+                self.pulls = 0
+
+            def __iter__(self):
+                trace.append("iter")
+                return self
+
+            def __aiter__(self):
+                trace.append("aiter")
+                return self
+
+            def pull(self) -> Any:
+                trace.append("pull")
+                self.pulls += 1
+                if scenario == "timeout":
+                    raise Exhausted
+                if self.pulls == 1:
+                    return "invalid" if scenario == "invalid_chunk" else 7
+                if scenario == "wrong_stop":
+                    raise StopIteration if asynchronous else StopAsyncIteration
+                if scenario == "retry" and attempts == 1:
+                    raise ValueError("transient source failure")
+                if scenario == "source_and_close":
+                    raise RuntimeError("original source failure")
+                raise Exhausted
+
+            def __next__(self):
+                if scenario == "timeout":
+                    time.sleep(0.02)
+                return self.pull()
+
+            def __anext__(self):
+                if scenario == "timeout":
+
+                    async def delayed():
+                        await asyncio.sleep(0.02)
+                        raise StopAsyncIteration
+
+                    return delayed()
+                value = self.pull()
+
+                async def ready():
+                    return value
+
+                return ready()
+
+            def close(self) -> None:
+                trace.append("close")
+                if scenario in ("close", "source_and_close"):
+                    raise OSError("failed to close stream")
+
+        class AsyncSource(Source):
+            async def aclose(self) -> None:
+                await asyncio.sleep(0)
+                self.close()
+
+        def sync_source() -> Iterator[int]:
+            nonlocal attempts
+            attempts += 1
+            return Source()
+
+        def async_source() -> AsyncIterator[int]:
+            nonlocal attempts
+            attempts += 1
+            return AsyncSource()
+
+        class Reduce(Last):
+            def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+                trace.append("add")
+                if scenario == "reducer":
+                    raise ValueError("reducer failure")
+                return chunk
+
+            def finish(self, ctx: StreamContext, state: int) -> int:
+                trace.append("finish")
+                return state
+
+        sink = StreamMessages()
+        graph = single(
+            Operator("stream", async_source if asynchronous else sync_source),
+            stream=Stream(Reduce()),
+            retry=RetryPolicy(2, retry_on=(ValueError,)),
+            timeout=TimeoutPolicy(0.01) if scenario == "timeout" else None,
+            user_events=(
+                UserEvents(chunk=stream_message)
+                if mode in ("off", "mapped")
+                else UserEvents(node_output=stream_message)
+            ),
+        )
+        result = await Invocation(
+            graph, event_sink=None if mode == "off" else sink
+        ).run()
+        errors = [(error.phase, error.type, error.message) for error in result.errors]
+        if phase is None:
+            assert result.state.status == "completed" and result.outputs == {"work": 7}
+        else:
+            assert result.state.status == "failed" and errors[0][0] == phase
+        assert attempts == (2 if scenario == "retry" else 1)
+        assert trace.count("close") == attempts
+        assert trace.count("aiter" if asynchronous else "iter") == 2 * attempts
+        if scenario == "timeout":
+            assert "finish" not in trace
+        if scenario == "source_and_close":
+            assert errors == [("operator", "RuntimeError", "original source failure")]
+        if mode == "mapped" and scenario not in ("invalid_chunk", "timeout"):
+            assert sink.chunks == [(attempt, 7) for attempt in range(1, attempts + 1)]
+        else:
+            assert not sink.chunks
+        return trace, errors
+
+    off = await run("off")
+    assert await run("unmapped") == off
+    assert await run("mapped") == off
+
+
+@pytest.mark.parametrize("mode", ["off", "unmapped", "mapped"])
+async def test_native_stream_cancellation_closes_in_each_mapper_mode(mode: str) -> None:
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def stream() -> AsyncIterator[int]:
+        try:
+            yield 1
+            reading.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    sink = StreamMessages()
+    invocation = Invocation(
+        single(
+            Operator("stream", stream),
+            stream=Stream(Last()),
+            user_events=(
+                UserEvents(node_output=stream_message)
+                if mode == "unmapped"
+                else UserEvents(chunk=stream_message)
+            ),
+        ),
+        event_sink=None if mode == "off" else sink,
+    )
+    drive = asyncio.create_task(invocation.run())
+    await asyncio.wait_for(reading.wait(), timeout=1)
+    drive.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drive
+    assert closed.is_set() and invocation.result.state.status == "cancelled"
+    assert not invocation.result.errors
+    assert sink.chunks == ([(1, 1)] if mode == "mapped" else [])
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "async-suppresses-cancellation"])
@@ -397,10 +597,16 @@ async def test_unretained_chunk_is_released_before_next_async_read(
     records = []
 
     class Record:
-        def __init__(self, level: RuntimeEventLevel) -> None:
-            self.level = level
+        runtime_event_enabled = True
+        user_event_enabled = False
 
-        def append(self, event: RuntimeEvent) -> None:
+        def append_user_event(self, event: UserEvent) -> None:
+            pytest.fail("User Event collection is disabled.")
+
+        def __init__(self, level: RuntimeEventLevel) -> None:
+            self.runtime_level = level
+
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             records.append(event)
 
     async def send(value: int) -> AsyncIterator[Chunk]:

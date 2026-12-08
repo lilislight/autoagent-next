@@ -1,4 +1,4 @@
-"""Standard logging integration for Runtime Events."""
+"""Standard logging integration for both event categories."""
 
 import logging
 
@@ -6,10 +6,13 @@ import pytest
 
 from autoagent.core import (
     Invocation,
-    LoggingRuntimeEventSink,
+    LoggingEventSink,
     Node,
     Operator,
     RuntimeEventLevel,
+    UserEventContext,
+    UserEvents,
+    UserEventSpec,
     Workflow,
 )
 
@@ -30,8 +33,8 @@ async def test_logging_sink_writes_selected_events(
 ) -> None:
     logger = logging.getLogger("test.autoagent.workflow")
     with caplog.at_level(logging.INFO, logger=logger.name):
-        sink = LoggingRuntimeEventSink(
-            level=level, logger=logger, log_level=logging.WARNING
+        sink = LoggingEventSink(
+            runtime_level=level, logger=logger, log_level=logging.WARNING
         )
         result = await Invocation(
             workflow,
@@ -76,11 +79,11 @@ async def test_logging_sink_is_opt_in_and_respects_logger_level(
         await Invocation(
             workflow,
             input=7,
-            event_sink=LoggingRuntimeEventSink(level="full", log_level=logging.DEBUG),
+            event_sink=LoggingEventSink(runtime_level="full", log_level=logging.DEBUG),
         ).run()
         assert not [record for record in caplog.records if record.name == name]
 
-        await Invocation(workflow, input=7, event_sink=LoggingRuntimeEventSink()).run()
+        await Invocation(workflow, input=7, event_sink=LoggingEventSink()).run()
     records = [record for record in caplog.records if record.name == name]
     assert len(records) == 5
     assert all(record.levelno == logging.INFO for record in records)
@@ -105,7 +108,7 @@ async def test_logging_handler_failure_uses_existing_sink_isolation(
     try:
         with caplog.at_level(logging.INFO, logger=logger.name):
             result = await Invocation(
-                workflow, input=7, event_sink=LoggingRuntimeEventSink(logger=logger)
+                workflow, input=7, event_sink=LoggingEventSink(logger=logger)
             ).run()
     finally:
         logger.removeHandler(handler)
@@ -113,3 +116,65 @@ async def test_logging_handler_failure_uses_existing_sink_isolation(
     assert result.outputs == {"exit": None} and not result.errors
     assert delivered == [2, 3, 4, 5]
     assert "first log write failed" in caplog.text
+
+
+@pytest.mark.parametrize("runtime_on", [False, True])
+async def test_logging_user_event_has_structured_identity_and_payload(
+    runtime_on: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    from dataclasses import replace
+
+    def double(value: int) -> int:
+        return value * 2
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("result.ready", {"result": [ctx.value]})
+
+    node = Node(
+        "exit",
+        Operator("double", double),
+        user_events=UserEvents(call_output=mapper),
+    )
+    workflow = Workflow("log-messages", (node,), ())
+    logger = logging.getLogger("test.autoagent.messages")
+    sink = LoggingEventSink(
+        logger=logger, runtime_event_enabled=runtime_on, log_level=logging.WARNING
+    )
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        await Invocation(workflow, input=2, event_sink=sink).run()
+    assert not [record for record in caplog.records if record.name == logger.name]
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        result = await Invocation(
+            workflow, input=3, invocation_id="with-events", event_sink=sink
+        ).run()
+        sink.user_event_enabled = False
+        await Invocation(
+            replace(workflow, id="runtime-only"),
+            input=4,
+            invocation_id="without-user-events",
+            event_sink=sink,
+        ).run()
+
+    assert result.outputs == {"exit": 6}
+    records = [record for record in caplog.records if record.name == logger.name]
+    [user] = [record for record in records if hasattr(record, "user_event")]
+    runtime = [record for record in records if hasattr(record, "runtime_event")]
+    assert len(runtime) == (10 if runtime_on else 0)
+    assert all(record.levelno == logging.WARNING for record in records)
+    event = user.user_event
+    assert (event.invocation_id, event.sequence, event.payload) == (
+        "with-events",
+        1,
+        {"result": [6]},
+    )
+    assert (event.node_id, event.phase, event.attempt, event.unit_index) == (
+        "exit",
+        "call_output",
+        1,
+        0,
+    )
+    message = user.getMessage()
+    assert "kind=result.ready" in message
+    assert "node_id=exit" in message
+    assert "payload={'result': [6]}" in message

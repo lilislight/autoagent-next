@@ -320,6 +320,7 @@ async def _consume_mapped(
     state: Any,
 ) -> Any:
     is_async = kind == "async"
+    exhausted = StopAsyncIteration if is_async else StopIteration
     try:
         iterator = aiter(source) if is_async else iter(source)
     except ExecutionFailure:
@@ -329,10 +330,8 @@ async def _consume_mapped(
     while True:
         try:
             chunk = await anext(iterator) if is_async else next(iterator)
-        except (StopIteration, StopAsyncIteration) as exc:
-            if is_async == isinstance(exc, StopAsyncIteration):
-                return state
-            raise _handler_failure(exc) from exc
+        except exhausted:
+            return state
         except ExecutionFailure:
             raise
         except Exception as exc:

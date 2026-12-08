@@ -25,16 +25,23 @@ from autoagent.core import (
     StreamContext,
     Suspension,
     TimeoutPolicy,
+    UserEvent,
     Workflow,
 )
 
 
 class Sink:
+    runtime_event_enabled = True
+    user_event_enabled = False
+
+    def append_user_event(self, event: UserEvent) -> None:
+        pytest.fail("User Event collection is disabled.")
+
     def __init__(self, level: RuntimeEventLevel) -> None:
-        self.level = level
+        self.runtime_level = level
         self.events: list[RuntimeEvent] = []
 
-    def append(self, event: RuntimeEvent) -> None:
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
         self.events.append(event)
 
     def of(self, kind: str) -> list[RuntimeEvent]:
@@ -145,7 +152,7 @@ async def test_shared_sink_captures_level_and_has_invocation_local_sequence() ->
     sink = Sink("basic")
     graph = single(Operator("identity", identity))
     first = Invocation(graph, input=1, invocation_id="one", event_sink=sink)
-    sink.level = "full"
+    sink.runtime_level = "full"
     second = Invocation(graph, input=2, invocation_id="two", event_sink=sink)
     await asyncio.gather(first.run(), second.run())
     for name in ("one", "two"):
@@ -535,8 +542,8 @@ async def test_map_failure_sink_only_sees_live_suspensions() -> None:
     deliveries = []
 
     class Responding(Sink):
-        def append(self, event: RuntimeEvent) -> None:
-            super().append(event)
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
             if event.event_type == "OperatorCallSuspended":
                 requests[event.payload["node_id"]] = event.payload["suspension_id"]
                 if len(requests) == 2:
@@ -610,8 +617,8 @@ async def test_fail_fast_cancelled_node_sink_cannot_consume_stale_responses(
     deliveries = []
 
     class Responding(Sink):
-        def append(self, event: RuntimeEvent) -> None:
-            super().append(event)
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
             if event.event_type == "OperatorCallSuspended":
                 requests[event.payload["node_id"]] = event.payload["suspension_id"]
                 if len(requests) == 2:
@@ -754,9 +761,9 @@ async def test_retry_queue_uses_the_scheduler_clock(
     calls = 0
 
     class AdvanceClock(Sink):
-        def append(self, event: RuntimeEvent) -> None:
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             nonlocal advancement
-            super().append(event)
+            super().append_runtime_event(event)
             if event.event_type == "OperatorCallFailed":
                 advancement = 12.0
 
@@ -783,7 +790,7 @@ async def test_synchronous_delivery_timing_excludes_its_own_terminal_append() ->
     durations = {}
 
     class Slow(Sink):
-        def append(self, event: RuntimeEvent) -> None:
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             from time import monotonic_ns
 
             started = monotonic_ns()
@@ -794,7 +801,7 @@ async def test_synchronous_delivery_timing_excludes_its_own_terminal_append() ->
             ):
                 sleep(0.008)
             durations[event.event_type] = monotonic_ns() - started
-            super().append(event)
+            super().append_runtime_event(event)
 
     sink = Slow("standard")
 
@@ -830,10 +837,10 @@ async def test_sink_and_logger_failures_do_not_change_results(
             raise asyncio.CancelledError
 
     class Broken(Sink):
-        def append(self, event: RuntimeEvent) -> None:
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             if 2 <= event.sequence <= 4:
                 raise BrokenMessage("delivery failed")
-            super().append(event)
+            super().append_runtime_event(event)
 
     reports = []
 
@@ -860,8 +867,8 @@ async def test_sink_control_signals_propagate_without_duplicate_terminal_events(
     at: str,
 ) -> None:
     class Stop(Sink):
-        def append(self, event: RuntimeEvent) -> None:
-            super().append(event)
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
             if event.event_type == at:
                 raise asyncio.CancelledError
 
@@ -914,9 +921,9 @@ async def test_operator_call_settles_once_when_event_delivery_is_interrupted(
         monkeypatch.setattr(module, "monotonic_ns", monotonic_ns)
 
     class Interrupt(Sink):
-        def append(self, event: RuntimeEvent) -> None:
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             nonlocal clock
-            super().append(event)
+            super().append_runtime_event(event)
             if event.event_type == interrupted:
                 clock += delivery_ns
                 if signal == "defect":
@@ -973,8 +980,8 @@ async def test_running_response_is_delivered_at_acceptance_without_resumed_event
     None
 ):
     class Immediate(Sink):
-        def append(self, event: RuntimeEvent) -> None:
-            super().append(event)
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
             if event.event_type == "OperatorCallSuspended":
                 invocation.respond({event.payload["suspension_id"]: 5})
             elif event.event_type == "SuspensionResponded":

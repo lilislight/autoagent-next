@@ -1,4 +1,4 @@
-"""Public runtime execution records and synchronous event sinks."""
+"""Public runtime execution records and synchronous event delivery."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
+from .user_events import UserEvent
 from .values import typed_record
 
 RuntimeEventLevel = Literal["basic", "standard", "full"]
@@ -70,31 +71,42 @@ class RuntimeEvent:
         return self.data is not _NO_DATA
 
 
-class RuntimeEventSink(Protocol):
-    """Receive a generated runtime event synchronously."""
+class EventSink(Protocol):
+    """Receive enabled event categories synchronously."""
 
     @property
-    def level(self) -> RuntimeEventLevel: ...
+    def runtime_event_enabled(self) -> bool: ...
 
-    def append(self, event: RuntimeEvent) -> None: ...
+    @property
+    def user_event_enabled(self) -> bool: ...
+
+    @property
+    def runtime_level(self) -> RuntimeEventLevel: ...
+
+    def append_runtime_event(self, event: RuntimeEvent) -> None: ...
+
+    def append_user_event(self, event: UserEvent) -> None: ...
 
 
-class LoggingRuntimeEventSink:
-    """Log events synchronously with standard logging.
+class LoggingEventSink:
+    """Log enabled events synchronously with standard logging.
 
-    `level` controls event collection, and `log_level` sets logging severity.
     The application configures handlers and filters. Each record exposes the
-    original event as `runtime_event` for structured handlers.
+    original event as `runtime_event` or `user_event` for structured handlers.
     """
 
     def __init__(
         self,
-        level: RuntimeEventLevel = "basic",
         *,
+        runtime_event_enabled: bool = True,
+        user_event_enabled: bool = True,
+        runtime_level: RuntimeEventLevel = "basic",
         logger: logging.Logger | None = None,
         log_level: int = logging.INFO,
     ) -> None:
-        self._level = level
+        self.runtime_event_enabled = runtime_event_enabled
+        self.user_event_enabled = user_event_enabled
+        self.runtime_level = runtime_level
         self._logger = (
             logging.getLogger("autoagent.core.events.runtime")
             if logger is None
@@ -102,11 +114,7 @@ class LoggingRuntimeEventSink:
         )
         self._log_level = log_level
 
-    @property
-    def level(self) -> RuntimeEventLevel:
-        return self._level
-
-    def append(self, event: RuntimeEvent) -> None:
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
         if not self._logger.isEnabledFor(self._log_level):
             return
         message = "%s invocation_id=%s sequence=%d timestamp_us=%d timing=%s payload=%s"
@@ -123,4 +131,31 @@ class LoggingRuntimeEventSink:
             args += (typed_record(event.data),)
         self._logger.log(
             self._log_level, message, *args, extra={"runtime_event": event}
+        )
+
+    def append_user_event(self, event: UserEvent) -> None:
+        if not self._logger.isEnabledFor(self._log_level):
+            return
+        self._logger.log(
+            self._log_level,
+            "UserEvent invocation_id=%s sequence=%d timestamp_us=%d phase=%s "
+            "node_id=%s scope=%s unit_index=%s attempt=%s segment_index=%s "
+            "handler=%s handler_name=%s suspension_id=%s continuation_name=%s "
+            "kind=%s payload=%r",
+            event.invocation_id,
+            event.sequence,
+            event.timestamp,
+            event.phase,
+            event.node_id,
+            event.scope,
+            event.unit_index,
+            event.attempt,
+            event.segment_index,
+            event.handler,
+            event.handler_name,
+            event.suspension_id,
+            event.continuation_name,
+            event.kind,
+            typed_record(event.payload),
+            extra={"user_event": event},
         )

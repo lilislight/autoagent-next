@@ -23,14 +23,21 @@ from autoagent.core import (
     RuntimeEventLevel,
     Stream,
     StreamContext,
+    UserEvent,
     Workflow,
 )
 
 
 class DiscardEvents:
-    level: RuntimeEventLevel = "full"
+    runtime_event_enabled = True
+    user_event_enabled = False
 
-    def append(self, event: RuntimeEvent) -> None:
+    def append_user_event(self, event: UserEvent) -> None:
+        pytest.fail("User Event collection is disabled.")
+
+    runtime_level: RuntimeEventLevel = "full"
+
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
         pass
 
 
@@ -480,7 +487,7 @@ async def test_full_event_does_not_keep_accepted_response_after_settlement(
     references = []
 
     class ObserveResponse(DiscardEvents):
-        def append(self, event: RuntimeEvent) -> None:
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
             if event.event_type == "SuspensionResponded":
                 [response] = event.data.values()
                 references.append(weakref.ref(response))

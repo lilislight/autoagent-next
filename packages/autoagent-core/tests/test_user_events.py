@@ -3,8 +3,9 @@
 import asyncio
 import time
 import weakref
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import FrozenInstanceError
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -30,6 +31,7 @@ from autoagent.core import (
     TimeoutPolicy,
     UserEvent,
     UserEventContext,
+    UserEvents,
     UserEventSpec,
     Workflow,
     WorkflowCompileError,
@@ -51,14 +53,29 @@ def error_message(ctx: UserEventContext) -> UserEventSpec:
     return UserEventSpec(ctx.phase, ctx.value.phase)
 
 
-class RuntimeSink:
-    level = "standard"
+class RecordEvents:
+    runtime_level = "standard"
 
-    def __init__(self) -> None:
-        self.events: list[RuntimeEvent] = []
+    def __init__(
+        self,
+        user: Callable[[UserEvent], None] | None = None,
+        *,
+        runtime_enabled: bool = False,
+        user_enabled: bool = True,
+    ) -> None:
+        self.runtime_event_enabled = runtime_enabled
+        self.user_event_enabled = user_enabled
+        self.runtime_events: list[RuntimeEvent] = []
+        self._user = user
 
-    def append(self, event: RuntimeEvent) -> None:
-        self.events.append(event)
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
+        assert self.runtime_event_enabled
+        self.runtime_events.append(event)
+
+    def append_user_event(self, event: UserEvent) -> None:
+        assert self.user_event_enabled
+        if self._user is not None:
+            self._user(event)
 
 
 def workflow(handler=identity, **options: Any) -> Workflow:
@@ -78,24 +95,24 @@ async def test_reusable_ir_and_independent_sinks(user_on, runtime_on) -> None:
         contexts.append(ctx)
         return scalar(ctx)
 
-    mappers = {"call_output": record, "node_output": record}
+    mappers = UserEvents(call_output=record, node_output=record)
     ir = WorkflowCompiler().compile(workflow(produce, user_events=mappers))
-    mappers.clear()
+    with pytest.raises(FrozenInstanceError):
+        mappers.call_output = None
     user: list[UserEvent] = []
-    runtime = RuntimeSink()
+    sink = RecordEvents(user.append, runtime_enabled=runtime_on, user_enabled=user_on)
     started = time.time_ns() // 1_000
     result = await Invocation(
         ir,
         input=41,
         invocation_id="invocation",
-        event_sink=runtime if runtime_on else None,
-        user_event_sink=user if user_on else None,
+        event_sink=sink,
     ).run()
     assert result.outputs == {"exit": 42}
-    assert bool(runtime.events) is runtime_on
+    assert bool(sink.runtime_events) is runtime_on
     if runtime_on:
-        assert [event.sequence for event in runtime.events] == list(
-            range(1, len(runtime.events) + 1)
+        assert [event.sequence for event in sink.runtime_events] == list(
+            range(1, len(sink.runtime_events) + 1)
         )
     if not user_on:
         assert not user and not contexts
@@ -123,7 +140,15 @@ async def test_reusable_ir_and_independent_sinks(user_on, runtime_on) -> None:
         user[0].kind = "overwritten"
 
 
-@pytest.mark.parametrize("config", [[], {"unknown": scalar}, {"node_output": 1}])
+@pytest.mark.parametrize(
+    "config",
+    [
+        [],
+        {"node_output": scalar},
+        UserEvents(node_output=1),
+        UserEvents(error=lambda: None),
+    ],
+)
 def test_invalid_mapper_configuration(config: Any) -> None:
     with pytest.raises(
         WorkflowCompileError, match="UserEventMapper|User Event|user_events"
@@ -136,7 +161,7 @@ def test_asynchronous_mapper_is_rejected() -> None:
         return scalar(ctx)
 
     with pytest.raises(WorkflowCompileError, match="synchronous"):
-        Invocation(workflow(user_events={"node_output": mapper}), input=1)
+        Invocation(workflow(user_events=UserEvents(node_output=mapper)), input=1)
 
 
 async def test_invalid_results_and_ordinary_sink_failures_are_independent(
@@ -166,16 +191,16 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
             case _:
                 return UserEventSpec("owned", authored)
 
-    class UserSink:
-        def append(self, event: UserEvent) -> None:
+    class BrokenSink(RecordEvents):
+        def append_user_event(self, event: UserEvent) -> None:
             attempts.append(event)
             if event.sequence == 1:
                 raise ValueError("delivery failed")
 
     result = await Invocation(
-        workflow(map=Map(1), user_events={"call_output": mapper}),
+        workflow(map=Map(1), user_events=UserEvents(call_output=mapper)),
         input=list(range(8)),
-        user_event_sink=UserSink(),
+        event_sink=BrokenSink(),
     ).run()
     assert result.outputs == {"exit": list(range(8))} and not result.errors
     assert [(e.sequence, e.kind, e.unit_index) for e in attempts] == [
@@ -188,6 +213,147 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
         attempts[1].payload["items"] = []
     assert "mapping failed" in caplog.text and "delivery failed" in caplog.text
     assert sum("User Event spec failed" in message for message in caplog.messages) == 4
+
+
+async def test_disabled_runtime_does_not_read_level() -> None:
+    class UserOnly(RecordEvents):
+        @property
+        def runtime_level(self) -> str:
+            pytest.fail(
+                "Runtime level must be read only when Runtime Event is enabled."
+            )
+
+    events: list[UserEvent] = []
+    sink = UserOnly(events.append)
+    graph = workflow(user_events=UserEvents(node_output=scalar))
+    first = Invocation(graph, input=1, event_sink=sink)
+    second = Invocation(graph, input=2, event_sink=sink)
+    await asyncio.gather(first.run(), second.run())
+    assert [(e.invocation_id, e.sequence, e.payload) for e in events] == [
+        (first.id, 1, 1),
+        (second.id, 1, 2),
+    ]
+    assert not sink.runtime_events
+
+
+async def test_shared_sink_captures_enablement_per_invocation() -> None:
+    class Configurable(RecordEvents):
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            self.runtime_events.append(event)
+
+        def append_user_event(self, event: UserEvent) -> None:
+            events.append(event)
+
+    events: list[UserEvent] = []
+    sink = Configurable(runtime_enabled=True)
+    graph = workflow(user_events=UserEvents(call_output=scalar, node_output=scalar))
+    first = Invocation(graph, input=7, event_sink=sink)
+    sink.runtime_event_enabled = sink.user_event_enabled = False
+    off = Invocation(graph, input=8, event_sink=sink)
+    sink.runtime_event_enabled = sink.user_event_enabled = True
+    second = Invocation(graph, input=9, event_sink=sink)
+    sink.runtime_event_enabled = sink.user_event_enabled = False
+    await asyncio.gather(first.run(), off.run(), second.run())
+    for invocation in (first, second):
+        assert [
+            event.sequence
+            for event in sink.runtime_events
+            if event.invocation_id == invocation.id
+        ] == list(range(1, 8))
+        assert [
+            event.sequence for event in events if event.invocation_id == invocation.id
+        ] == [1, 2]
+    assert not any(e.invocation_id == off.id for e in [*sink.runtime_events, *events])
+
+
+async def test_malformed_spec_values_are_isolated_at_the_payload_boundary(
+    caplog,
+) -> None:
+    class BrokenKeys(dict):
+        def __iter__(self):
+            raise ValueError("failed to iterate proxy keys")
+
+    class BrokenItems(dict):
+        def items(self):
+            raise ValueError("failed to read proxy")
+
+    class BrokenItem(dict):
+        def items(self):
+            yield ("valid", 1)
+            raise OSError("failed during proxy iteration")
+
+    class UntrustedType(type):
+        def __hash__(self) -> int:
+            raise ValueError("untrusted type hash")
+
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__name__":
+                raise ValueError("untrusted name")
+            return super().__getattribute__(name)
+
+    class UntrustedValue(metaclass=UntrustedType):
+        @property
+        def __class__(self) -> type:
+            raise ValueError("untrusted class")
+
+    malformed = UntrustedValue()
+    specs = [
+        UserEventSpec(malformed, 1),
+        UserEventSpec("object", {"nested": malformed}),
+        UserEventSpec("proxy_keys", MappingProxyType(BrokenKeys(x=1))),
+        UserEventSpec("proxy", MappingProxyType(BrokenItems(x=1))),
+        UserEventSpec("nested", [MappingProxyType(BrokenItem())]),
+        UserEventSpec("valid", MappingProxyType({"answer": [42]})),
+    ]
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        return specs[ctx.value]
+
+    events: list[UserEvent] = []
+    result = await Invocation(
+        workflow(map=Map(1), user_events=UserEvents(call_output=mapper)),
+        input=list(range(len(specs))),
+        event_sink=RecordEvents(events.append),
+    ).run()
+    assert result.outputs == {"exit": list(range(len(specs)))} and not result.errors
+    assert [(e.sequence, e.kind, e.payload) for e in events] == [
+        (1, "valid", {"answer": [42]})
+    ]
+    assert sum("User Event spec failed" in message for message in caplog.messages) == 5
+
+
+@pytest.mark.parametrize("source", ["payload", "core"])
+async def test_payload_isolation_preserves_control_and_core_exceptions(
+    source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autoagent.core import _user_event_recording
+
+    signal = asyncio.CancelledError("payload cancelled")
+    defect = RuntimeError("freeze defect")
+
+    class CancelledItems(dict):
+        def items(self):
+            raise signal
+
+    def defective_freeze(value: Any) -> Any:
+        raise defect
+
+    if source == "core":
+        monkeypatch.setattr(_user_event_recording, "freeze", defective_freeze)
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("value", MappingProxyType(CancelledItems()))
+
+    inv = Invocation(
+        workflow(user_events=UserEvents(node_output=mapper)),
+        input=1,
+        event_sink=RecordEvents(),
+    )
+    expected = signal if source == "payload" else defect
+    with pytest.raises(type(expected)) as raised:
+        await inv.run()
+    assert raised.value is expected and not inv.result.errors
+    assert inv.result.state.status == ("cancelled" if source == "payload" else "failed")
 
 
 class DTO(BaseModel):
@@ -225,13 +391,13 @@ async def test_mapper_can_encode_dto_and_node_message_precedes_condition() -> No
                 "make",
                 Operator("make", produce),
                 output_binding=bind,
-                user_events={"node_output": mapper, "error": error_message},
+                user_events=UserEvents(node_output=mapper, error=error_message),
             ),
             Node("exit", Operator("exit", exit_node)),
         ),
         (Edge("route", "make", "exit", condition),),
     )
-    result = await Invocation(graph, user_event_sink=sink).run()
+    result = await Invocation(graph, event_sink=RecordEvents(sink.append)).run()
     assert result.state.status == "failed" and result.errors[0].phase == "condition"
     assert calls == ["binding", "mapper", "condition"]
     assert [(e.phase, e.payload) for e in sink] == [("node_output", {"items": [3]})]
@@ -269,12 +435,12 @@ async def test_map_stream_phases(asynchronous, values) -> None:
             async_chunks if asynchronous else sync_chunks,
             map=Map(2, aggregate),
             stream=Stream(Sum()),
-            user_events={
-                phase: scalar for phase in ("chunk", "call_output", "node_output")
-            },
+            user_events=UserEvents(
+                chunk=scalar, call_output=scalar, node_output=scalar
+            ),
         ),
         input=values,
-        user_event_sink=sink,
+        event_sink=RecordEvents(sink.append),
     ).run()
     assert result.outputs == {"exit": sum(2 * value + 1 for value in values)}
     assert sink[-1].phase == "node_output" and sink[-1].unit_index is None
@@ -326,15 +492,15 @@ async def test_partial_progress_survives_final_failure(failure) -> None:
             stream=Stream(Reducer()),
             retry=RetryPolicy(3),
             output_binding=bind,
-            user_events={
-                "chunk": scalar,
-                "call_output": scalar,
-                "node_output": scalar,
-                "error": error_message,
-            },
+            user_events=UserEvents(
+                chunk=scalar,
+                call_output=scalar,
+                node_output=scalar,
+                error=error_message,
+            ),
         ),
         input=[7],
-        user_event_sink=sink,
+        event_sink=RecordEvents(sink.append),
     ).run()
     assert result.state.status == "failed" and result.errors[0].phase == failure
     assert calls == [7]
@@ -364,14 +530,12 @@ async def test_stream_retry_records_real_chunks_and_final_attempt(timeout) -> No
             stream=Stream(Sum()),
             retry=RetryPolicy(2),
             timeout=TimeoutPolicy(0.02) if timeout else None,
-            user_events={
-                "chunk": scalar,
-                "call_output": scalar,
-                "error": error_message,
-            },
+            user_events=UserEvents(
+                chunk=scalar, call_output=scalar, error=error_message
+            ),
         ),
         input=7,
-        user_event_sink=sink,
+        event_sink=RecordEvents(sink.append),
     ).run()
     assert result.outputs == {"exit": 9}
     assert [(e.phase, e.payload, e.attempt) for e in sink] == [
@@ -403,26 +567,25 @@ async def test_immediate_response_and_repeated_suspension(runtime_on) -> None:
             assert sid == event.suspension_id
             invocation.respond({sid: 2 if event.segment_index == 1 else 4})
 
-    class Sink:
-        def append(self, event: UserEvent) -> None:
+    class Sink(RecordEvents):
+        def append_user_event(self, event: UserEvent) -> None:
             append(event)
 
     node = Node(
         "exit",
         Operator("ask", ask, continuations={"continue": continue_call}),
-        user_events={
-            "suspended": suspended,
-            "responded": scalar,
-            "call_output": scalar,
-            "node_output": scalar,
-        },
+        user_events=UserEvents(
+            suspended=suspended,
+            responded=scalar,
+            call_output=scalar,
+            node_output=scalar,
+        ),
     )
     received: list[UserEvent] = []
     invocation = Invocation(
         Workflow("interactive", (node,), ()),
         input=1,
-        user_event_sink=Sink(),
-        event_sink=RuntimeSink() if runtime_on else None,
+        event_sink=Sink(runtime_enabled=runtime_on),
     )
     result = await invocation.run()
     assert result.outputs == {"exit": 7} and not result.state.suspensions
@@ -466,9 +629,9 @@ async def test_runtime_sink_can_respond_before_user_suspension_delivery() -> Non
     def finish(value: int, response: int) -> int:
         return value + response
 
-    class RespondingRuntimeSink(RuntimeSink):
-        def append(self, event: RuntimeEvent) -> None:
-            super().append(event)
+    class RespondingRuntimeSink(RecordEvents):
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            super().append_runtime_event(event)
             if event.event_type == "OperatorCallSuspended":
                 [sid] = invocation.result.state.suspensions
                 invocation.respond({sid: 6})
@@ -477,7 +640,7 @@ async def test_runtime_sink_can_respond_before_user_suspension_delivery() -> Non
         return UserEventSpec("prompt", ctx.request)
 
     sink: list[UserEvent] = []
-    runtime = RespondingRuntimeSink()
+    runtime = RespondingRuntimeSink(sink.append, runtime_enabled=True)
     invocation = Invocation(
         Workflow(
             "runtime-responder",
@@ -485,18 +648,15 @@ async def test_runtime_sink_can_respond_before_user_suspension_delivery() -> Non
                 Node(
                     "exit",
                     Operator("ask", ask, continuations={"finish": finish}),
-                    user_events={
-                        "suspended": prompt,
-                        "responded": scalar,
-                        "call_output": scalar,
-                    },
+                    user_events=UserEvents(
+                        suspended=prompt, responded=scalar, call_output=scalar
+                    ),
                 ),
             ),
             (),
         ),
         input=2,
         event_sink=runtime,
-        user_event_sink=sink,
     )
     result = await invocation.run()
     assert result.outputs == {"exit": 8} and not result.state.suspensions
@@ -507,7 +667,7 @@ async def test_runtime_sink_can_respond_before_user_suspension_delivery() -> Non
     assert suspended.payload == {"prompt": "reply"} and responded.payload == 6
     assert responded.handler == "entry" and responded.segment_index == 1
     assert by_phase["call_output"].segment_index == 2
-    types = [event.event_type for event in runtime.events]
+    types = [event.event_type for event in runtime.runtime_events]
     assert types.index("OperatorCallSuspended") < types.index("SuspensionResponded")
 
 
@@ -536,13 +696,13 @@ async def test_batch_response_is_atomic_and_preserves_acceptance_order(
                     "exit",
                     Operator("ask", ask, continuations={"finish": finish}),
                     map=Map(2),
-                    user_events={"responded": mapper, "call_output": scalar},
+                    user_events=UserEvents(responded=mapper, call_output=scalar),
                 ),
             ),
             (),
         ),
         input=[1, 2],
-        user_event_sink=sink,
+        event_sink=RecordEvents(sink.append),
     )
     first = await invocation.run()
     one, other = first.state.suspensions
@@ -563,6 +723,113 @@ async def test_batch_response_is_atomic_and_preserves_acceptance_order(
         (one, 0, 10),
     ]
     assert all(e.phase == "call_output" and e.segment_index == 2 for e in sink[2:])
+
+
+@pytest.mark.parametrize("operation", ["respond", "resume"])
+@pytest.mark.parametrize(
+    ("source", "runtime_on", "user_on"),
+    [
+        ("runtime", True, False),
+        ("runtime", True, True),
+        ("mapper", False, True),
+        ("user", False, True),
+        ("user", True, True),
+        ("nested", True, True),
+    ],
+)
+async def test_interrupted_response_delivery_wakes_active_driver(
+    operation: str, source: str, runtime_on: bool, user_on: bool
+) -> None:
+    inputs = [1, 2, 3] if source == "nested" else [1, 2]
+    held = asyncio.Event()
+    release = asyncio.Event()
+    continuations_ran = asyncio.Event()
+    values = []
+    observations = []
+    signal = asyncio.CancelledError("response delivery interrupted")
+
+    def split() -> list[int]:
+        return inputs
+
+    def ask(value: int) -> Suspension:
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    def finish(value: int, response: int) -> int:
+        values.append((value, response))
+        if len(values) == len(inputs):
+            continuations_ran.set()
+        return value + response
+
+    async def hold() -> None:
+        held.set()
+        await release.wait()
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        if source == "mapper":
+            observations.append(tuple(invocation.result.state.suspensions))
+            raise signal
+        return scalar(ctx)
+
+    class Interrupt(RecordEvents):
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            if event.event_type != "SuspensionResponded":
+                return
+            remaining = tuple(invocation.result.state.suspensions)
+            if source == "nested" and remaining:
+                invocation.respond({remaining[0]: 30})
+            if source in ("runtime", "nested"):
+                observations.append(remaining)
+                raise signal
+
+        def append_user_event(self, event: UserEvent) -> None:
+            if source == "user":
+                observations.append(tuple(invocation.result.state.suspensions))
+                raise signal
+
+    graph = Workflow(
+        "running-responses",
+        (
+            Node("start", Operator("split", split)),
+            Node(
+                "ask",
+                Operator("ask", ask, continuations={"finish": finish}),
+                map=Map(len(inputs)),
+                user_events=UserEvents(responded=mapper),
+            ),
+            Node("hold", Operator("hold", hold)),
+        ),
+        (Edge("ask", "start", "ask"), Edge("hold", "start", "hold")),
+    )
+    invocation = Invocation(
+        graph,
+        event_sink=Interrupt(runtime_enabled=runtime_on, user_enabled=user_on),
+    )
+    drive = asyncio.create_task(invocation.run())
+    try:
+        async with asyncio.timeout(2):
+            await held.wait()
+            while len(invocation.result.state.suspensions) != len(inputs):
+                await asyncio.sleep(0)
+        # Let the Driver drain the completed entry slots while its sibling is held.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        one, two, *_ = invocation.result.state.suspensions
+        with pytest.raises(InvocationControlError, match="Invalid response"):
+            invocation.respond({one: 10, two: "invalid"})
+        assert len(invocation.result.state.suspensions) == len(inputs)
+        assert not observations and not values
+        with pytest.raises(asyncio.CancelledError) as raised:
+            if operation == "respond":
+                invocation.respond({one: 10, two: 20})
+            else:
+                await invocation.resume({one: 10, two: 20})
+        assert raised.value is signal
+        assert observations == [()] and not invocation.result.state.suspensions
+        await asyncio.wait_for(continuations_ran.wait(), timeout=0.5)
+    finally:
+        release.set()
+        result = await drive
+    assert result.outputs == {"ask": [11 * value for value in inputs], "hold": None}
 
 
 async def test_map_failure_invalidates_suspension_before_error_mapper() -> None:
@@ -590,17 +857,15 @@ async def test_map_failure_invalidates_suspension_before_error_mapper() -> None:
                     "exit",
                     Operator("map", start, continuations={"finish": finish}),
                     map=Map(1),
-                    user_events={
-                        "suspended": scalar,
-                        "responded": scalar,
-                        "error": failure,
-                    },
+                    user_events=UserEvents(
+                        suspended=scalar, responded=scalar, error=failure
+                    ),
                 ),
             ),
             (),
         ),
         input=[1, 2],
-        user_event_sink=sink,
+        event_sink=RecordEvents(sink.append),
     )
     result = await invocation.run()
     assert result.state.status == "failed"
@@ -629,15 +894,15 @@ async def test_only_real_node_failures_are_mapped_under_each_policy(policy) -> N
     async def downstream() -> int:
         return 9
 
-    class Sink:
-        def append(self, event: UserEvent) -> None:
+    class Sink(RecordEvents):
+        def append_user_event(self, event: UserEvent) -> None:
             events.append(event)
             if event.phase == "error":
                 failure_delivered.set()
 
     failure_delivered = asyncio.Event()
     events: list[UserEvent] = []
-    mappers = {"error": error_message, "call_output": scalar, "node_output": scalar}
+    mappers = UserEvents(error=error_message, call_output=scalar, node_output=scalar)
     graph = Workflow(
         "failure",
         (
@@ -656,7 +921,7 @@ async def test_only_real_node_failures_are_mapped_under_each_policy(policy) -> N
         ),
         failure_policy=policy,
     )
-    result = await Invocation(graph, input=0, user_event_sink=Sink()).run()
+    result = await Invocation(graph, input=0, event_sink=Sink()).run()
     assert result.state.status == "failed" and unwound.is_set()
     assert [(e.phase, e.node_id) for e in events if e.phase == "error"] == [
         ("error", "bad")
@@ -679,7 +944,7 @@ async def test_loop_occurrences_and_skipped_routes() -> None:
         return ctx.output == 3
 
     events: list[UserEvent] = []
-    mappers = {"error": error_message, "node_output": scalar}
+    mappers = UserEvents(error=error_message, node_output=scalar)
     graph = Workflow(
         "loop",
         (
@@ -693,7 +958,9 @@ async def test_loop_occurrences_and_skipped_routes() -> None:
             Edge("out", "body", "exit", done),
         ),
     )
-    result = await Invocation(graph, input=0, user_event_sink=events).run()
+    result = await Invocation(
+        graph, input=0, event_sink=RecordEvents(events.append)
+    ).run()
     assert result.outputs == {"exit": 3}
     assert [e.payload for e in events] == [1, 2, 3, 3]
     assert [
@@ -715,13 +982,11 @@ async def test_cancellation_does_not_invent_output_or_error() -> None:
     invocation = Invocation(
         workflow(
             run,
-            user_events={
-                "call_output": scalar,
-                "node_output": scalar,
-                "error": error_message,
-            },
+            user_events=UserEvents(
+                call_output=scalar, node_output=scalar, error=error_message
+            ),
         ),
-        user_event_sink=events,
+        event_sink=RecordEvents(events.append),
     )
     task = asyncio.create_task(invocation.run())
     await entered.wait()
@@ -753,8 +1018,8 @@ async def test_chunk_delivery_signals_and_core_defects_propagate(
             raise error
         return scalar(ctx)
 
-    class Sink:
-        def append(self, event: UserEvent) -> None:
+    class Sink(RecordEvents):
+        def append_user_event(self, event: UserEvent) -> None:
             raise error
 
     def bad_clock() -> int:
@@ -763,8 +1028,8 @@ async def test_chunk_delivery_signals_and_core_defects_propagate(
     if source == "recorder":
         monkeypatch.setattr(_user_event_recording, "time_ns", bad_clock)
     invocation = Invocation(
-        workflow(chunks, stream=Stream(Sum()), user_events={"chunk": mapper}),
-        user_event_sink=Sink(),
+        workflow(chunks, stream=Stream(Sum()), user_events=UserEvents(chunk=mapper)),
+        event_sink=Sink(),
     )
     with pytest.raises(type(error)) as captured:
         await invocation.run()
@@ -800,14 +1065,16 @@ async def test_mapper_does_not_keep_business_objects_alive() -> None:
         "lifetime",
         (
             Node(
-                "make", Operator("make", produce), user_events={"call_output": mapper}
+                "make",
+                Operator("make", produce),
+                user_events=UserEvents(call_output=mapper),
             ),
             Node("consume", Operator("consume", consume)),
             Node("exit", Operator("hold", hold)),
         ),
         (Edge("consume", "make", "consume"), Edge("hold", "consume", "exit")),
     )
-    invocation = Invocation(graph, user_event_sink=events)
+    invocation = Invocation(graph, event_sink=RecordEvents(events.append))
     drive = asyncio.create_task(invocation.run())
     await consuming.wait()
     try:
@@ -822,8 +1089,8 @@ async def test_slow_chunk_delivery_consumes_existing_timeout_budget() -> None:
     def chunks(value: int) -> Iterator[int]:
         yield value
 
-    class Slow:
-        def append(self, event: UserEvent) -> None:
+    class Slow(RecordEvents):
+        def append_user_event(self, event: UserEvent) -> None:
             time.sleep(0.03)
 
     result = await Invocation(
@@ -831,10 +1098,10 @@ async def test_slow_chunk_delivery_consumes_existing_timeout_budget() -> None:
             chunks,
             stream=Stream(Sum()),
             timeout=TimeoutPolicy(0.02),
-            user_events={"chunk": scalar},
+            user_events=UserEvents(chunk=scalar),
         ),
         input=1,
-        user_event_sink=Slow(),
+        event_sink=Slow(),
     ).run()
     assert result.state.status == "failed" and result.errors[0].phase == "timeout"
 
@@ -855,15 +1122,22 @@ async def test_disabled_or_unmapped_phase_does_not_read_user_event_clock(
 
     monkeypatch.setattr(_user_event_recording, "time_ns", unavailable)
     disabled = await Invocation(
-        workflow(chunks, stream=Stream(Sum()), user_events={"chunk": forbidden}),
+        workflow(chunks, stream=Stream(Sum()), user_events=UserEvents(chunk=forbidden)),
         input=1,
     ).run()
     unmapped = await Invocation(
-        workflow(chunks, stream=Stream(Sum()), user_events={"suspended": forbidden}),
+        workflow(
+            chunks, stream=Stream(Sum()), user_events=UserEvents(suspended=forbidden)
+        ),
         input=1,
-        user_event_sink=[],
+        event_sink=RecordEvents(),
     ).run()
-    assert disabled.outputs == unmapped.outputs == {"exit": 1}
+    empty = await Invocation(
+        workflow(chunks, stream=Stream(Sum()), user_events=UserEvents()),
+        input=1,
+        event_sink=RecordEvents(),
+    ).run()
+    assert disabled.outputs == unmapped.outputs == empty.outputs == {"exit": 1}
 
 
 async def test_response_to_streaming_continuation_keeps_retry_identity() -> None:
@@ -885,19 +1159,19 @@ async def test_response_to_streaming_continuation_keeps_retry_identity() -> None
                     Operator("ask", ask, continuations={"stream": stream}),
                     stream=Stream(Sum()),
                     retry=RetryPolicy(2),
-                    user_events={
-                        "suspended": scalar,
-                        "responded": scalar,
-                        "chunk": scalar,
-                        "call_output": scalar,
-                        "error": error_message,
-                    },
+                    user_events=UserEvents(
+                        suspended=scalar,
+                        responded=scalar,
+                        chunk=scalar,
+                        call_output=scalar,
+                        error=error_message,
+                    ),
                 ),
             ),
             (),
         ),
         input=4,
-        user_event_sink=events,
+        event_sink=RecordEvents(events.append),
     )
     first = await invocation.run()
     [one] = first.state.suspensions

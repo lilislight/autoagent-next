@@ -9,6 +9,7 @@ from typing import Any
 
 from ._event_recording import exception_message
 from .errors import ContractError
+from .events import EventSink
 from .executor.hooks import call_hook
 from .scheduler.models import OccurrenceKey
 from .user_events import (
@@ -16,7 +17,6 @@ from .user_events import (
     UserEventContext,
     UserEventMapper,
     UserEventPhase,
-    UserEventSink,
     UserEventSpec,
 )
 from .values import JsonValue, freeze
@@ -35,7 +35,7 @@ class UserEventCall:
 class UserEventRecorder:
     __slots__ = ("invocation_id", "sequence", "sink")
 
-    def __init__(self, invocation_id: str, sink: UserEventSink) -> None:
+    def __init__(self, invocation_id: str, sink: EventSink) -> None:
         self.invocation_id = invocation_id
         self.sink = sink
         self.sequence = 0
@@ -78,7 +78,7 @@ class UserEventRecorder:
         if spec is None:
             return
         try:
-            if not isinstance(spec, UserEventSpec):
+            if not issubclass(type(spec), UserEventSpec):
                 raise ContractError(
                     "A UserEventMapper must return UserEventSpec or None."
                 )
@@ -87,7 +87,7 @@ class UserEventRecorder:
             self._report(context, "spec", exc)
             return
         try:
-            if not isinstance(kind, str) or not str.strip(kind):
+            if not issubclass(type(kind), str) or not str.strip(kind):
                 raise ContractError("A User Event kind must be a non-empty string.")
             kind = str.__str__(kind)
             payload = freeze(value)
@@ -114,7 +114,7 @@ class UserEventRecorder:
             context.continuation_name,
         )
         try:
-            call_hook(self.sink.append, event)
+            call_hook(self.sink.append_user_event, event)
         except Exception as exc:  # noqa: BLE001 - The sink owns delivery failures.
             self._report(context, "sink", exc)
 

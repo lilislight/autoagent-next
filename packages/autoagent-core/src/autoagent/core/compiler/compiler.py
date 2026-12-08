@@ -38,7 +38,7 @@ from ..contract import OperatorContract, ValueContract, callable_signature
 from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..suspension import Suspension
-from ..user_events import UserEventMapper, UserEventPhase
+from ..user_events import UserEventPhase, UserEvents
 from ..values import JsonValue
 from ..workflow import Workflow
 from .graph import analyze_loops
@@ -52,7 +52,7 @@ _UNIONS = {Union, UnionType}
 _JSON_ANNOTATIONS = (JsonValue, PydanticJsonValue)
 _JSON_SCALARS = (type(None), bool, int, float, str)
 _NO_EXTRA_ITEMS = getattr(typing_extensions, "NoExtraItems", None)
-_USER_EVENT_PHASES = frozenset(get_args(UserEventPhase))
+_USER_EVENT_PHASES = get_args(UserEventPhase)
 
 
 class WorkflowCompiler:
@@ -246,20 +246,18 @@ def _identifier(value: str, label: str) -> None:
         raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
 
 
-def _user_event_mappers(
-    mappers: Mapping[UserEventPhase, UserEventMapper] | None,
-) -> Mapping[UserEventPhase, UserEventMapper] | None:
+def _user_event_mappers(mappers: UserEvents | None) -> UserEvents | None:
     if mappers is None:
         return None
-    if not isinstance(mappers, Mapping):
-        raise ContractError("Node user_events must be a phase-to-mapper mapping.")
+    if not isinstance(mappers, UserEvents):
+        raise ContractError("Node user_events must be a UserEvents configuration.")
     compiled = {}
-    for phase, mapper in mappers.items():
-        if not isinstance(phase, str) or phase not in _USER_EVENT_PHASES:
-            raise ContractError(f"Unknown User Event phase {phase!r}.")
-        _hook(mapper, 1, f"UserEventMapper[{phase}]")
-        compiled[phase] = mapper
-    return MappingProxyType(compiled) if compiled else None
+    for phase in _USER_EVENT_PHASES:
+        mapper = getattr(mappers, phase)
+        if mapper is not None:
+            _hook(mapper, 1, f"UserEventMapper[{phase}]")
+            compiled[phase] = mapper
+    return UserEvents(**compiled) if compiled else None
 
 
 def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:

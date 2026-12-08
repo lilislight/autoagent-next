@@ -19,6 +19,7 @@ from autoagent.core import (
     RuntimeAPI,
     RuntimeEvent,
     Suspension,
+    UserEvent,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -30,12 +31,18 @@ from autoagent.core.scheduler import loop
 
 
 class LoopEvents:
-    level = "basic"
+    runtime_event_enabled = True
+    user_event_enabled = False
+
+    def append_user_event(self, event: UserEvent) -> None:
+        pytest.fail("User Event collection is disabled.")
+
+    runtime_level = "basic"
 
     def __init__(self) -> None:
         self.events: list[RuntimeEvent] = []
 
-    def append(self, event: RuntimeEvent) -> None:
+    def append_runtime_event(self, event: RuntimeEvent) -> None:
         self.events.append(event)
 
 

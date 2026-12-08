@@ -14,8 +14,8 @@ from .errors import ErrorInfo
 from .events import (
     _EMPTY,
     _NO_DATA,
+    EventSink,
     RuntimeEvent,
-    RuntimeEventSink,
     RuntimeEventTiming,
     RuntimeEventType,
 )
@@ -90,9 +90,9 @@ class EventRecorder:
         "standard",
     )
 
-    def __init__(self, invocation_id: str, sink: RuntimeEventSink) -> None:
+    def __init__(self, invocation_id: str, sink: EventSink) -> None:
         self.created_ns = monotonic_ns()
-        level = sink.level
+        level = sink.runtime_level
         if level not in ("basic", "standard", "full"):
             raise ValueError(f"Unknown Runtime Event level {level!r}.")
         self.standard = level != "basic"
@@ -142,7 +142,7 @@ class EventRecorder:
             data,
         )
         try:
-            self.sink.append(event)
+            self.sink.append_runtime_event(event)
         except Exception as exc:  # noqa: BLE001 - Sink code owns delivery failures.
             try:
                 _logger.error(

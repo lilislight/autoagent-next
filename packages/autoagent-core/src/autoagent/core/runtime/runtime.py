@@ -36,7 +36,7 @@ from ..errors import (
     WorkflowNoOutput,
     WorkflowStalled,
 )
-from ..events import _NO_DATA, RuntimeEventSink, RuntimeEventTiming, RuntimeEventType
+from ..events import _NO_DATA, EventSink, RuntimeEventTiming, RuntimeEventType
 from ..executor.hooks import call_hook
 from ..executor.node import finish_map, prepare_input, prepare_map
 from ..executor.unit import (
@@ -50,7 +50,6 @@ from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
-from ..user_events import UserEventSink
 from ..values import (
     EMPTY_CONTEXT,
     _FrozenList,
@@ -133,8 +132,7 @@ class Invocation:
         input: Any = UNSET,
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
-        event_sink: RuntimeEventSink | None = None,
-        user_event_sink: UserEventSink | None = None,
+        event_sink: EventSink | None = None,
     ) -> None:
         if invocation_id is not None and (
             not isinstance(invocation_id, str) or not invocation_id.strip()
@@ -159,9 +157,11 @@ class Invocation:
         self._terminal: InvocationResult | None = None
         self._owner: asyncio.AbstractEventLoop | None = None
         self._active: _Drive | None = None
-        if user_event_sink is not None:
-            self._state.user_events = UserEventRecorder(self.id, user_event_sink)
-        if event_sink is not None:
+        if event_sink is None:
+            return
+        if event_sink.user_event_enabled:
+            self._state.user_events = UserEventRecorder(self.id, event_sink)
+        if event_sink.runtime_event_enabled:
             events = self._state.events = EventRecorder(self.id, event_sink)
             started = monotonic_ns()
             data = _NO_DATA
@@ -260,16 +260,13 @@ class Invocation:
         drive = self._active
         if drive is None:
             return await self._drive(owner, state)
-        drive.wake()
         return await asyncio.shield(drive.boundary)
 
     def respond(self, responses: Mapping[SuspensionID, Any]) -> None:
         """Atomically stage responses without driving or waiting for execution."""
-        _, state = self._accept_responses(
+        self._accept_responses(
             "respond", ("running", "pausing", "paused", "suspended"), responses
         )
-        if state.observation.status == "running":
-            self._active.wake()
 
     def _accept_responses(
         self,
@@ -343,6 +340,9 @@ class Invocation:
                     )
                 )
         del waiting
+        if state.observation.status == "running":
+            # Accepted continuations can run even if event delivery is interrupted.
+            self._active.wake()
         state.observation.publish()
         if events is not None:
             started = monotonic_ns()
@@ -355,7 +355,7 @@ class Invocation:
         if user_responses is not None:
             for suspension_id, key, continuation, user_call in user_responses:
                 state.user_events.map(
-                    ir.node(key[0]).user_events["responded"],
+                    ir.node(key[0]).user_events.responded,
                     "responded",
                     key,
                     batch[suspension_id],
@@ -719,10 +719,10 @@ async def _run_slot(
     mappers = node.user_events if user_events is not None else None
     chunk_mapper = call_mapper = suspend_mapper = response_mapper = None
     if mappers is not None:
-        chunk_mapper = mappers.get("chunk")
-        call_mapper = mappers.get("call_output")
-        suspend_mapper = mappers.get("suspended")
-        response_mapper = mappers.get("responded")
+        chunk_mapper = mappers.chunk
+        call_mapper = mappers.call_output
+        suspend_mapper = mappers.suspended
+        response_mapper = mappers.responded
     track_segments = (
         any(
             mapper is not None
@@ -1118,7 +1118,7 @@ def _complete_node(
     if (
         state.user_events is not None
         and node.user_events is not None
-        and (mapper := node.user_events.get("node_output")) is not None
+        and (mapper := node.user_events.node_output) is not None
     ):
         state.user_events.map(mapper, "node_output", key, output)
     if state.observation.errors and ir.failure_policy != "continue_running_branch":
@@ -1149,7 +1149,7 @@ def _node_failed(
     _fail_route(workflow, state, occurrence, info)
     if state.user_events is not None:
         mappers = workflow.node(key[0]).user_events
-        if mappers is not None and (mapper := mappers.get("error")) is not None:
+        if mappers is not None and (mapper := mappers.error) is not None:
             state.user_events.map(mapper, "error", key, event_error(info))
 
 

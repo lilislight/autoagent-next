@@ -145,8 +145,11 @@ def encode(value: Any) -> Any:
 
 
 class Sink:
+    runtime_event_enabled = True
+    user_event_enabled = False
+
     def __init__(self, level: str, mode: str = "count") -> None:
-        self.level = level
+        self.level = self.runtime_level = level
         self.mode = mode
         self.count: Counter[str] = Counter()
         self.delivery_ns = 0
@@ -171,6 +174,11 @@ class Sink:
         finally:
             if start:
                 self.delivery_ns += perf_counter_ns() - start
+
+    append_runtime_event = append
+
+    def append_user_event(self, event: Any) -> None:
+        raise AssertionError("User Event collection is disabled.")
 
 
 async def run(
