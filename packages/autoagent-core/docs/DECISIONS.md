@@ -274,7 +274,7 @@
 
 ## DEC-024 — User Event 在 Node 上按阶段声明式映射
 
-**状态：主要设计已确认，Phase 4.3 初版已实现，待修复验收；公开配置及 Sink 接口由 DEC-025 更新。**
+**状态：已确认并验收（含 Phase 4.3.1）；公开配置及 Sink 接口由 DEC-025 更新。**
 
 决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，不设置 persist。
 
@@ -284,10 +284,22 @@
 
 ## DEC-025 — 统一 EventSink 与类型化 UserEvents 配置
 
-**状态：已确认（Phase 4.3.1，待实现）；替代 DEC-023/024 中双 Sink 公开接口和字典配置形态，不改变事件职责及采集语义。**
+**状态：已确认并验收（Phase 4.3.1）；替代 DEC-023/024 中双 Sink 公开接口和字典配置形态，不改变事件职责及采集语义。**
 
 决策：Invocation 只注入一个可选 EventSink，提供独立 runtime_event_enabled、user_event_enabled 及两个同步 append 方法；仅 Runtime Event 启用时读取 runtime_level，Level 不含 None/off。提供可选 LoggingEventSink。Node 通过不可变 UserEvents 六字段配置 Mapper，不继续维护字符串字典或双 Sink 兼容接口。Context 仍只提供当前输出/结果及身份。
 
 原因：统一外部交付入口，保留日志和业务消息的独立消费策略；具名配置字段支持 IDE 补全与静态检查，避免用户猜测字符串键。
 
 后果：两类 Event 的 Recorder、序号、采集策略和异常隔离仍独立，无 Sink 或各自关闭时跳过采集。迁移旧 API 的测试与示例，保留所有合法业务执行和控制语义，不引入持久化或新的执行边界。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
+
+## DEC-026 — 统一 Operator Segment 粒度的 Invocation 逻辑提交
+
+**状态：基本语义已确认（2026-12-09），具体实现与记录策略待原型验证。**
+
+决策：Recovery、Checkpoint、Fork 使用同一组合法 Commit Point，最小业务执行粒度沿用 Pause/Suspension 的 Operator Segment；状态范围是整个 Invocation，而非当前完成的 Node。并行分支不需要全局停驻；未提交在途工作恢复为逻辑待执行工作，已提交事实不重复执行。只保存继续正确执行所需的状态及累计公开结果，能够无损重建的派生数据不保存。原子响应批次、真实结算及必要生命周期边界同样属于提交；普通同步 Hook/Prepare/Chunk 不强制各自产生提交。允许独立的必要结算提交，不改变已有执行顺序。
+
+原因：复用现有执行与控制模型，避免多套恢复粒度、全局暂停或保存 Python 调用栈；同时保证大 Map 的已提交 Unit 进度及并行分支的真实逻辑进度可恢复。
+
+后果：逻辑 Commit 与 Snapshot 频率、物理写入批次分离。Recovery 不依赖 Event 日志或全量历史，Core 不承担外部存储及跨 Invocation 管理；不承诺外部副作用 exactly-once。记录方式不预选，先用真实 Core 原型对照 Full Snapshot、State Operation、Hybrid；实验分支不直接合入 core，待报告、审查、负责人选择后再决定合并/移植范围。Timeout、Backoff、记录失败、版本及 Event 序号等细节仍待确认，不因原型假设而成为正式契约。
+
+依据：[DESIGN §12.4](DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。

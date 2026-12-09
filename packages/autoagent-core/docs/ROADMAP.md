@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 4.2 最终复审未独立执行测试套件。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 4.2 最终复审未独立执行测试套件。
 
 ## 2. 里程碑总览
 
@@ -17,12 +17,16 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，�
 | 3 | Runtime API & Interaction | 已验收：4892ff6 |
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
-| 4 | Event & State Recovery | 设计讨论中 |
+| 4 | Event & State Recovery | Event 已验收；Recovery 原型待实现 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
-| 4.3 | User Event | 初版已实现，待修复验收 |
-| 4.3.1 | EventSink 统一、配置与审查修复 | 需求已确认，待实现 |
+| 4.3 | User Event | 已验收：1c573ae |
+| 4.3.1 | EventSink 统一、配置与审查修复 | 已验收：1c573ae |
+| 4.4.0 | Recovery Prototype & Benchmark | 需求已确认，待独立分支实验 |
+| 4.4 | State & Recovery | 原型审查后确定正式实现 |
+| 4.5 | Replay & Fork | 规划中 |
+| 4.6 | Lifecycle & Stabilization | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -85,17 +89,11 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 
 资料：[Phase 3.2 需求](requirements/PHASE3.2.md) · [实现及修复报告](reports/REPORT-PHASE3.2.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md) · [DESIGN](DESIGN.md) · [DEC-019–021](DECISIONS.md#dec-019--响应接受与执行驱动解耦保留-resume)。
 
-## 6. Phase 4 — Event & State Recovery（设计讨论中）
+## 6. Phase 4 — Event & State Recovery
 
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
-待共同设计：
-- Runtime Event、执行时间和 trace、User Event：Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）均已验收。
-- Recovery 的状态表示、顺序及提交方式另行设计，不以 Runtime Event/State Operation 为强制基础。
-- Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
-- Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
-
-Core 定义执行/恢复语义，外部提供持久存储和历史管理。不依赖任意 Python Coroutine/Task 恢复。事件和状态表示的关系、具体粒度、重放/恢复协议未确认；不直接继承 V2 实现。
+Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本语义已确认：最小逻辑状态、整个 Invocation 范围、Operator Segment 粒度及统一 Commit Point。Core 定义执行/恢复语义，外部提供持久存储与历史管理；不依赖 Python Coroutine/Task 或 Runtime Event 恢复。具体记录机制、持久化确认、时间恢复和版本兼容等先通过独立原型验证，再确认正式契约。
 
 ### Phase 4.1 — Node & Edge Settlement Semantics
 
@@ -143,6 +141,24 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 资料：[Phase 4.3.1 需求](requirements/PHASE4.3.1.md) · [实现及 R1–R5 修复报告](reports/REPORT-PHASE4.3.1.md) · DEC-025。
 
+### Phase 4.4 — State & Recovery
+
+合并原先拟分别讨论的 Recoverable State / Checkpoint 与 State Recording / Recovery。目标：定义最小可恢复状态、统一 Commit Point、运行中一致记录与跨进程恢复。先实验，后决定正式方案。
+
+#### Phase 4.4.0 — Recovery Prototype & Benchmark
+
+状态：**需求已确认，待实现（独立实验分支）**。从包含本需求的最新 `core` 创建 `core-recovery-prototype`，实现共享真实 Runtime 与相同恢复边界的 Full Snapshot、State Operation、Hybrid，验证恢复正确性、Off 开销、写入及恢复成本。提交原始测量与报告并 push 实验分支，不直接修改或合并 core；由负责人审查后决定正式方案和合并范围。详见 [原型需求](requirements/PHASE4.4.0.md) · DEC-026。
+
+正式 Phase 4.4 的生产接口、记录方式与可靠性策略在原型验收后确认，不把三套实验模式都默认为正式功能。
+
+### Phase 4.5 — Replay & Fork（规划中）
+
+在统一 Commit Point 上完善历史状态重建和独立 Invocation 派生。原型阶段先验证最小可行性；本阶段再确认正式 API、身份及版本等细节。不由 Core 管理历史或跨 Invocation 关系。
+
+### Phase 4.6 — Lifecycle & Stabilization（规划中）
+
+验证 Checkpoint/Restore 与外部 Load/Unload 组合、跨进程执行、内存释放、故障及性能。是否需要独立 Load/Unload API 视组合能力决定，不提前引入管理层。
+
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
 目标：扩展执行能力而不变成应用或基础设施平台。
@@ -151,6 +167,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。Recovery 与 Phase 5 仍待后续设计及负责人确认，不预设具体方案或启动实现。
+Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。下一步仅启动 [Phase 4.4.0 原型与对照测试](requirements/PHASE4.4.0.md)，在独立分支完成并交审查；不直接开始生产 Recovery 或 Phase 5。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

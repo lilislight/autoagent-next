@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，当前源码验收基线为 `3cded05c08249308692c7c323a3e10eb76d4529a`。Phase 4.3 User Event 初版已实现，Phase 4.3.1 统一接口及审查修复待实现；Recovery 具体契约仍待设计。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。 Recovery 的基本语义已确认，记录方案与细节先通过独立分支原型验证；尚未实现生产 Recovery。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -13,6 +13,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）已验收，�
 - [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
 - [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink；[Phase 4.2.1](requirements/PHASE4.2.1.md) 修复及性能优化、[最终报告](reports/REPORT-PHASE4.2.1.md)。
 - [Phase 4.3 需求](requirements/PHASE4.3.md)：Node 分阶段 User Event Mapper；[Phase 4.3.1](requirements/PHASE4.3.1.md)：统一 EventSink、类型化配置及修复。
+- [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md)：统一 Commit Point、最小可恢复状态及三种记录方式的真实 Core 对照实验。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -352,6 +353,17 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 
 User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
 
+### 12.4 State & Recovery（已确认设计方向，待原型验证）
+
+Recovery 与 Runtime Event、User Event、Watch 独立；不以日志重放作为恢复前提。Core 定义单 Invocation 的可恢复状态、逻辑提交和恢复语义，外部负责可靠存储、历史管理、版本选择与生命周期协调。
+
+- **最小可恢复状态**：只保存继续正确执行及保持公开结果契约所必需的逻辑数据。包括 Invocation Context、仍有消费者的业务值、已准备的固定输入、必要 Context 快照、Map 已完成结果、Unit/Attempt/Segment 进度、挂起与待消费响应、Retry/Timeout 必要信息、Join/Loop/路由及待结算进度、累计 Outputs/Errors。保留有意义的调度顺序。能无损且不重新执行用户代码地重建的索引与计数可以重建。Workflow 定义/IR 与外部依赖由调用方提供；不保存 Python Task/Coroutine/Timer/Watch waiter、任意对象引用及无消费者历史。
+- **统一 Commit Point**：最小业务执行粒度是 Operator Segment（Entry 或一次 Continuation；Map 的各 Unit 同理；Stream 以整段为界）。每个合法逻辑提交点都可构建完整 Checkpoint、恢复原 Invocation 或派生独立 Fork；其状态范围是整个 Invocation。Commit Point 与实际完整 Snapshot 生成频率、物理写入批次解耦。创建、Segment 结果/挂起/Retry 结算、原子 Response Batch、必要的独立 Node/Scheduler 结算、控制稳定边界及终态均需覆盖。不为普通 Prepare、Started、每个同步 Hook 或 Chunk 强制独立提交点。
+- **并行与在途工作**：运行时 Checkpoint 不要求全局 Pause 或等待其他 Segment。按单 Invocation 内实际逻辑提交顺序形成一致状态；记录已经发生且属于该提交的必要变化，包括其他分支的准备/在途描述。在途未提交 Segment 恢复为可重新准入的逻辑工作，保留原有输入、Attempt、续体参数及必要预算/上下文；不尝试恢复物理调用栈。已提交的 Operator、Hook、路由与响应不得重复执行或丢失；未进入任何可靠提交的准备/执行可能重做。禁止为记录而串行化 Operator、改变现有结算顺序或引入跨 Invocation 锁。必要时单独提交实际异步结算边界，或保存明确的待结算进度；不能把两个非原子步骤伪装成同一个提交。
+- **记录方案待选**：在相同状态契约及提交边界上比较每次 Full Snapshot、初始 Snapshot + 有序 State Operation、周期 Snapshot + State Operation 三种方式。增量重放重建状态而非执行用户代码。保持直接 Runtime 模型，不预设通用 Operation Engine；关闭 Recovery 的现有能力和快路径不得退化。Core 不管理历史记录，不固定 Snapshot 周期。
+- **可靠性边界**：逻辑提交、记录生成、外部持久化确认是不同概念。只有已可靠保存的连续记录才能承诺宕机恢复；批量写入不能抹去独立逻辑提交边界。外部副作用不具备 Core 保证的 exactly-once。原 Invocation 恢复保持身份，Fork 使用独立 Invocation 身份及可隔离的后续状态；历史与外部依赖由外部管理。
+- **待验证而非最终契约**：状态记录格式、公开 API、记录交付/失败策略、跨时钟域预算与 Backoff、重试计数、恢复后的公开状态、Event 序号与历史分支命名、Workflow 版本兼容细节，先按 [Phase 4.4.0](requirements/PHASE4.4.0.md) 的显式实验假设比较并报告，不因原型实现而自动确认。
+
 ## 13. 完整执行流程
 
 1. 构造/编译 WorkflowIR；创建 Invocation，校验入口、输入与 Context，状态 created。
@@ -361,12 +373,12 @@ User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 Use
 5. Node 全部必需 Unit 成功后聚合、验证输出、提交 Binding，确认 Node 完成；随后按既有路由策略评估 Conditions、结算 Edge 与调度结果。Node 完成不依赖后续路由成功；Scope 和消费者计数随真实工作推进，不重复结算或额外保留历史。
 6. 外部通过 result/watch 观察已提交信息，可 Pause、Cancel、respond 或 resume；响应接受与 drive 可分离，所有执行仍经过唯一 drive 和控制规则。
 7. 自然完成、失败、取消、显式暂停或自然挂起到达稳定边界；返回累计 InvocationResult，释放不再必要的执行资源。
-8. 非终态可按矩阵继续 drive；终态保留产品、释放运行状态。未来持久化应建立在这一逻辑边界之上，不依赖旧 Coroutine。
+8. 非终态可按矩阵继续 drive；终态保留产品、释放运行状态。Recovery 以 §12.4 的统一逻辑提交边界为基础；稳定停驻边界是其中一种，不要求运行期间记录时先全局 Pause。
 
 ## 14. 后续设计边界（尚非当前契约）
 
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
-- Phase 4 后续：User Event 按 Phase 4.3 需求实现；Recovery（包括 Checkpoint、Replay、Fork、Load/Unload）。可恢复状态表示、顺序、可恢复/可 Fork 边界、外部副作用及版本兼容性仍待设计。Runtime Event 已明确为独立日志，不要求 State Operation，也不是恢复的前置条件；旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
+- Phase 4 后续：Event 部分已验收。Recovery 按 §12.4 及 [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md) 验证统一边界与三种记录方案，再确认正式实现；Replay/Fork 及 Load/Unload 组合验证后续展开。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。
