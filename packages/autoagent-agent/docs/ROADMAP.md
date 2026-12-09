@@ -20,8 +20,8 @@
 
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
-| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 需求已精简，待重新实现 |
-| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 待设计 |
+| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收 |
+| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 设计讨论中 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
@@ -32,14 +32,14 @@
 
 - **目标**：建立基础、精简、厂商中立且可扩展的统一数据契约，涵盖请求/响应、消息与工具调用/结果项、多模态内容与来源、流式 Discriminated Union、Embedding 模型与轻量结构化输出解析。
 - **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；保持代码精简，不做过度防御性校验与参数过滤。
-- **状态**：需求已精简，待 Coding Agent 抛弃旧版过重实现并按新版需求重新实现，完成后再行评审与验收。
-- **资料**：[阶段需求](requirements/PHASE1.md) · [初版评审记录](reviews/PHASE1-REVIEW.md)。
+- **状态**：已验收（提交 `c32ae69`，经评审与负责人确认验收）。
+- **资料**：[阶段需求](requirements/PHASE1.md) · [实现与验证报告](reports/REPORT-PHASE1-MODELS.md) · [初版评审记录](reviews/PHASE1-REVIEW.md)。
 
 ### Phase 2 — Provider 适配层（`providers`）
 
 - **目标**：定义统一的 `LLMProvider` / `EmbeddingProvider` 抽象接口与错误分类，提供懒加载的 Provider 适配实现（首批实现 1–2 个核心测试所需协议）。
 - **约束**：不依赖 `autoagent-core` 未完工能力；Provider SDK 走可选依赖与懒加载；不内置全局配置中心或密钥存储。先输出设计文档评审，确认后再实现。
-- **状态**：待设计。
+- **状态**：设计讨论中。
 
 ### Phase 3 — 工具与权限策略（`tools`）
 
@@ -57,5 +57,5 @@
 
 ## 5. 下一步
 
-1. 由 Coding Agent 依据新版 [PHASE1.md](requirements/PHASE1.md) 与 [DESIGN.md](DESIGN.md) §4 抛弃旧实现并完成 Phase 1（`models`）精简重写。
-2. 对新版 Phase 1 实现进行评审与验收，通过后进入 Phase 2（`providers`）设计阶段。
+1. 完成 Phase 2（`providers`）架构讨论，定稿 `DESIGN.md` §5 与 `docs/requirements/PHASE2.md`。
+2. 由 Coding Agent 依据定稿文档实现 Phase 2，随后进行评审与验收。
