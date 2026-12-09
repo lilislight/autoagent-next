@@ -438,7 +438,7 @@ async def test_chat_completions_protocol_mapping_tools_reasoning_multimodal_refu
             LLMMessage(role="assistant", content=(TextContent(text="Checking..."),)),
             LLMToolCall(call_id="c1", name="lookup", arguments='{"a":1}'),
             LLMToolCall(call_id="c2", name="lookup", arguments='{"a":2}'),
-            LLMToolResult(call_id="c1", structured_content={"ok": True}),
+            LLMToolResult(call_id="c1", content=(TextContent(text='{"ok": true}'),)),
             LLMToolResult(call_id="c2", content=(TextContent(text="plain"),)),
             LLMProviderItem(
                 provider_type="custom_message",

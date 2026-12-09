@@ -2,7 +2,6 @@
 
 import base64
 import binascii
-import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
@@ -1085,8 +1084,6 @@ class OpenAIChatCompletionsAdapter:
                     )
                 texts.append(part.text)
             content = "".join(texts)
-        elif item.structured_content is not None:
-            content = json.dumps(item.structured_content, ensure_ascii=False)
         else:
             content = ""
         return {"role": "tool", "tool_call_id": item.call_id, "content": content}

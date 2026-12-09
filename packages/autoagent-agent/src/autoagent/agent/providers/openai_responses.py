@@ -1,6 +1,5 @@
 """OpenAI Responses protocol adapter."""
 
-import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
@@ -499,8 +498,6 @@ class OpenAIResponsesAdapter:
                 if len(item.content) == 1 and isinstance(item.content[0], TextContent)
                 else [self._encode_input_part(p, provider_id) for p in item.content]
             )
-        elif item.structured_content is not None:
-            output = json.dumps(item.structured_content, ensure_ascii=False)
         else:
             output = ""
         return {

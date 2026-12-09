@@ -59,7 +59,6 @@ from autoagent.agent.models.streaming import (
     LLMStreamDeltaKind,
     LLMStreamItem,
 )
-from autoagent.agent.models.tool import ToolOutput
 
 __all__ = [
     "AssetSource",
@@ -109,7 +108,6 @@ __all__ = [
     "Model",
     "ProviderSource",
     "TextContent",
-    "ToolOutput",
     "URLSource",
     "VideoContent",
 ]

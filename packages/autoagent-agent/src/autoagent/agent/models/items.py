@@ -1,6 +1,6 @@
 """Flat ordered interaction items for LLM requests and responses."""
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 
@@ -38,9 +38,7 @@ class LLMToolResult(Model):
     call_id: str
     name: str | None = None
     content: tuple[LLMContent, ...] = ()
-    structured_content: Any = None
     is_error: bool = False
-    metadata: dict[str, Any] = Field(default_factory=dict)
     id: str | None = None
     native: LLMNativeData | None = None
 

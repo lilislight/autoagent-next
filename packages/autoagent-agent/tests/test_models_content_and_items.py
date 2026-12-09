@@ -1,8 +1,9 @@
-"""Unit tests for base model, multimodal sources/content, items, and tool output."""
+"""Unit tests for base model, multimodal sources/content, and items."""
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+import autoagent.agent.models as models_pkg
 from autoagent.agent.models import (
     AssetSource,
     AudioContent,
@@ -21,7 +22,6 @@ from autoagent.agent.models import (
     LLMToolResult,
     ProviderSource,
     TextContent,
-    ToolOutput,
     URLSource,
     VideoContent,
 )
@@ -123,10 +123,13 @@ def test_flat_items_and_tool_output_round_trip() -> None:
         LLMToolResult(
             call_id="call_1",
             name="search",
-            content=(TextContent(text="found"),),
-            structured_content={"hits": [1, 2], "empty": None},
+            content=(
+                TextContent(text='{"hits": [1, 2], "empty": null}'),
+                FileContent(
+                    source=AssetSource(uri="asset://out.csv"), filename="out.csv"
+                ),
+            ),
             is_error=False,
-            metadata={"latency_ms": 12},
             id="tr-1",
         ),
         LLMProviderItem(
@@ -143,17 +146,13 @@ def test_flat_items_and_tool_output_round_trip() -> None:
     )
     assert item_adapter.validate_json(item_adapter.dump_json(items)) == items
 
-    tool_out = ToolOutput(
-        content=(
-            TextContent(text="done"),
-            FileContent(source=AssetSource(uri="asset://out.csv"), filename="out.csv"),
-        ),
-        structured_content=[{"ok": True}],
-        is_error=False,
-        metadata={"source": "local"},
-    )
-    assert ToolOutput.model_validate(tool_out.model_dump(mode="json")) == tool_out
-    assert ToolOutput.model_validate_json(tool_out.model_dump_json()) == tool_out
+
+def test_tool_result_output_contract_rejects_removed_fields() -> None:
+    assert not hasattr(models_pkg, "ToolOutput")
+    with pytest.raises(ValidationError):
+        LLMToolResult(call_id="c1", structured_content={"ok": True})  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        LLMToolResult(call_id="c1", metadata={"latency_ms": 12})  # type: ignore[call-arg]
 
 
 def test_llm_message_rejects_empty_content() -> None:
