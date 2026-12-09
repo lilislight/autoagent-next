@@ -21,7 +21,7 @@
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收 |
-| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 设计已确认，待实现 |
+| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 已验收 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
@@ -39,8 +39,8 @@
 
 - **目标**：实现独立的 LLMProvider / EmbeddingProvider 接口、原生 HTTPX 调用、可组合 Protocol Adapter、轻量 SSE 解析、错误与资源管理；首批覆盖 OpenAI-compatible Chat Completions、OpenAI Responses 和 OpenAI-compatible Embeddings。
 - **约束**：不依赖未完工 Core 能力，不引入厂商 SDK/LiteLLM、独立 Transport 抽象、模型能力数据库、资产解析、路由、自动重试、持久化 Recording 或宿主功能。Phase 1 Models 暂不修改。
-- **状态**：设计经评审及负责人确认，待 Coding Agent 实现。
-- **资料**：[正式需求](requirements/PHASE2.md) · [原始草案](requirements/PHASE2-PROVIDER-DRAFT.md) · [设计评审](reviews/PHASE2-DESIGN-REVIEW.md) · [设计决策](DECISIONS.md)。
+- **状态**：已验收（2026-12-09，提交 `b65e027`，经最终代码复审与负责人确认）。验收范围为当前阶段的实现及离线验证；已知边界和未验证风险见最终验收记录。
+- **资料**：[正式需求](requirements/PHASE2.md) · [原始草案](requirements/PHASE2-PROVIDER-DRAFT.md) · [设计评审](reviews/PHASE2-DESIGN-REVIEW.md) · [设计决策](DECISIONS.md) · [实现与验证报告](reports/REPORT-PHASE2-PROVIDERS.md) · [第一轮实现评审](reviews/PHASE2-IMPLEMENTATION-REVIEW.md) · [第二轮实现评审](reviews/PHASE2-IMPLEMENTATION-REVIEW-2.md) · [最终验收记录](reviews/PHASE2-FINAL-ACCEPTANCE.md)。
 
 ### Phase 3 — 工具与权限策略（`tools`）
 
@@ -58,5 +58,5 @@
 
 ## 5. 下一步
 
-1. 由 Coding Agent 依据 [PHASE2.md](requirements/PHASE2.md) 与 [DESIGN.md](DESIGN.md) §5 实现 Phase 2，并提交验证报告。
-2. 由 Review Agent 对照已确认的行为契约评审实现及测试，负责人确认验收后进入 Phase 3 设计。
+1. 进入 Phase 3（Tools）设计讨论，明确工具定义、执行、权限策略与运行时上下文边界，待负责人确认后更新 DESIGN 并编写阶段需求。
+2. Phase 2 已验收，不再安排无具体需求的重复精简或协议扩展；后续实际集成中发现的缺陷或兼容性需求按正常增量流程处理。
