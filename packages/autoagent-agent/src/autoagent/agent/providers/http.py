@@ -28,6 +28,16 @@ from autoagent.agent.providers.errors import (
 )
 from autoagent.agent.providers.sse import iter_sse_events
 
+_AUTH_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+    }
+)
+
 
 def _resolve_url(base_url: str | None, client: httpx.AsyncClient, path: str) -> str:
     if path.startswith(("http://", "https://")):
@@ -38,17 +48,79 @@ def _resolve_url(base_url: str | None, client: httpx.AsyncClient, path: str) -> 
     return f"{effective_base.rstrip('/')}/{path.lstrip('/')}"
 
 
-def _redact(text: str, secret: str | None) -> str:
-    if secret and secret in text:
-        return text.replace(secret, "[REDACTED]")
-    return text
+def _sanitize_url(url: str | None) -> str | None:
+    if not url:
+        return url
+    try:
+        parsed = httpx.URL(url)
+    except httpx.InvalidURL:
+        return url
+    if not parsed.userinfo:
+        return url
+    sanitized = parsed.copy_with(username="[REDACTED]", password=None)
+    return str(sanitized)
 
 
-def _redact_error(error: ProviderError, secret: str | None) -> ProviderError:
-    if secret and secret in error.message:
-        redacted = _redact(error.message, secret)
-        error.message = redacted
-        error.args = (redacted,)
+def _collect_secrets(
+    *,
+    api_key: str | None,
+    connection_headers: Mapping[str, str],
+    client: httpx.AsyncClient,
+    base_url: str | None,
+) -> tuple[str, ...]:
+    secrets: list[str] = []
+
+    def add(value: str | None) -> None:
+        if value and value not in secrets:
+            secrets.append(value)
+
+    add(api_key)
+
+    for header_map in (connection_headers, client.headers):
+        for name, value in header_map.items():
+            if name.lower() in _AUTH_HEADER_NAMES and value:
+                add(value)
+                parts = value.split(None, 1)
+                if len(parts) == 2 and parts[1]:
+                    add(parts[1])
+
+    for raw_url in (base_url, str(client.base_url) if str(client.base_url) else None):
+        if not raw_url:
+            continue
+        try:
+            parsed = httpx.URL(raw_url)
+        except httpx.InvalidURL:
+            continue
+        if parsed.password:
+            add(parsed.password)
+        if parsed.userinfo:
+            add(parsed.userinfo.decode("utf-8", errors="ignore"))
+
+    # Replace longer secrets first so partial tokens do not leave fragments behind.
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def _redact(text: str, secrets: tuple[str, ...]) -> str:
+    redacted = text
+    for secret in secrets:
+        if secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _redact_error(error: ProviderError, secrets: tuple[str, ...]) -> ProviderError:
+    if not secrets:
+        return error
+    redacted_msg = _redact(error.message, secrets)
+    if redacted_msg != error.message:
+        error.message = redacted_msg
+        error.args = (redacted_msg,)
+    if error.error_code is not None:
+        error.error_code = _redact(error.error_code, secrets)
+    if error.error_type is not None:
+        error.error_type = _redact(error.error_type, secrets)
+    if error.request_id is not None:
+        error.request_id = _redact(error.request_id, secrets)
     return error
 
 
@@ -71,12 +143,17 @@ def _build_http_request(
     timeout: httpx.Timeout | float | None,
 ) -> httpx.Request:
     url = _resolve_url(base_url, client, spec.path)
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    headers.update(spec.headers)
-    headers.update(connection_headers)
+    headers = httpx.Headers({"Content-Type": "application/json"})
+    for key, value in spec.headers.items():
+        headers[key] = value
+    for key, value in connection_headers.items():
+        headers[key] = value
 
-    existing_keys = {k.lower() for k in headers} | {k.lower() for k in client.headers}
-    if api_key is not None and "authorization" not in existing_keys:
+    if (
+        api_key is not None
+        and "authorization" not in headers
+        and "authorization" not in client.headers
+    ):
         headers["Authorization"] = f"Bearer {api_key}"
 
     request_kwargs: dict[str, Any] = {
@@ -138,12 +215,20 @@ class HTTPLLMProvider:
     def provider_id(self) -> str | None:
         return self._provider_id
 
+    def _secrets(self) -> tuple[str, ...]:
+        return _collect_secrets(
+            api_key=self._api_key,
+            connection_headers=self._headers,
+            client=self._client,
+            base_url=self._base_url,
+        )
+
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}("
             f"protocol={self._adapter.protocol!r}, "
             f"provider_id={self._provider_id!r}, "
-            f"base_url={self._base_url!r})"
+            f"base_url={_sanitize_url(self._base_url)!r})"
         )
 
     async def __aenter__(self) -> Self:
@@ -176,13 +261,13 @@ class HTTPLLMProvider:
             response = await self._client.send(http_request)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(
-                _redact(f"Request timed out: {exc}", self._api_key),
+                _redact(f"Request timed out: {exc}", self._secrets()),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
             ) from exc
         except httpx.HTTPError as exc:
             raise ProviderNetworkError(
-                _redact(f"Network error during provider call: {exc}", self._api_key),
+                _redact(f"Network error during provider call: {exc}", self._secrets()),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
             ) from exc
@@ -197,7 +282,7 @@ class HTTPLLMProvider:
                         provider_id=self._provider_id,
                         response_headers=response.headers,
                     ),
-                    self._api_key,
+                    self._secrets(),
                 )
 
             try:
@@ -220,12 +305,16 @@ class HTTPLLMProvider:
                     request_id=extract_request_id(response.headers),
                 )
 
-            return self._adapter.parse_response(
-                payload,
-                request=request,
-                provider_id=self._provider_id,
-                response_headers=response.headers,
-            )
+            try:
+                return self._adapter.parse_response(
+                    payload,
+                    request=request,
+                    provider_id=self._provider_id,
+                    response_headers=response.headers,
+                )
+            except ProviderError as exc:
+                _redact_error(exc, self._secrets())
+                raise
         finally:
             await response.aclose()
 
@@ -251,14 +340,14 @@ class HTTPLLMProvider:
             response = await self._client.send(http_request, stream=True)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(
-                _redact(f"Streaming request timed out: {exc}", self._api_key),
+                _redact(f"Streaming request timed out: {exc}", self._secrets()),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
             ) from exc
         except httpx.HTTPError as exc:
             raise ProviderNetworkError(
                 _redact(
-                    f"Network error starting provider stream: {exc}", self._api_key
+                    f"Network error starting provider stream: {exc}", self._secrets()
                 ),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
@@ -271,7 +360,8 @@ class HTTPLLMProvider:
                 except httpx.TimeoutException as exc:
                     raise ProviderTimeoutError(
                         _redact(
-                            f"Timed out reading error response: {exc}", self._api_key
+                            f"Timed out reading error response: {exc}",
+                            self._secrets(),
                         ),
                         provider_id=self._provider_id,
                         protocol=self._adapter.protocol,
@@ -281,7 +371,7 @@ class HTTPLLMProvider:
                     raise ProviderNetworkError(
                         _redact(
                             f"Network error reading error response: {exc}",
-                            self._api_key,
+                            self._secrets(),
                         ),
                         provider_id=self._provider_id,
                         protocol=self._adapter.protocol,
@@ -296,7 +386,7 @@ class HTTPLLMProvider:
                         provider_id=self._provider_id,
                         response_headers=response.headers,
                     ),
-                    self._api_key,
+                    self._secrets(),
                 )
 
             request_id = extract_request_id(response.headers)
@@ -321,7 +411,7 @@ class HTTPLLMProvider:
                         completed_seen = True
                     yield chunk
             except ProviderError as exc:
-                _redact_error(exc, self._api_key)
+                _redact_error(exc, self._secrets())
                 raise
 
             if not completed_seen:
@@ -346,14 +436,16 @@ class HTTPLLMProvider:
                     yield chunk
             except httpx.TimeoutException as exc:
                 raise ProviderTimeoutError(
-                    _redact(f"Stream read timed out: {exc}", self._api_key),
+                    _redact(f"Stream read timed out: {exc}", self._secrets()),
                     provider_id=self._provider_id,
                     protocol=self._adapter.protocol,
                     request_id=request_id,
                 ) from exc
             except httpx.HTTPError as exc:
                 raise ProviderNetworkError(
-                    _redact(f"Network error during stream read: {exc}", self._api_key),
+                    _redact(
+                        f"Network error during stream read: {exc}", self._secrets()
+                    ),
                     provider_id=self._provider_id,
                     protocol=self._adapter.protocol,
                     request_id=request_id,
@@ -411,12 +503,20 @@ class HTTPEmbeddingProvider:
     def provider_id(self) -> str | None:
         return self._provider_id
 
+    def _secrets(self) -> tuple[str, ...]:
+        return _collect_secrets(
+            api_key=self._api_key,
+            connection_headers=self._headers,
+            client=self._client,
+            base_url=self._base_url,
+        )
+
     def __repr__(self) -> str:
         return (
             f"{type(self).__name__}("
             f"protocol={self._adapter.protocol!r}, "
             f"provider_id={self._provider_id!r}, "
-            f"base_url={self._base_url!r})"
+            f"base_url={_sanitize_url(self._base_url)!r})"
         )
 
     async def __aenter__(self) -> Self:
@@ -448,13 +548,13 @@ class HTTPEmbeddingProvider:
             response = await self._client.send(http_request)
         except httpx.TimeoutException as exc:
             raise ProviderTimeoutError(
-                _redact(f"Embedding request timed out: {exc}", self._api_key),
+                _redact(f"Embedding request timed out: {exc}", self._secrets()),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
             ) from exc
         except httpx.HTTPError as exc:
             raise ProviderNetworkError(
-                _redact(f"Network error during embedding call: {exc}", self._api_key),
+                _redact(f"Network error during embedding call: {exc}", self._secrets()),
                 provider_id=self._provider_id,
                 protocol=self._adapter.protocol,
             ) from exc
@@ -469,7 +569,7 @@ class HTTPEmbeddingProvider:
                         provider_id=self._provider_id,
                         response_headers=response.headers,
                     ),
-                    self._api_key,
+                    self._secrets(),
                 )
 
             try:
@@ -492,11 +592,15 @@ class HTTPEmbeddingProvider:
                     request_id=extract_request_id(response.headers),
                 )
 
-            return self._adapter.parse_response(
-                payload,
-                request=request,
-                provider_id=self._provider_id,
-                response_headers=response.headers,
-            )
+            try:
+                return self._adapter.parse_response(
+                    payload,
+                    request=request,
+                    provider_id=self._provider_id,
+                    response_headers=response.headers,
+                )
+            except ProviderError as exc:
+                _redact_error(exc, self._secrets())
+                raise
         finally:
             await response.aclose()

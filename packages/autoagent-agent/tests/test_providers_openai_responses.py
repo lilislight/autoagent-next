@@ -269,7 +269,7 @@ async def test_responses_invoke_flat_items_replay_refusal_truncation_and_failed(
         {
             "type": "function",
             "name": "save_note",
-            "parameters": {"type": "object"},
+            "parameters": {"type": "object", "additionalProperties": False},
             "strict": True,
         }
     ]

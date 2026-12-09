@@ -1,5 +1,7 @@
 """OpenAI-compatible Chat Completions protocol adapter."""
 
+import base64
+import binascii
 import json
 from collections.abc import AsyncIterator, Mapping
 from typing import Any
@@ -39,6 +41,7 @@ from autoagent.agent.providers._openai_common import (
     check_native_compatibility,
     check_provider_source,
     parse_openai_error,
+    prepare_strict_json_schema,
 )
 from autoagent.agent.providers.base import (
     HTTPRequestSpec,
@@ -65,6 +68,18 @@ _AUDIO_MIME_TO_FORMAT: dict[str, str] = {
     "audio/pcm16": "pcm16",
 }
 
+_AUDIO_FORMAT_TO_MIME: dict[str, str] = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "flac": "audio/flac",
+    "opus": "audio/opus",
+    "aac": "audio/aac",
+    "pcm16": "audio/pcm",
+    "pcm": "audio/pcm",
+    "ogg": "audio/ogg",
+    "webm": "audio/webm",
+}
+
 _FINISH_REASON_MAP: dict[str, LLMFinishReason] = {
     "stop": "stop",
     "tool_calls": "tool_calls",
@@ -72,6 +87,48 @@ _FINISH_REASON_MAP: dict[str, LLMFinishReason] = {
     "length": "length",
     "content_filter": "content_filter",
 }
+
+_STANDARD_TOOL_CALL_KEYS = frozenset({"id", "type", "function"})
+_STANDARD_TOOL_FN_KEYS = frozenset({"name", "arguments"})
+
+
+def _combine_base64_chunks(
+    chunks: list[str],
+    *,
+    protocol: str,
+    provider_id: str | None,
+    request_id: str | None,
+) -> str:
+    """Combine streamed Base64 audio chunks without corrupting padded frames."""
+    non_empty = [chunk.strip() for chunk in chunks if chunk.strip()]
+    if not non_empty:
+        return ""
+    if len(non_empty) == 1:
+        return non_empty[0]
+
+    decoded_parts: list[bytes] = []
+    all_independent = True
+    for part in non_empty:
+        try:
+            decoded_parts.append(base64.b64decode(part, validate=True))
+        except (binascii.Error, ValueError):
+            all_independent = False
+            break
+
+    if all_independent:
+        return base64.b64encode(b"".join(decoded_parts)).decode("ascii")
+
+    joined = "".join(non_empty)
+    try:
+        base64.b64decode(joined, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ProviderProtocolError(
+            "Invalid Base64 audio data in Chat Completions stream",
+            provider_id=provider_id,
+            protocol=protocol,
+            request_id=request_id,
+        ) from exc
+    return joined
 
 
 class OpenAIChatCompletionsAdapter:
@@ -111,7 +168,11 @@ class OpenAIChatCompletionsAdapter:
                     "type": "function",
                     "function": {
                         "name": tool.name,
-                        "parameters": tool.parameters,
+                        "parameters": (
+                            prepare_strict_json_schema(tool.parameters)
+                            if tool.strict is True
+                            else tool.parameters
+                        ),
                         **(
                             {"description": tool.description}
                             if tool.description is not None
@@ -147,6 +208,20 @@ class OpenAIChatCompletionsAdapter:
             if request.reasoning.budget_tokens is not None:
                 raise ProviderUnsupportedError(
                     "Chat Completions does not support reasoning.budget_tokens",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                )
+            if request.reasoning.enabled is False:
+                raise ProviderUnsupportedError(
+                    "Chat Completions does not support reasoning.enabled=False; "
+                    "configure effort or provider_options explicitly",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                )
+            if request.reasoning.enabled is True and request.reasoning.effort is None:
+                raise ProviderUnsupportedError(
+                    "Chat Completions cannot express reasoning.enabled=True without "
+                    "reasoning.effort",
                     provider_id=provider_id,
                     protocol=self.protocol,
                 )
@@ -195,11 +270,35 @@ class OpenAIChatCompletionsAdapter:
                 protocol=self.protocol,
                 request_id=request_id,
             )
+        if len(choices) > 1:
+            raise ProviderUnsupportedError(
+                "Chat Completions multi-candidate responses are not supported by "
+                "the single LLMResponse contract",
+                provider_id=provider_id,
+                protocol=self.protocol,
+                request_id=request_id,
+            )
 
         choice = choices[0]
         if not isinstance(choice, dict):
             raise ProviderProtocolError(
                 "Chat Completions choice entry must be an object",
+                provider_id=provider_id,
+                protocol=self.protocol,
+                request_id=request_id,
+            )
+        choice_index = choice.get("index", 0)
+        if isinstance(choice_index, bool) or not isinstance(choice_index, int):
+            raise ProviderProtocolError(
+                "Chat Completions choice 'index' must be an integer",
+                provider_id=provider_id,
+                protocol=self.protocol,
+                request_id=request_id,
+            )
+        if choice_index != 0:
+            raise ProviderUnsupportedError(
+                f"Chat Completions candidate index {choice_index} is not supported; "
+                "only candidate index 0 is supported",
                 provider_id=provider_id,
                 protocol=self.protocol,
                 request_id=request_id,
@@ -214,112 +313,15 @@ class OpenAIChatCompletionsAdapter:
                 request_id=request_id,
             )
 
-        native_pid = provider_id or self.protocol
-        output: list[LLMOutputItem] = []
-
-        for field_name in ("reasoning_content", "reasoning"):
-            raw_reasoning = message.get(field_name)
-            if isinstance(raw_reasoning, str) and raw_reasoning:
-                output.append(
-                    LLMReasoning(
-                        text=raw_reasoning,
-                        native=LLMNativeData(
-                            provider_id=native_pid,
-                            protocol=self.protocol,
-                            payload={field_name: raw_reasoning},
-                        ),
-                    )
-                )
-                break
-
-        content_parts: list[LLMContent] = []
-        raw_content = message.get("content")
-        raw_annotations = message.get("annotations")
-        annotations = (
-            tuple(a for a in raw_annotations if isinstance(a, dict))
-            if isinstance(raw_annotations, list)
-            else ()
-        )
-        if isinstance(raw_content, str) and (
-            raw_content
-            or (
-                not message.get("tool_calls")
-                and not message.get("refusal")
-                and not message.get("audio")
-            )
-        ):
-            content_parts.append(TextContent(text=raw_content, annotations=annotations))
-
-        raw_audio = message.get("audio")
-        if isinstance(raw_audio, dict) and isinstance(raw_audio.get("data"), str):
-            content_parts.append(
-                AudioContent(
-                    source=DataSource(data=raw_audio["data"], mime_type="audio/wav"),
-                    transcript=(
-                        raw_audio["transcript"]
-                        if isinstance(raw_audio.get("transcript"), str)
-                        else None
-                    ),
-                    native=LLMNativeData(
-                        provider_id=native_pid,
-                        protocol=self.protocol,
-                        payload=dict(raw_audio),
-                    ),
-                )
-            )
-
-        if content_parts:
-            output.append(LLMMessage(role="assistant", content=tuple(content_parts)))
-
-        raw_tool_calls = message.get("tool_calls")
-        if isinstance(raw_tool_calls, list):
-            for tc in raw_tool_calls:
-                if not isinstance(tc, dict):
-                    raise ProviderProtocolError(
-                        "Chat Completions tool_call entry must be an object",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
-                    )
-                fn = tc.get("function")
-                if (
-                    not isinstance(fn, dict)
-                    or not isinstance(tc.get("id"), str)
-                    or not isinstance(fn.get("name"), str)
-                ):
-                    raise ProviderProtocolError(
-                        "Chat Completions tool_call missing id or function.name",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
-                    )
-                arguments = fn.get("arguments", "")
-                if not isinstance(arguments, str):
-                    raise ProviderProtocolError(
-                        "Chat Completions tool_call function.arguments must be a string",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
-                    )
-                output.append(
-                    LLMToolCall(
-                        call_id=tc["id"],
-                        name=fn["name"],
-                        arguments=arguments,
-                    )
-                )
-
-        raw_refusal = message.get("refusal")
-        refusal = raw_refusal if isinstance(raw_refusal, str) and raw_refusal else None
-
         raw_finish = choice.get("finish_reason")
-        finish_reason: LLMFinishReason = (
-            _FINISH_REASON_MAP.get(raw_finish, "other")
-            if isinstance(raw_finish, str)
-            else "other"
-        )
+        if not isinstance(raw_finish, str) or not raw_finish:
+            raise ProviderProtocolError(
+                "Chat Completions response missing terminal 'finish_reason'",
+                provider_id=provider_id,
+                protocol=self.protocol,
+                request_id=request_id,
+            )
 
-        usage = self._parse_usage(payload.get("usage"))
         metadata: dict[str, Any] = {}
         for key in ("system_fingerprint", "service_tier"):
             if payload.get(key) is not None:
@@ -327,21 +329,23 @@ class OpenAIChatCompletionsAdapter:
         if request_id is not None:
             metadata["request_id"] = request_id
 
-        return LLMResponse(
+        _, response = self._build_response_from_message(
+            message=message,
+            finish_reason_raw=raw_finish,
             model=(
                 payload["model"]
                 if isinstance(payload.get("model"), str) and payload["model"]
                 else request.model
             ),
-            output=tuple(output),
-            finish_reason=finish_reason,
-            refusal=refusal,
-            usage=usage,
-            provider_response_id=(
-                payload["id"] if isinstance(payload.get("id"), str) else None
-            ),
-            provider_metadata=metadata,
+            response_id=(payload["id"] if isinstance(payload.get("id"), str) else None),
+            usage=self._parse_usage(payload.get("usage")),
+            metadata=metadata,
+            request=request,
+            provider_id=provider_id,
+            request_id=request_id,
+            allow_empty_content_string=True,
         )
+        return response
 
     async def parse_stream(
         self,
@@ -352,7 +356,6 @@ class OpenAIChatCompletionsAdapter:
         response_headers: Mapping[str, str] | None = None,
     ) -> AsyncIterator[LLMStreamChunk]:
         request_id = extract_request_id(response_headers)
-        native_pid = provider_id or self.protocol
 
         model: str = request.model
         response_id: str | None = None
@@ -367,8 +370,10 @@ class OpenAIChatCompletionsAdapter:
         reasoning_parts: list[str] = []
         reasoning_field: str | None = None
         text_parts: list[str] = []
+        annotations: list[dict[str, Any]] = []
         refusal_parts: list[str] = []
         audio_id: str | None = None
+        audio_format: str | None = None
         audio_data_parts: list[str] = []
         audio_transcript_parts: list[str] = []
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -418,8 +423,23 @@ class OpenAIChatCompletionsAdapter:
                 usage = self._parse_usage(chunk["usage"])
 
             choices = chunk.get("choices")
-            if not isinstance(choices, list) or not choices:
+            if choices is None or choices == []:
                 continue
+            if not isinstance(choices, list):
+                raise ProviderProtocolError(
+                    "Chat Completions SSE 'choices' must be a list",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                    request_id=request_id,
+                )
+            if len(choices) > 1:
+                raise ProviderUnsupportedError(
+                    "Chat Completions multi-candidate stream chunks are not supported "
+                    "by the single LLMResponse contract",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                    request_id=request_id,
+                )
 
             choice = choices[0]
             if not isinstance(choice, dict):
@@ -429,8 +449,24 @@ class OpenAIChatCompletionsAdapter:
                     protocol=self.protocol,
                     request_id=request_id,
                 )
+            choice_index = choice.get("index", 0)
+            if isinstance(choice_index, bool) or not isinstance(choice_index, int):
+                raise ProviderProtocolError(
+                    "Chat Completions SSE choice 'index' must be an integer",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                    request_id=request_id,
+                )
+            if choice_index != 0:
+                raise ProviderUnsupportedError(
+                    f"Chat Completions stream candidate index {choice_index} is not "
+                    "supported; only candidate index 0 is supported",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                    request_id=request_id,
+                )
 
-            if isinstance(choice.get("finish_reason"), str):
+            if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]:
                 finish_reason_raw = choice["finish_reason"]
 
             delta = choice.get("delta")
@@ -459,6 +495,12 @@ class OpenAIChatCompletionsAdapter:
                     content_index=0,
                 )
 
+            raw_annotations = delta.get("annotations")
+            if isinstance(raw_annotations, list):
+                for ann in raw_annotations:
+                    if isinstance(ann, dict):
+                        annotations.append(ann)
+
             refusal_delta = delta.get("refusal")
             if isinstance(refusal_delta, str) and refusal_delta:
                 refusal_parts.append(refusal_delta)
@@ -467,6 +509,8 @@ class OpenAIChatCompletionsAdapter:
             if isinstance(audio_delta, dict):
                 if isinstance(audio_delta.get("id"), str):
                     audio_id = audio_delta["id"]
+                if isinstance(audio_delta.get("format"), str):
+                    audio_format = audio_delta["format"]
                 if isinstance(audio_delta.get("data"), str) and audio_delta["data"]:
                     audio_data_parts.append(audio_delta["data"])
                     yield LLMStreamDelta(
@@ -486,29 +530,100 @@ class OpenAIChatCompletionsAdapter:
                     )
 
             raw_tc_deltas = delta.get("tool_calls")
-            if isinstance(raw_tc_deltas, list):
+            if raw_tc_deltas is not None:
+                if not isinstance(raw_tc_deltas, list):
+                    raise ProviderProtocolError(
+                        "Chat Completions SSE delta 'tool_calls' must be a list",
+                        provider_id=provider_id,
+                        protocol=self.protocol,
+                        request_id=request_id,
+                    )
                 for tc_delta in raw_tc_deltas:
                     if not isinstance(tc_delta, dict):
-                        continue
-                    idx = int(tc_delta.get("index", 0))
+                        raise ProviderProtocolError(
+                            "Chat Completions SSE tool_call delta must be an object",
+                            provider_id=provider_id,
+                            protocol=self.protocol,
+                            request_id=request_id,
+                        )
+                    raw_idx = tc_delta.get("index")
+                    if (
+                        isinstance(raw_idx, bool)
+                        or not isinstance(raw_idx, int)
+                        or raw_idx < 0
+                    ):
+                        raise ProviderProtocolError(
+                            "Chat Completions SSE tool_call delta missing valid integer 'index'",
+                            provider_id=provider_id,
+                            protocol=self.protocol,
+                            request_id=request_id,
+                        )
                     acc = tool_calls.setdefault(
-                        idx,
-                        {"call_id": "", "name": "", "arguments": []},
+                        raw_idx,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": {"name": "", "arguments": []},
+                            "extra": {},
+                            "fn_extra": {},
+                        },
                     )
-                    if isinstance(tc_delta.get("id"), str) and tc_delta["id"]:
-                        acc["call_id"] = tc_delta["id"]
-                    fn_delta = tc_delta.get("function")
-                    if isinstance(fn_delta, dict):
-                        if isinstance(fn_delta.get("name"), str) and fn_delta["name"]:
-                            acc["name"] += fn_delta["name"]
-                        arg_delta = fn_delta.get("arguments")
-                        if isinstance(arg_delta, str) and arg_delta:
-                            acc["arguments"].append(arg_delta)
-                            yield LLMStreamDelta(
-                                item_key=f"tool_call_{idx}",
-                                kind="tool_arguments",
-                                delta=arg_delta,
+                    if "id" in tc_delta and tc_delta["id"] is not None:
+                        if not isinstance(tc_delta["id"], str):
+                            raise ProviderProtocolError(
+                                "Chat Completions SSE tool_call 'id' must be a string",
+                                provider_id=provider_id,
+                                protocol=self.protocol,
+                                request_id=request_id,
                             )
+                        if tc_delta["id"]:
+                            acc["id"] = tc_delta["id"]
+                    for k, v in tc_delta.items():
+                        if k not in {"index", "id", "type", "function"}:
+                            acc["extra"][k] = v
+
+                    fn_delta = tc_delta.get("function")
+                    if fn_delta is not None:
+                        if not isinstance(fn_delta, dict):
+                            raise ProviderProtocolError(
+                                "Chat Completions SSE tool_call 'function' must be an object",
+                                provider_id=provider_id,
+                                protocol=self.protocol,
+                                request_id=request_id,
+                            )
+                        if "name" in fn_delta and fn_delta["name"] is not None:
+                            if not isinstance(fn_delta["name"], str):
+                                raise ProviderProtocolError(
+                                    "Chat Completions SSE tool_call function.name must be a string",
+                                    provider_id=provider_id,
+                                    protocol=self.protocol,
+                                    request_id=request_id,
+                                )
+                            if fn_delta["name"]:
+                                acc["function"]["name"] += fn_delta["name"]
+                        if (
+                            "arguments" in fn_delta
+                            and fn_delta["arguments"] is not None
+                        ):
+                            if not isinstance(fn_delta["arguments"], str):
+                                raise ProviderProtocolError(
+                                    "Chat Completions SSE tool_call function.arguments must be a string",
+                                    provider_id=provider_id,
+                                    protocol=self.protocol,
+                                    request_id=request_id,
+                                )
+                            if fn_delta["arguments"]:
+                                acc["function"]["arguments"].append(
+                                    fn_delta["arguments"]
+                                )
+                                yield LLMStreamDelta(
+                                    item_key=f"tool_call_{raw_idx}",
+                                    kind="tool_arguments",
+                                    delta=fn_delta["arguments"],
+                                )
+                        for k, v in fn_delta.items():
+                            if k not in _STANDARD_TOOL_FN_KEYS:
+                                acc["fn_extra"][k] = v
 
         if not done_seen or finish_reason_raw is None:
             raise ProviderProtocolError(
@@ -518,78 +633,63 @@ class OpenAIChatCompletionsAdapter:
                 request_id=request_id,
             )
 
-        output: list[LLMOutputItem] = []
-
+        message: dict[str, Any] = {"role": "assistant"}
         if reasoning_parts:
-            reasoning_text = "".join(reasoning_parts)
-            field_name = reasoning_field or "reasoning_content"
-            rsn_item = LLMReasoning(
-                text=reasoning_text,
-                native=LLMNativeData(
-                    provider_id=native_pid,
-                    protocol=self.protocol,
-                    payload={field_name: reasoning_text},
-                ),
-            )
-            output.append(rsn_item)
-            yield LLMStreamItem(item_key="reasoning_0", item=rsn_item)
-
-        content_parts: list[LLMContent] = []
+            message[reasoning_field or "reasoning_content"] = "".join(reasoning_parts)
         if text_parts:
-            content_parts.append(TextContent(text="".join(text_parts)))
+            message["content"] = "".join(text_parts)
+        if annotations:
+            message["annotations"] = annotations
+        if refusal_parts:
+            message["refusal"] = "".join(refusal_parts)
         if audio_data_parts:
-            audio_payload: dict[str, Any] = {"data": "".join(audio_data_parts)}
+            combined_audio = _combine_base64_chunks(
+                audio_data_parts,
+                protocol=self.protocol,
+                provider_id=provider_id,
+                request_id=request_id,
+            )
+            audio_payload: dict[str, Any] = {"data": combined_audio}
             if audio_id is not None:
                 audio_payload["id"] = audio_id
-            transcript = (
-                "".join(audio_transcript_parts) if audio_transcript_parts else None
-            )
-            if transcript is not None:
-                audio_payload["transcript"] = transcript
-            content_parts.append(
-                AudioContent(
-                    source=DataSource(
-                        data=audio_payload["data"],
-                        mime_type="audio/wav",
-                    ),
-                    transcript=transcript,
-                    native=LLMNativeData(
-                        provider_id=native_pid,
-                        protocol=self.protocol,
-                        payload=audio_payload,
-                    ),
+            if audio_format is not None:
+                audio_payload["format"] = audio_format
+            if audio_transcript_parts:
+                audio_payload["transcript"] = "".join(audio_transcript_parts)
+            message["audio"] = audio_payload
+        if tool_calls:
+            assembled_tcs: list[dict[str, Any]] = []
+            for idx in sorted(tool_calls):
+                acc = tool_calls[idx]
+                fn_obj: dict[str, Any] = {
+                    **acc["fn_extra"],
+                    "name": acc["function"]["name"],
+                    "arguments": "".join(acc["function"]["arguments"]),
+                }
+                assembled_tcs.append(
+                    {
+                        **acc["extra"],
+                        "id": acc["id"],
+                        "type": acc["type"],
+                        "function": fn_obj,
+                    }
                 )
-            )
+            message["tool_calls"] = assembled_tcs
 
-        if content_parts:
-            msg_item = LLMMessage(role="assistant", content=tuple(content_parts))
-            output.append(msg_item)
-            yield LLMStreamItem(item_key="message_0", item=msg_item)
-
-        for idx in sorted(tool_calls):
-            acc = tool_calls[idx]
-            tc_item = LLMToolCall(
-                call_id=acc["call_id"],
-                name=acc["name"],
-                arguments="".join(acc["arguments"]),
-            )
-            output.append(tc_item)
-            yield LLMStreamItem(item_key=f"tool_call_{idx}", item=tc_item)
-
-        finish_reason: LLMFinishReason = _FINISH_REASON_MAP.get(
-            finish_reason_raw, "other"
-        )
-        refusal = "".join(refusal_parts) if refusal_parts else None
-
-        response = LLMResponse(
+        keyed_items, response = self._build_response_from_message(
+            message=message,
+            finish_reason_raw=finish_reason_raw,
             model=model,
-            output=tuple(output),
-            finish_reason=finish_reason,
-            refusal=refusal,
+            response_id=response_id,
             usage=usage,
-            provider_response_id=response_id,
-            provider_metadata=metadata,
+            metadata=metadata,
+            request=request,
+            provider_id=provider_id,
+            request_id=request_id,
+            allow_empty_content_string=False,
         )
+        for item_key, item in keyed_items:
+            yield LLMStreamItem(item_key=item_key, item=item)
         yield LLMStreamCompleted(response=response)
 
     def parse_error(
@@ -607,6 +707,220 @@ class OpenAIChatCompletionsAdapter:
             provider_id=provider_id,
             response_headers=response_headers,
         )
+
+    def _build_response_from_message(
+        self,
+        *,
+        message: dict[str, Any],
+        finish_reason_raw: str,
+        model: str,
+        response_id: str | None,
+        usage: LLMUsage | None,
+        metadata: dict[str, Any],
+        request: LLMRequest,
+        provider_id: str | None,
+        request_id: str | None,
+        allow_empty_content_string: bool,
+    ) -> tuple[list[tuple[str, LLMOutputItem]], LLMResponse]:
+        native_pid = provider_id if provider_id is not None else ""
+        keyed_items: list[tuple[str, LLMOutputItem]] = []
+
+        for field_name in ("reasoning_content", "reasoning"):
+            raw_reasoning = message.get(field_name)
+            if isinstance(raw_reasoning, str) and raw_reasoning:
+                keyed_items.append(
+                    (
+                        "reasoning_0",
+                        LLMReasoning(
+                            text=raw_reasoning,
+                            native=LLMNativeData(
+                                provider_id=native_pid,
+                                protocol=self.protocol,
+                                payload={field_name: raw_reasoning},
+                            ),
+                        ),
+                    )
+                )
+                break
+
+        content_parts: list[LLMContent] = []
+        raw_content = message.get("content")
+        raw_annotations = message.get("annotations")
+        annotations = (
+            tuple(a for a in raw_annotations if isinstance(a, dict))
+            if isinstance(raw_annotations, list)
+            else ()
+        )
+        if isinstance(raw_content, str) and (
+            raw_content
+            or (
+                allow_empty_content_string
+                and not message.get("tool_calls")
+                and not message.get("refusal")
+                and not message.get("audio")
+            )
+        ):
+            content_parts.append(TextContent(text=raw_content, annotations=annotations))
+
+        raw_audio = message.get("audio")
+        if isinstance(raw_audio, dict) and isinstance(raw_audio.get("data"), str):
+            audio_mime = self._resolve_audio_mime_type(
+                request,
+                provider_id=provider_id,
+                raw_audio=raw_audio,
+            )
+            content_parts.append(
+                AudioContent(
+                    source=DataSource(data=raw_audio["data"], mime_type=audio_mime),
+                    transcript=(
+                        raw_audio["transcript"]
+                        if isinstance(raw_audio.get("transcript"), str)
+                        else None
+                    ),
+                    native=LLMNativeData(
+                        provider_id=native_pid,
+                        protocol=self.protocol,
+                        payload=dict(raw_audio),
+                    ),
+                )
+            )
+
+        if content_parts:
+            keyed_items.append(
+                (
+                    "message_0",
+                    LLMMessage(role="assistant", content=tuple(content_parts)),
+                )
+            )
+
+        raw_tool_calls = message.get("tool_calls")
+        if raw_tool_calls is not None:
+            if not isinstance(raw_tool_calls, list):
+                raise ProviderProtocolError(
+                    "Chat Completions message 'tool_calls' must be a list",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                    request_id=request_id,
+                )
+            for idx, tc in enumerate(raw_tool_calls):
+                if not isinstance(tc, dict):
+                    raise ProviderProtocolError(
+                        "Chat Completions tool_call entry must be an object",
+                        provider_id=provider_id,
+                        protocol=self.protocol,
+                        request_id=request_id,
+                    )
+                fn = tc.get("function")
+                call_id = tc.get("id")
+                fn_name = fn.get("name") if isinstance(fn, dict) else None
+                if (
+                    not isinstance(fn, dict)
+                    or not isinstance(call_id, str)
+                    or not call_id
+                    or not isinstance(fn_name, str)
+                    or not fn_name
+                ):
+                    raise ProviderProtocolError(
+                        "Chat Completions tool_call missing non-empty id or function.name",
+                        provider_id=provider_id,
+                        protocol=self.protocol,
+                        request_id=request_id,
+                    )
+                arguments = fn.get("arguments", "")
+                if not isinstance(arguments, str):
+                    raise ProviderProtocolError(
+                        "Chat Completions tool_call function.arguments must be a string",
+                        provider_id=provider_id,
+                        protocol=self.protocol,
+                        request_id=request_id,
+                    )
+                has_extra = any(k not in _STANDARD_TOOL_CALL_KEYS for k in tc) or any(
+                    k not in _STANDARD_TOOL_FN_KEYS for k in fn
+                )
+                tc_native = (
+                    LLMNativeData(
+                        provider_id=native_pid,
+                        protocol=self.protocol,
+                        payload=dict(tc),
+                    )
+                    if has_extra
+                    else None
+                )
+                keyed_items.append(
+                    (
+                        f"tool_call_{idx}",
+                        LLMToolCall(
+                            call_id=call_id,
+                            name=fn_name,
+                            arguments=arguments,
+                            native=tc_native,
+                        ),
+                    )
+                )
+
+        raw_refusal = message.get("refusal")
+        refusal = raw_refusal if isinstance(raw_refusal, str) and raw_refusal else None
+        finish_reason: LLMFinishReason = _FINISH_REASON_MAP.get(
+            finish_reason_raw, "other"
+        )
+
+        response = LLMResponse(
+            model=model,
+            output=tuple(item for _, item in keyed_items),
+            finish_reason=finish_reason,
+            refusal=refusal,
+            usage=usage,
+            provider_response_id=response_id,
+            provider_metadata=metadata,
+        )
+        return keyed_items, response
+
+    def _resolve_audio_mime_type(
+        self,
+        request: LLMRequest,
+        *,
+        provider_id: str | None,
+        raw_audio: Mapping[str, Any],
+    ) -> str:
+        raw_mime = raw_audio.get("mime_type")
+        if isinstance(raw_mime, str) and raw_mime:
+            return raw_mime
+
+        raw_fmt = raw_audio.get("format")
+        if isinstance(raw_fmt, str) and raw_fmt:
+            return _AUDIO_FORMAT_TO_MIME.get(
+                raw_fmt.lower(), f"audio/{raw_fmt.lower()}"
+            )
+
+        effective_audio: Any = (
+            dict(request.output_options.audio)
+            if request.output_options.audio is not None
+            else None
+        )
+        for option in request.provider_options:
+            if (
+                option.protocol == self.protocol
+                and option.provider_id is None
+                and "audio" in option.values
+            ):
+                effective_audio = option.values["audio"]
+        if provider_id is not None:
+            for option in request.provider_options:
+                if (
+                    option.protocol == self.protocol
+                    and option.provider_id == provider_id
+                    and "audio" in option.values
+                ):
+                    effective_audio = option.values["audio"]
+
+        if isinstance(effective_audio, dict):
+            req_fmt = effective_audio.get("format")
+            if isinstance(req_fmt, str) and req_fmt:
+                return _AUDIO_FORMAT_TO_MIME.get(
+                    req_fmt.lower(), f"audio/{req_fmt.lower()}"
+                )
+
+        return "audio/wav"
 
     def _encode_messages(
         self,
@@ -635,12 +949,14 @@ class OpenAIChatCompletionsAdapter:
                 )
 
         pending_assistant: dict[str, Any] | None = None
+        assistant_has_message = False
 
         def flush_assistant() -> None:
-            nonlocal pending_assistant
+            nonlocal pending_assistant, assistant_has_message
             if pending_assistant is not None:
                 messages.append(pending_assistant)
                 pending_assistant = None
+                assistant_has_message = False
 
         for item in request.input:
             if isinstance(item, LLMMessage) and item.role != "assistant":
@@ -672,7 +988,11 @@ class OpenAIChatCompletionsAdapter:
                         provider_id=provider_id,
                         protocol=self.protocol,
                     )
-                if pending_assistant is None or "tool_calls" in pending_assistant:
+                if (
+                    pending_assistant is None
+                    or assistant_has_message
+                    or "tool_calls" in pending_assistant
+                ):
                     flush_assistant()
                     pending_assistant = {"role": "assistant", "content": None}
                 if item.text is not None:
@@ -689,7 +1009,11 @@ class OpenAIChatCompletionsAdapter:
                         f"{existing}{item.text}" if existing else item.text
                     )
             elif isinstance(item, LLMMessage) and item.role == "assistant":
-                if pending_assistant is None or "tool_calls" in pending_assistant:
+                if (
+                    pending_assistant is None
+                    or assistant_has_message
+                    or "tool_calls" in pending_assistant
+                ):
                     flush_assistant()
                     pending_assistant = {"role": "assistant", "content": None}
                 text_chunks: list[str] = []
@@ -700,7 +1024,6 @@ class OpenAIChatCompletionsAdapter:
                     elif (
                         isinstance(part, AudioContent)
                         and part.native is not None
-                        and part.native.protocol == self.protocol
                         and isinstance(part.native.payload, dict)
                         and isinstance(part.native.payload.get("id"), str)
                     ):
@@ -718,27 +1041,33 @@ class OpenAIChatCompletionsAdapter:
                             protocol=self.protocol,
                         )
                 if text_chunks:
-                    joined = "".join(text_chunks)
-                    existing = pending_assistant.get("content")
-                    pending_assistant["content"] = (
-                        f"{existing}{joined}" if isinstance(existing, str) else joined
-                    )
+                    pending_assistant["content"] = "".join(text_chunks)
                 if audio_ref is not None:
                     pending_assistant["audio"] = audio_ref
+                assistant_has_message = True
             elif isinstance(item, LLMToolCall):
                 if pending_assistant is None:
                     pending_assistant = {"role": "assistant", "content": None}
+                tc_payload: dict[str, Any] = {}
+                fn_extra: dict[str, Any] = {}
+                if item.native is not None:
+                    check_native_compatibility(
+                        item.native,
+                        protocol=self.protocol,
+                        provider_id=provider_id,
+                    )
+                    if isinstance(item.native.payload, dict):
+                        tc_payload = dict(item.native.payload)
+                        native_fn = tc_payload.get("function")
+                        if isinstance(native_fn, dict):
+                            fn_extra = dict(native_fn)
+                fn_extra["name"] = item.name
+                fn_extra["arguments"] = item.arguments
+                tc_payload["id"] = item.call_id
+                tc_payload["type"] = "function"
+                tc_payload["function"] = fn_extra
                 tc_list = pending_assistant.setdefault("tool_calls", [])
-                tc_list.append(
-                    {
-                        "id": item.call_id,
-                        "type": "function",
-                        "function": {
-                            "name": item.name,
-                            "arguments": item.arguments,
-                        },
-                    }
-                )
+                tc_list.append(tc_payload)
             elif isinstance(item, LLMToolResult):
                 flush_assistant()
                 messages.append(self._encode_tool_result(item, provider_id=provider_id))
@@ -754,7 +1083,8 @@ class OpenAIChatCompletionsAdapter:
                     or "role" not in item.native.payload
                 ):
                     raise ProviderUnsupportedError(
-                        "Chat Completions LLMProviderItem payload must be a message dict with 'role'",
+                        "Chat Completions LLMProviderItem payload must be a message "
+                        "dict with 'role'",
                         provider_id=provider_id,
                         protocol=self.protocol,
                     )
@@ -921,7 +1251,11 @@ class OpenAIChatCompletionsAdapter:
         if isinstance(fmt, LLMJsonSchemaFormat):
             schema_obj: dict[str, Any] = {
                 "name": fmt.name,
-                "schema": fmt.json_schema,
+                "schema": (
+                    prepare_strict_json_schema(fmt.json_schema)
+                    if fmt.strict is True
+                    else fmt.json_schema
+                ),
                 "strict": fmt.strict,
             }
             if fmt.description is not None:
