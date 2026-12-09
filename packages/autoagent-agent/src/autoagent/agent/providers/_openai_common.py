@@ -7,7 +7,6 @@ from typing import Any
 from autoagent.agent.models import (
     LLMJsonSchemaFormat,
     LLMNativeData,
-    LLMProviderOptions,
     LLMReasoningOptions,
     LLMToolDefinition,
     LLMUsage,
@@ -156,45 +155,16 @@ def extract_reasoning_effort(
     return reasoning.effort
 
 
-def resolve_effective_option(
-    provider_options: tuple[LLMProviderOptions, ...],
-    *,
-    protocol: str,
-    provider_id: str | None,
-    key: str,
-    default: Any,
-) -> Any:
-    """Resolve the effective wire value of ``key`` after matching provider_options."""
-    value = default
-    for target_pid in (None, provider_id) if provider_id is not None else (None,):
-        for option in provider_options:
-            if (
-                option.protocol == protocol
-                and option.provider_id == target_pid
-                and key in option.values
-            ):
-                value = option.values[key]
-    return value
-
-
 def resolve_response_model(
     raw_model: Any,
     *,
     request_model: str,
-    provider_options: tuple[LLMProviderOptions, ...],
-    protocol: str,
-    provider_id: str | None,
+    overrides: Mapping[str, Any],
 ) -> str:
-    """Resolve model name from response payload or effective sent request model."""
+    """Resolve model name from response payload or effective option overrides."""
     if isinstance(raw_model, str) and raw_model:
         return raw_model
-    effective = resolve_effective_option(
-        provider_options,
-        protocol=protocol,
-        provider_id=provider_id,
-        key="model",
-        default=request_model,
-    )
+    effective = overrides.get("model")
     return effective if isinstance(effective, str) and effective else request_model
 
 

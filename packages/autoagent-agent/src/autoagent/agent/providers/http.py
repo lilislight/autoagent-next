@@ -2,7 +2,7 @@
 
 import json
 from collections.abc import AsyncIterator, Mapping
-from typing import Any, Self
+from typing import Any, NoReturn, Protocol, Self
 
 import httpx
 
@@ -26,11 +26,33 @@ from autoagent.agent.providers.errors import (
     ProviderProtocolError,
     ProviderTimeoutError,
 )
-from autoagent.agent.providers.sse import SSEEvent, iter_sse_events
+from autoagent.agent.providers.sse import SSEEvent, SSEParser
 
 _AUTH_HEADERS = frozenset(
     {"authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token"}
 )
+
+
+class _ErrorAdapter(Protocol):
+    def parse_error(
+        self,
+        status_code: int,
+        payload: Any,
+        *,
+        provider_id: str | None = None,
+        response_headers: Mapping[str, str] | None = None,
+    ) -> ProviderError: ...
+
+
+class _JSONAdapter[ReqT, RespT](_ErrorAdapter, Protocol):
+    def parse_response(
+        self,
+        payload: dict[str, Any],
+        *,
+        request: ReqT,
+        provider_id: str | None = None,
+        response_headers: Mapping[str, str] | None = None,
+    ) -> RespT: ...
 
 
 def _sanitize_url(url: str | None) -> str | None:
@@ -158,10 +180,49 @@ class _HTTPConnection:
             if extra_headers
             else (self.headers, self.client.headers)
         )
-        client_base = str(self.client.base_url) or None
         return _collect_secrets(
-            api_key=self.api_key, header_maps=maps, urls=(self.base_url, client_base)
+            api_key=self.api_key,
+            header_maps=maps,
+            urls=(self.base_url, str(self.client.base_url) or None),
         )
+
+    def protocol_error(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        request_id: str | None = None,
+    ) -> ProviderProtocolError:
+        return ProviderProtocolError(
+            message,
+            provider_id=self.provider_id,
+            protocol=self.protocol,
+            status_code=status_code,
+            request_id=request_id,
+        )
+
+    def raise_transport_error(
+        self,
+        exc: httpx.HTTPError,
+        *,
+        action: str,
+        secrets: tuple[str, ...],
+        request_id: str | None = None,
+    ) -> NoReturn:
+        raw_msg = str(exc)
+        err_cls = (
+            ProviderTimeoutError
+            if isinstance(exc, httpx.TimeoutException)
+            else ProviderNetworkError
+        )
+        error = err_cls(
+            _redact(f"{action}: {raw_msg}", secrets),
+            provider_id=self.provider_id,
+            protocol=self.protocol,
+            request_id=request_id,
+        )
+        cause = None if any(s in raw_msg for s in secrets) else exc
+        raise error from cause
 
     def build_request(self, spec: HTTPRequestSpec) -> httpx.Request:
         if spec.path.startswith(("http://", "https://")):
@@ -195,74 +256,75 @@ class _HTTPConnection:
             kwargs["timeout"] = self.timeout
         return self.client.build_request(spec.method, url, **kwargs)
 
-    def wrap_transport_error(
-        self,
-        exc: httpx.HTTPError,
-        *,
-        action: str,
-        secrets: tuple[str, ...],
-        request_id: str | None = None,
-    ) -> tuple[ProviderNetworkError, httpx.HTTPError | None]:
-        raw_msg = str(exc)
-        err_cls = (
-            ProviderTimeoutError
-            if isinstance(exc, httpx.TimeoutException)
-            else ProviderNetworkError
-        )
-        error = err_cls(
-            _redact(f"{action}: {raw_msg}", secrets),
-            provider_id=self.provider_id,
-            protocol=self.protocol,
-            request_id=request_id,
-        )
-        cause = None if any(s in raw_msg for s in secrets) else exc
-        return error, cause
-
     async def send(
         self, spec: HTTPRequestSpec, *, stream: bool, secrets: tuple[str, ...]
     ) -> httpx.Response:
         try:
             return await self.client.send(self.build_request(spec), stream=stream)
         except httpx.HTTPError as exc:
-            error, cause = self.wrap_transport_error(
+            self.raise_transport_error(
                 exc,
                 action="Streaming request failed" if stream else "Request failed",
                 secrets=secrets,
             )
-            raise error from cause
 
-    async def send_json(
-        self, spec: HTTPRequestSpec, *, request: Any, adapter: Any
-    ) -> Any:
+    async def raise_for_status(
+        self,
+        response: httpx.Response,
+        *,
+        adapter: _ErrorAdapter,
+        secrets: tuple[str, ...],
+        stream: bool = False,
+    ) -> None:
+        if response.status_code < 400:
+            return
+        if stream:
+            try:
+                raw_body = await response.aread()
+            except httpx.HTTPError as exc:
+                self.raise_transport_error(
+                    exc,
+                    action="Failed reading error response",
+                    secrets=secrets,
+                    request_id=extract_request_id(response.headers),
+                )
+        else:
+            raw_body = response.content
+
+        err = adapter.parse_error(
+            response.status_code,
+            _decode_error_body(raw_body),
+            provider_id=self.provider_id,
+            response_headers=response.headers,
+        )
+        raise _redact_error(err, secrets)
+
+    async def send_json[ReqT, RespT](
+        self,
+        spec: HTTPRequestSpec,
+        *,
+        request: ReqT,
+        adapter: _JSONAdapter[ReqT, RespT],
+    ) -> RespT:
         secrets = self.secrets(spec.headers)
         response = await self.send(spec, stream=False, secrets=secrets)
         try:
-            if response.status_code >= 400:
-                err = adapter.parse_error(
-                    response.status_code,
-                    _decode_error_body(response.content),
-                    provider_id=self.provider_id,
-                    response_headers=response.headers,
-                )
-                raise _redact_error(err, secrets)
-
+            await self.raise_for_status(
+                response, adapter=adapter, secrets=secrets, stream=False
+            )
             request_id = extract_request_id(response.headers)
             try:
                 payload = response.json()
             except ValueError as exc:
-                raise ProviderProtocolError(
+                raise self.protocol_error(
                     "Provider returned invalid JSON response",
-                    provider_id=self.provider_id,
-                    protocol=self.protocol,
                     status_code=response.status_code,
                     request_id=request_id,
                 ) from exc
 
             if not isinstance(payload, dict):
-                raise ProviderProtocolError(
+                raise self.protocol_error(
                     "Provider response JSON root must be an object",
-                    provider_id=self.provider_id,
-                    protocol=self.protocol,
                     status_code=response.status_code,
                     request_id=request_id,
                 )
@@ -353,26 +415,10 @@ class HTTPLLMProvider:
         secrets = self._conn.secrets(spec.headers)
         response = await self._conn.send(spec, stream=True, secrets=secrets)
         try:
+            await self._conn.raise_for_status(
+                response, adapter=self._adapter, secrets=secrets, stream=True
+            )
             request_id = extract_request_id(response.headers)
-            if response.status_code >= 400:
-                try:
-                    raw_body = await response.aread()
-                except httpx.HTTPError as exc:
-                    error, cause = self._conn.wrap_transport_error(
-                        exc,
-                        action="Failed reading error response",
-                        secrets=secrets,
-                        request_id=request_id,
-                    )
-                    raise error from cause
-                err = self._adapter.parse_error(
-                    response.status_code,
-                    _decode_error_body(raw_body),
-                    provider_id=self._conn.provider_id,
-                    response_headers=response.headers,
-                )
-                raise _redact_error(err, secrets)
-
             events = self._iter_sse(response, request_id=request_id, secrets=secrets)
             completed_seen = False
             try:
@@ -383,10 +429,8 @@ class HTTPLLMProvider:
                     response_headers=response.headers,
                 ):
                     if completed_seen:
-                        raise ProviderProtocolError(
+                        raise self._conn.protocol_error(
                             "Stream emitted chunk after terminal completed event",
-                            provider_id=self._conn.provider_id,
-                            protocol=self._adapter.protocol,
                             request_id=request_id,
                         )
                     if isinstance(chunk, LLMStreamCompleted):
@@ -397,10 +441,8 @@ class HTTPLLMProvider:
                 raise
 
             if not completed_seen:
-                raise ProviderProtocolError(
+                raise self._conn.protocol_error(
                     "Stream ended without terminal completed response",
-                    provider_id=self._conn.provider_id,
-                    protocol=self._adapter.protocol,
                     request_id=request_id,
                 )
         finally:
@@ -413,28 +455,20 @@ class HTTPLLMProvider:
         request_id: str | None,
         secrets: tuple[str, ...],
     ) -> AsyncIterator[SSEEvent]:
-        async def _raw_bytes() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in response.aiter_bytes():
-                    yield chunk
-            except httpx.HTTPError as exc:
-                error, cause = self._conn.wrap_transport_error(
-                    exc,
-                    action="Stream read failed",
-                    secrets=secrets,
-                    request_id=request_id,
-                )
-                raise error from cause
-
+        parser = SSEParser()
         try:
-            async for event in iter_sse_events(_raw_bytes()):
+            async for chunk in response.aiter_bytes():
+                for event in parser.feed(chunk):
+                    yield event
+            for event in parser.finish():
                 yield event
+        except httpx.HTTPError as exc:
+            self._conn.raise_transport_error(
+                exc, action="Stream read failed", secrets=secrets, request_id=request_id
+            )
         except UnicodeDecodeError as exc:
-            raise ProviderProtocolError(
-                "Invalid UTF-8 byte sequence in SSE stream",
-                provider_id=self._conn.provider_id,
-                protocol=self._adapter.protocol,
-                request_id=request_id,
+            raise self._conn.protocol_error(
+                "Invalid UTF-8 byte sequence in SSE stream", request_id=request_id
             ) from exc
 
 

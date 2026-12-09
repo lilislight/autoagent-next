@@ -119,6 +119,21 @@ class EmbeddingAdapter(Protocol):
     ) -> ProviderError: ...
 
 
+def collect_provider_options(
+    provider_options: tuple[LLMProviderOptions, ...],
+    *,
+    protocol: str,
+    provider_id: str | None = None,
+) -> dict[str, Any]:
+    """Collect shallow-merged option overrides matching ``protocol`` and ``provider_id``."""
+    overrides: dict[str, Any] = {}
+    for target_pid in (None, provider_id) if provider_id is not None else (None,):
+        for option in provider_options:
+            if option.protocol == protocol and option.provider_id == target_pid:
+                overrides.update(option.values)
+    return overrides
+
+
 def merge_provider_options(
     body: dict[str, Any],
     provider_options: tuple[LLMProviderOptions, ...],
@@ -127,15 +142,14 @@ def merge_provider_options(
     provider_id: str | None = None,
 ) -> dict[str, Any]:
     """Return a shallow-merged JSON body applying generic then connection-specific options."""
-    merged = dict(body)
-    for option in provider_options:
-        if option.protocol == protocol and option.provider_id is None:
-            merged.update(option.values)
-    if provider_id is not None:
-        for option in provider_options:
-            if option.protocol == protocol and option.provider_id == provider_id:
-                merged.update(option.values)
-    return merged
+    return {
+        **body,
+        **collect_provider_options(
+            provider_options,
+            protocol=protocol,
+            provider_id=provider_id,
+        ),
+    }
 
 
 def extract_request_id(headers: Mapping[str, str] | None) -> str | None:

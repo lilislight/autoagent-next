@@ -17,6 +17,7 @@ from autoagent.agent.providers._openai_common import (
 )
 from autoagent.agent.providers.base import (
     HTTPRequestSpec,
+    collect_provider_options,
     extract_request_id,
     merge_provider_options,
 )
@@ -136,13 +137,14 @@ class OpenAIEmbeddingsAdapter:
             if isinstance(raw_usage, dict)
             else None
         )
+        overrides = collect_provider_options(
+            request.provider_options, protocol=self.protocol, provider_id=provider_id
+        )
         return EmbeddingResponse(
             model=resolve_response_model(
                 payload.get("model"),
                 request_model=request.model,
-                provider_options=request.provider_options,
-                protocol=self.protocol,
-                provider_id=provider_id,
+                overrides=overrides,
             ),
             vectors=tuple(vectors),
             usage=usage,
@@ -176,10 +178,13 @@ class OpenAIEmbeddingsAdapter:
         ]
 
     def _encode_item(self, item: EmbeddingItem, provider_id: str | None) -> str:
-        if not all(isinstance(part, TextContent) for part in item.content):
-            raise ProviderUnsupportedError(
-                "OpenAI-compatible Embeddings adapter does not support multimodal input",
-                provider_id=provider_id,
-                protocol=self.protocol,
-            )
-        return "".join(p.text for p in item.content if isinstance(p, TextContent))
+        texts: list[str] = []
+        for part in item.content:
+            if not isinstance(part, TextContent):
+                raise ProviderUnsupportedError(
+                    "OpenAI-compatible Embeddings adapter does not support multimodal input",
+                    provider_id=provider_id,
+                    protocol=self.protocol,
+                )
+            texts.append(part.text)
+        return "".join(texts)

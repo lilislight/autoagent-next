@@ -8,7 +8,6 @@ from autoagent.agent.models import (
     AssetSource,
     AudioContent,
     DataSource,
-    FileContent,
     ImageContent,
     LLMContent,
     LLMFinishReason,
@@ -27,10 +26,8 @@ from autoagent.agent.models import (
     LLMStreamDelta,
     LLMStreamDeltaKind,
     LLMStreamItem,
-    LLMTextFormat,
     LLMToolCall,
     LLMToolResult,
-    ProviderSource,
     TextContent,
     URLSource,
     VideoContent,
@@ -49,6 +46,7 @@ from autoagent.agent.providers._openai_common import (
 )
 from autoagent.agent.providers.base import (
     HTTPRequestSpec,
+    collect_provider_options,
     extract_request_id,
     merge_provider_options,
 )
@@ -221,13 +219,14 @@ class OpenAIResponsesAdapter:
         if request_id is not None:
             metadata["request_id"] = request_id
 
+        overrides = collect_provider_options(
+            request.provider_options, protocol=self.protocol, provider_id=provider_id
+        )
         return LLMResponse(
             model=resolve_response_model(
                 payload.get("model"),
                 request_model=request.model,
-                provider_options=request.provider_options,
-                protocol=self.protocol,
-                provider_id=provider_id,
+                overrides=overrides,
             ),
             output=tuple(output_items),
             finish_reason=self._finish_reason(
@@ -468,7 +467,7 @@ class OpenAIResponsesAdapter:
                 img["image_url"] = src.url
             elif isinstance(src, DataSource):
                 img["image_url"] = f"data:{src.mime_type};base64,{src.data}"
-            elif isinstance(src, ProviderSource):
+            else:  # ProviderSource
                 check_provider_source(
                     src, protocol=self.protocol, provider_id=provider_id
                 )
@@ -476,23 +475,19 @@ class OpenAIResponsesAdapter:
             if part.detail is not None:
                 img["detail"] = part.detail
             return img
-        if isinstance(part, FileContent):
-            fp: dict[str, Any] = {"type": "input_file"}
-            if isinstance(src, URLSource):
-                fp["file_url"] = src.url
-            elif isinstance(src, DataSource):
-                fp["file_data"] = f"data:{src.mime_type};base64,{src.data}"
-                if part.filename is not None:
-                    fp["filename"] = part.filename
-            elif isinstance(src, ProviderSource):
-                check_provider_source(
-                    src, protocol=self.protocol, provider_id=provider_id
-                )
-                fp["file_id"] = src.file_id
-            return fp
-        raise self._unsup(
-            f"Unsupported content part: {type(part).__name__}", provider_id
-        )
+
+        # FileContent
+        fp: dict[str, Any] = {"type": "input_file"}
+        if isinstance(src, URLSource):
+            fp["file_url"] = src.url
+        elif isinstance(src, DataSource):
+            fp["file_data"] = f"data:{src.mime_type};base64,{src.data}"
+            if part.filename is not None:
+                fp["filename"] = part.filename
+        else:  # ProviderSource
+            check_provider_source(src, protocol=self.protocol, provider_id=provider_id)
+            fp["file_id"] = src.file_id
+        return fp
 
     def _encode_tool_result(
         self, item: LLMToolResult, provider_id: str | None
@@ -564,10 +559,6 @@ class OpenAIResponsesAdapter:
             body["text"] = {
                 "format": {"type": "json_schema", **encode_json_schema_format(fmt)}
             }
-        elif not isinstance(fmt, LLMTextFormat):
-            raise self._unsup(
-                f"Unsupported text_format: {type(fmt).__name__}", provider_id
-            )
 
     def _decode_item(
         self,

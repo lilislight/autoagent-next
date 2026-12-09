@@ -1,4 +1,4 @@
-"""Offline regression tests covering Phase 2 review items R1-R14 and §3 checks."""
+"""Offline regression tests covering Phase 2 review items R1-R17 and §3 checks."""
 
 import base64
 import copy
@@ -16,12 +16,15 @@ from autoagent.agent.models import (
     FileContent,
     LLMJsonSchemaFormat,
     LLMMessage,
+    LLMNativeData,
     LLMOutputOptions,
     LLMProviderItem,
     LLMProviderOptions,
     LLMReasoning,
     LLMReasoningOptions,
     LLMRequest,
+    LLMResponse,
+    LLMStreamChunk,
     LLMStreamCompleted,
     LLMStreamDelta,
     LLMStreamItem,
@@ -43,12 +46,142 @@ from autoagent.agent.providers import (
 )
 
 
-def _sse(blocks: list[str], *, headers: dict[str, str] | None = None) -> httpx.Response:
+def _req(text: str = "hi", *, model: str = "gpt-5", **kwargs: Any) -> LLMRequest:
+    return LLMRequest(
+        model=model,
+        input=(LLMMessage(role="user", content=(TextContent(text=text),)),),
+        **kwargs,
+    )
+
+
+def _chat_resp(
+    content: str | None = "ok",
+    *,
+    id: str = "c1",
+    model: str | None = "gpt-5",
+    finish_reason: str | None = "stop",
+    index: int = 0,
+    usage: dict[str, Any] | None = None,
+    extra_choices: list[dict[str, Any]] | None = None,
+    headers: dict[str, str] | None = None,
+    top_extra: dict[str, Any] | None = None,
+    **msg_fields: Any,
+) -> httpx.Response:
+    choice = {
+        "index": index,
+        "message": {"role": "assistant", "content": content, **msg_fields},
+        "finish_reason": finish_reason,
+    }
+    body: dict[str, Any] = {
+        "id": id,
+        "choices": [choice, *(extra_choices or [])],
+        **(top_extra or {}),
+    }
+    if model is not None:
+        body["model"] = model
+    if usage is not None:
+        body["usage"] = usage
+    return httpx.Response(200, json=body, headers=headers)
+
+
+def _sse(
+    events: list[dict[str, Any] | tuple[str, dict[str, Any]] | str],
+    *,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    blocks: list[str] = []
+    for item in events:
+        if isinstance(item, str):
+            blocks.append(f"data: {item}\n\n")
+        elif isinstance(item, tuple):
+            event_name, payload = item
+            blocks.append(
+                f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            )
+        else:
+            blocks.append(f"data: {json.dumps(item, ensure_ascii=False)}\n\n")
     return httpx.Response(
         200,
         content="".join(blocks).encode("utf-8"),
         headers={"content-type": "text/event-stream", **(headers or {})},
     )
+
+
+def _mock_client(
+    outcomes: list[Any],
+    *,
+    captured_requests: list[httpx.Request] | None = None,
+    captured_bodies: list[dict[str, Any]] | None = None,
+    **client_kwargs: Any,
+) -> httpx.AsyncClient:
+    queue = list(outcomes)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if captured_requests is not None:
+            captured_requests.append(req)
+        if captured_bodies is not None:
+            captured_bodies.append(json.loads(req.content))
+        item = queue.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler), **client_kwargs)
+
+
+async def _collect_stream(
+    provider: HTTPLLMProvider, req: LLMRequest
+) -> tuple[list[LLMStreamChunk], LLMResponse]:
+    chunks = [chunk async for chunk in provider.astream(req)]
+    assert isinstance(chunks[-1], LLMStreamCompleted)
+    return chunks, chunks[-1].response
+
+
+def _chat_chunk(
+    delta: dict[str, Any],
+    *,
+    id: str = "s1",
+    model: str = "gpt-5",
+    index: int = 0,
+    finish_reason: str | None = None,
+    extra_choices: list[dict[str, Any]] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "id": id,
+        "model": model,
+        "choices": [
+            {"index": index, "delta": delta, "finish_reason": finish_reason},
+            *(extra_choices or []),
+        ],
+        **extra,
+    }
+
+
+def _tc_delta(
+    index: int | None = None,
+    *,
+    id: str | None = None,
+    type: str | None = None,
+    name: str | None = None,
+    arguments: str | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {**extra}
+    if index is not None:
+        item["index"] = index
+    if id is not None:
+        item["id"] = id
+    if type is not None:
+        item["type"] = type
+    if name is not None or arguments is not None:
+        fn: dict[str, Any] = {}
+        if name is not None:
+            fn["name"] = name
+        if arguments is not None:
+            fn["arguments"] = arguments
+        item["function"] = fn
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -58,91 +191,79 @@ def _sse(blocks: list[str], *, headers: dict[str, str] | None = None) -> httpx.R
 
 async def test_r1_chat_rejects_multi_candidate_responses_and_streams() -> None:
     sent_bodies: list[dict[str, Any]] = []
-    queue = [
-        # 1. Non-streaming with len(choices) > 1
-        httpx.Response(
-            200,
-            json={
-                "id": "cmpl-multi",
-                "model": "gpt-5",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "A"},
-                        "finish_reason": "stop",
-                    },
-                    {
-                        "index": 1,
-                        "message": {"role": "assistant", "content": "B"},
-                        "finish_reason": "stop",
-                    },
-                ],
-            },
+    outcomes = [
+        _chat_resp(
+            "A",
+            id="cmpl-multi",
+            extra_choices=[
+                {
+                    "index": 1,
+                    "message": {"role": "assistant", "content": "B"},
+                    "finish_reason": "stop",
+                }
+            ],
         ),
-        # 2. Non-streaming with single choice index != 0
-        httpx.Response(
-            200,
-            json={
-                "id": "cmpl-idx1",
-                "model": "gpt-5",
-                "choices": [
-                    {
-                        "index": 1,
-                        "message": {"role": "assistant", "content": "B"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
-        ),
-        # 3. Streaming with multiple choices in one chunk
+        _chat_resp("B", id="cmpl-idx1", index=1),
         _sse(
             [
-                'data: {"id":"s1","model":"gpt-5","choices":[{"index":0,"delta":{"content":"A"},"finish_reason":null},{"index":1,"delta":{"content":"B"},"finish_reason":null}]}\n\n',
-                "data: [DONE]\n\n",
+                _chat_chunk(
+                    {"content": "A"},
+                    extra_choices=[
+                        {"index": 1, "delta": {"content": "B"}, "finish_reason": None}
+                    ],
+                ),
+                "[DONE]",
             ]
         ),
-        # 4. Streaming with interleaved index 0 and index 1 sharing tool index 0
         _sse(
             [
-                'data: {"id":"s2","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"f","arguments":"{"}}]},"finish_reason":null}]}\n\n',
-                'data: {"id":"s2","model":"gpt-5","choices":[{"index":1,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"g","arguments":"}"}}]},"finish_reason":null}]}\n\n',
-                "data: [DONE]\n\n",
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0, id="c0", type="function", name="f", arguments="{"
+                            )
+                        ]
+                    },
+                    id="s2",
+                ),
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0, id="c1", type="function", name="g", arguments="}"
+                            )
+                        ]
+                    },
+                    id="s2",
+                    index=1,
+                ),
+                "[DONE]",
             ]
         ),
     ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        sent_bodies.append(json.loads(req.content))
-        return queue.pop(0)
-
-    # Native options with {"n": 2} must NOT be blacklisted on send.
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
+    req = _req(
         provider_options=(
             LLMProviderOptions(protocol="openai.chat_completions", values={"n": 2}),
-        ),
+        )
     )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with _mock_client(outcomes, captured_bodies=sent_bodies) as client:
         provider = HTTPLLMProvider(
             OpenAIChatCompletionsAdapter(),
             base_url="https://api.example.com/v1",
             client=client,
         )
-
         with pytest.raises(ProviderUnsupportedError):
             await provider.ainvoke(req)
         assert sent_bodies[0]["n"] == 2
 
         with pytest.raises(ProviderUnsupportedError):
             await provider.ainvoke(req)
-
         with pytest.raises(ProviderUnsupportedError):
-            _ = [c async for c in provider.astream(req)]
-
+            await _collect_stream(provider, req)
         with pytest.raises(ProviderUnsupportedError):
-            _ = [c async for c in provider.astream(req)]
+            await _collect_stream(provider, req)
 
 
 # ---------------------------------------------------------------------------
@@ -163,81 +284,61 @@ async def test_r2_responses_rejects_non_terminal_and_missing_status(
     payload: dict[str, Any],
     expected_error: type[Exception],
 ) -> None:
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))
-    ) as client:
+    async with _mock_client([httpx.Response(200, json=payload)]) as client:
         provider = HTTPLLMProvider(
             OpenAIResponsesAdapter(),
             base_url="https://api.openai.com/v1",
             client=client,
         )
         with pytest.raises(expected_error):
-            await provider.ainvoke(req)
+            await provider.ainvoke(_req())
 
 
 async def test_r2_responses_stream_inconsistent_terminal_and_chat_missing_finish_reason() -> (
     None
 ):
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
-    )
-
-    # Responses stream with inconsistent status in response.completed
-    sse_mismatch = _sse(
-        [
-            'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r1","status":"in_progress","output":[]}}\n\n'
-        ]
-    )
-    sse_cancelled = _sse(
-        [
-            'event: response.cancelled\ndata: {"type":"response.cancelled","response":{"id":"r2","status":"cancelled","output":[]}}\n\n'
-        ]
-    )
-    queue = [sse_mismatch, sse_cancelled]
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: queue.pop(0))
-    ) as client:
+    sse_cases = [
+        _sse(
+            [
+                (
+                    "response.completed",
+                    {
+                        "type": "response.completed",
+                        "response": {"id": "r1", "status": "in_progress", "output": []},
+                    },
+                )
+            ]
+        ),
+        _sse(
+            [
+                (
+                    "response.cancelled",
+                    {
+                        "type": "response.cancelled",
+                        "response": {"id": "r2", "status": "cancelled", "output": []},
+                    },
+                )
+            ]
+        ),
+    ]
+    async with _mock_client(sse_cases) as client:
         provider = HTTPLLMProvider(
             OpenAIResponsesAdapter(),
             base_url="https://api.openai.com/v1",
             client=client,
         )
-        with pytest.raises(ProviderProtocolError):
-            _ = [c async for c in provider.astream(req)]
-        with pytest.raises(ProviderProtocolError):
-            _ = [c async for c in provider.astream(req)]
+        for _ in range(2):
+            with pytest.raises(ProviderProtocolError):
+                await _collect_stream(provider, _req())
 
-    # Chat non-streaming missing finish_reason -> ProviderProtocolError
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-no-finish",
-                    "model": "gpt-5",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "hi"},
-                            "finish_reason": None,
-                        }
-                    ],
-                },
-            )
-        )
-    ) as client:
+    async with _mock_client([_chat_resp("hi", finish_reason=None)]) as client:
         chat_provider = HTTPLLMProvider(
             OpenAIChatCompletionsAdapter(),
             base_url="https://api.example.com/v1",
             client=client,
         )
         with pytest.raises(ProviderProtocolError):
-            await chat_provider.ainvoke(req)
+            await chat_provider.ainvoke(_req())
 
 
 # ---------------------------------------------------------------------------
@@ -253,39 +354,32 @@ def test_r3_reasoning_enabled_validation_and_valid_combinations(
     adapter_cls: type[OpenAIChatCompletionsAdapter] | type[OpenAIResponsesAdapter],
 ) -> None:
     adapter = adapter_cls()
-
-    for bad_reasoning in (
+    for bad in (
         LLMReasoningOptions(enabled=False),
         LLMReasoningOptions(enabled=False, effort="low"),
         LLMReasoningOptions(enabled=True),
     ):
-        req = LLMRequest(
-            model="o3",
-            input=(LLMMessage(role="user", content=(TextContent(text="solve"),)),),
-            reasoning=bad_reasoning,
-        )
         with pytest.raises(ProviderUnsupportedError):
-            adapter.build_request(req, stream=False)
+            adapter.build_request(
+                _req("solve", model="o3", reasoning=bad), stream=False
+            )
 
-    # enabled=True with effort is expressible and maps effort
-    req_ok = LLMRequest(
-        model="o3",
-        input=(LLMMessage(role="user", content=(TextContent(text="solve"),)),),
-        reasoning=LLMReasoningOptions(enabled=True, effort="high"),
+    spec_ok = adapter.build_request(
+        _req(
+            "solve",
+            model="o3",
+            reasoning=LLMReasoningOptions(enabled=True, effort="high"),
+        ),
+        stream=False,
     )
-    spec = adapter.build_request(req_ok, stream=False)
     if isinstance(adapter, OpenAIChatCompletionsAdapter):
-        assert spec.json_body["reasoning_effort"] == "high"
+        assert spec_ok.json_body["reasoning_effort"] == "high"
     else:
-        assert spec.json_body["reasoning"] == {"effort": "high"}
+        assert spec_ok.json_body["reasoning"] == {"effort": "high"}
 
-    # Empty LLMReasoningOptions() is a no-op
-    req_noop = LLMRequest(
-        model="o3",
-        input=(LLMMessage(role="user", content=(TextContent(text="solve"),)),),
-        reasoning=LLMReasoningOptions(),
+    spec_noop = adapter.build_request(
+        _req("solve", model="o3", reasoning=LLMReasoningOptions()), stream=False
     )
-    spec_noop = adapter.build_request(req_noop, stream=False)
     assert "reasoning_effort" not in spec_noop.json_body
     assert "reasoning" not in spec_noop.json_body
 
@@ -297,96 +391,80 @@ def test_r3_reasoning_enabled_validation_and_valid_combinations(
 
 async def test_r4_audio_mime_and_padded_streaming_base64_aggregation() -> None:
     raw_bytes = b"Hi!ab"
-    # Three independent padded Base64 chunks: "SGk=" + "IQ==" + "YWI="
-    c1 = base64.b64encode(b"Hi").decode("ascii")
-    c2 = base64.b64encode(b"!").decode("ascii")
-    c3 = base64.b64encode(b"ab").decode("ascii")
+    c1, c2, c3 = (base64.b64encode(p).decode("ascii") for p in (b"Hi", b"!", b"ab"))
     assert "=" in c1 and "=" in c2 and "=" in c3
     full_b64 = base64.b64encode(raw_bytes).decode("ascii")
-
-    # Also test a continuous Base64 string split at non-4-byte boundaries
     cont_1, cont_2 = full_b64[:3], full_b64[3:]
 
-    queue = [
-        # 1. Non-streaming MP3 (from output_options.audio)
-        httpx.Response(
-            200,
-            json={
-                "id": "a1",
-                "model": "gpt-4o-audio",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": None,
-                            "audio": {
-                                "id": "aud_1",
-                                "data": full_b64,
-                                "transcript": "Hi!ab",
-                            },
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
+    outcomes = [
+        _chat_resp(
+            None,
+            id="a1",
+            model="gpt-4o-audio",
+            audio={"id": "aud_1", "data": full_b64, "transcript": "Hi!ab"},
         ),
-        # 2. Streaming MP3 with independent padded Base64 chunks
         _sse(
             [
-                f'data: {{"id":"a1","model":"gpt-4o-audio","choices":[{{"index":0,"delta":{{"audio":{{"id":"aud_1","data":"{c1}","transcript":"Hi"}}}},"finish_reason":null}}]}}\n\n',
-                f'data: {{"id":"a1","model":"gpt-4o-audio","choices":[{{"index":0,"delta":{{"audio":{{"data":"{c2}","transcript":"!"}}}},"finish_reason":null}}]}}\n\n',
-                f'data: {{"id":"a1","model":"gpt-4o-audio","choices":[{{"index":0,"delta":{{"audio":{{"data":"{c3}","transcript":"ab"}}}},"finish_reason":null}}]}}\n\n',
-                'data: {"id":"a1","model":"gpt-4o-audio","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
-                "data: [DONE]\n\n",
+                _chat_chunk(
+                    {"audio": {"id": "aud_1", "data": c1, "transcript": "Hi"}},
+                    id="a1",
+                    model="gpt-4o-audio",
+                ),
+                _chat_chunk(
+                    {"audio": {"data": c2, "transcript": "!"}},
+                    id="a1",
+                    model="gpt-4o-audio",
+                ),
+                _chat_chunk(
+                    {"audio": {"data": c3, "transcript": "ab"}},
+                    id="a1",
+                    model="gpt-4o-audio",
+                ),
+                _chat_chunk({}, id="a1", model="gpt-4o-audio", finish_reason="stop"),
+                "[DONE]",
             ]
         ),
-        # 3. Streaming with provider_options overriding format to pcm16 & continuous split
         _sse(
             [
-                f'data: {{"id":"a2","model":"gpt-4o-audio","choices":[{{"index":0,"delta":{{"audio":{{"id":"aud_2","data":"{cont_1}"}}}},"finish_reason":null}}]}}\n\n',
-                f'data: {{"id":"a2","model":"gpt-4o-audio","choices":[{{"index":0,"delta":{{"audio":{{"data":"{cont_2}"}}}},"finish_reason":null}}]}}\n\n',
-                'data: {"id":"a2","model":"gpt-4o-audio","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
-                "data: [DONE]\n\n",
+                _chat_chunk(
+                    {"audio": {"id": "aud_2", "data": cont_1}},
+                    id="a2",
+                    model="gpt-4o-audio",
+                ),
+                _chat_chunk({"audio": {"data": cont_2}}, id="a2", model="gpt-4o-audio"),
+                _chat_chunk({}, id="a2", model="gpt-4o-audio", finish_reason="stop"),
+                "[DONE]",
             ]
         ),
     ]
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: queue.pop(0))
-    ) as client:
+    async with _mock_client(outcomes) as client:
         provider = HTTPLLMProvider(
             OpenAIChatCompletionsAdapter(),
             base_url="https://api.example.com/v1",
             provider_id="conn-audio",
             client=client,
         )
-
-        req_mp3 = LLMRequest(
+        req_mp3 = _req(
+            "speak",
             model="gpt-4o-audio",
-            input=(LLMMessage(role="user", content=(TextContent(text="speak"),)),),
             output_options=LLMOutputOptions(
                 modalities=("text", "audio"),
                 audio={"voice": "alloy", "format": "mp3"},
             ),
         )
         r_sync = await provider.ainvoke(req_mp3)
-        stream_chunks = [c async for c in provider.astream(req_mp3)]
-        assert isinstance(stream_chunks[-1], LLMStreamCompleted)
-        r_stream = stream_chunks[-1].response
+        _, r_stream = await _collect_stream(provider, req_mp3)
 
         assert isinstance(r_sync.media[0], AudioContent)
         assert isinstance(r_sync.media[0].source, DataSource)
         assert r_sync.media[0].source.mime_type == "audio/mpeg"
         assert base64.b64decode(r_sync.media[0].source.data) == raw_bytes
-
-        # Non-streaming and streaming produce identical final audio bytes & MIME
         assert r_stream == r_sync
 
-        # provider_options overrides format from wav -> pcm16
-        req_override = LLMRequest(
+        req_override = _req(
+            "speak",
             model="gpt-4o-audio",
-            input=(LLMMessage(role="user", content=(TextContent(text="speak"),)),),
             output_options=LLMOutputOptions(
                 modalities=("text", "audio"),
                 audio={"voice": "alloy", "format": "wav"},
@@ -399,9 +477,8 @@ async def test_r4_audio_mime_and_padded_streaming_base64_aggregation() -> None:
                 ),
             ),
         )
-        chunks_pcm = [c async for c in provider.astream(req_override)]
-        assert isinstance(chunks_pcm[-1], LLMStreamCompleted)
-        pcm_audio = chunks_pcm[-1].response.media[0]
+        _, r_pcm = await _collect_stream(provider, req_override)
+        pcm_audio = r_pcm.media[0]
         assert isinstance(pcm_audio, AudioContent)
         assert isinstance(pcm_audio.source, DataSource)
         assert pcm_audio.source.mime_type == "audio/pcm"
@@ -416,16 +493,10 @@ async def test_r4_audio_mime_and_padded_streaming_base64_aggregation() -> None:
 def test_r5_anonymous_connection_blocks_connection_scoped_replay() -> None:
     chat = OpenAIChatCompletionsAdapter()
     responses = OpenAIResponsesAdapter()
+    plain = _req("hello")
+    assert chat.build_request(plain, stream=False, provider_id=None).json_body
+    assert responses.build_request(plain, stream=False, provider_id=None).json_body
 
-    # Plain text call still works when provider_id=None
-    plain_req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hello"),)),),
-    )
-    assert chat.build_request(plain_req, stream=False, provider_id=None).json_body
-    assert responses.build_request(plain_req, stream=False, provider_id=None).json_body
-
-    # ProviderSource rejected on anonymous provider_id=None
     file_req = LLMRequest(
         model="gpt-5",
         input=(
@@ -439,12 +510,10 @@ def test_r5_anonymous_connection_blocks_connection_scoped_replay() -> None:
             ),
         ),
     )
-    with pytest.raises(ProviderUnsupportedError):
-        chat.build_request(file_req, stream=False, provider_id=None)
-    with pytest.raises(ProviderUnsupportedError):
-        responses.build_request(file_req, stream=False, provider_id=None)
+    for adapter in (chat, responses):
+        with pytest.raises(ProviderUnsupportedError):
+            adapter.build_request(file_req, stream=False, provider_id=None)
 
-    # Decoded Responses encrypted reasoning from anonymous provider cannot be replayed
     anon_resp = responses.parse_response(
         {
             "id": "r1",
@@ -459,40 +528,34 @@ def test_r5_anonymous_connection_blocks_connection_scoped_replay() -> None:
                 }
             ],
         },
-        request=plain_req,
+        request=plain,
         provider_id=None,
     )
-    replay_req = LLMRequest(model="gpt-5", input=anon_resp.output)
-    with pytest.raises(ProviderUnsupportedError):
-        responses.build_request(replay_req, stream=False, provider_id=None)
-    with pytest.raises(ProviderUnsupportedError):
-        responses.build_request(
-            replay_req, stream=False, provider_id="openai.responses"
-        )
+    for pid in (None, "openai.responses"):
+        with pytest.raises(ProviderUnsupportedError):
+            responses.build_request(
+                LLMRequest(model="gpt-5", input=anon_resp.output),
+                stream=False,
+                provider_id=pid,
+            )
 
-    # Named provider replays cleanly to itself, but not to anonymous or another named connection
     named_resp = responses.parse_response(
         {
             "id": "r2",
             "model": "gpt-5",
             "status": "completed",
             "output": [
-                {
-                    "id": "ws_1",
-                    "type": "web_search_call",
-                    "status": "completed",
-                }
+                {"id": "ws_1", "type": "web_search_call", "status": "completed"}
             ],
         },
-        request=plain_req,
+        request=plain,
         provider_id="conn-a",
     )
     named_replay = LLMRequest(model="gpt-5", input=named_resp.output)
     assert responses.build_request(named_replay, stream=False, provider_id="conn-a")
-    with pytest.raises(ProviderUnsupportedError):
-        responses.build_request(named_replay, stream=False, provider_id=None)
-    with pytest.raises(ProviderUnsupportedError):
-        responses.build_request(named_replay, stream=False, provider_id="conn-b")
+    for bad_pid in (None, "conn-b"):
+        with pytest.raises(ProviderUnsupportedError):
+            responses.build_request(named_replay, stream=False, provider_id=bad_pid)
 
 
 # ---------------------------------------------------------------------------
@@ -520,10 +583,11 @@ def test_r6_strict_schema_adds_additional_properties_false_without_mutating_inpu
     adapter_cls: type[OpenAIChatCompletionsAdapter] | type[OpenAIResponsesAdapter],
 ) -> None:
     adapter = adapter_cls()
+    is_chat = isinstance(adapter, OpenAIChatCompletionsAdapter)
     fmt_strict = LLMJsonSchemaFormat.from_type(_StructuredPayload)
-    fmt_non_strict = LLMJsonSchemaFormat.from_type(_StructuredPayload, strict=False)
-    orig_schema_snapshot = copy.deepcopy(fmt_strict.json_schema)
-    assert "additionalProperties" not in orig_schema_snapshot
+    fmt_loose = LLMJsonSchemaFormat.from_type(_StructuredPayload, strict=False)
+    orig_schema = copy.deepcopy(fmt_strict.json_schema)
+    assert "additionalProperties" not in orig_schema
 
     tool_params = {
         "type": "object",
@@ -531,107 +595,99 @@ def test_r6_strict_schema_adds_additional_properties_false_without_mutating_inpu
             "cfg": {"type": "object", "properties": {"flag": {"type": "boolean"}}}
         },
     }
-    orig_tool_snapshot = copy.deepcopy(tool_params)
+    orig_tool = copy.deepcopy(tool_params)
 
-    req_strict = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="go"),)),),
-        tools=(
-            LLMToolDefinition(name="run", parameters=tool_params, strict=True),
-            LLMToolDefinition(name="loose", parameters=tool_params, strict=False),
+    spec_strict = adapter.build_request(
+        _req(
+            "go",
+            tools=(
+                LLMToolDefinition(name="run", parameters=tool_params, strict=True),
+                LLMToolDefinition(name="loose", parameters=tool_params, strict=False),
+            ),
+            output_options=LLMOutputOptions(text_format=fmt_strict),
         ),
-        output_options=LLMOutputOptions(text_format=fmt_strict),
+        stream=False,
     )
-    spec_strict = adapter.build_request(req_strict, stream=False)
-
-    # Extract sent output schema & tool schemas
-    if isinstance(adapter, OpenAIChatCompletionsAdapter):
-        sent_schema = spec_strict.json_body["response_format"]["json_schema"]["schema"]
-        sent_strict_tool = spec_strict.json_body["tools"][0]["function"]["parameters"]
-        sent_loose_tool = spec_strict.json_body["tools"][1]["function"]["parameters"]
-    else:
-        sent_schema = spec_strict.json_body["text"]["format"]["schema"]
-        sent_strict_tool = spec_strict.json_body["tools"][0]["parameters"]
-        sent_loose_tool = spec_strict.json_body["tools"][1]["parameters"]
+    sent_schema = (
+        spec_strict.json_body["response_format"]["json_schema"]["schema"]
+        if is_chat
+        else spec_strict.json_body["text"]["format"]["schema"]
+    )
+    sent_strict_tool = (
+        spec_strict.json_body["tools"][0]["function"]["parameters"]
+        if is_chat
+        else spec_strict.json_body["tools"][0]["parameters"]
+    )
+    sent_loose_tool = (
+        spec_strict.json_body["tools"][1]["function"]["parameters"]
+        if is_chat
+        else spec_strict.json_body["tools"][1]["parameters"]
+    )
 
     assert sent_schema["additionalProperties"] is False
     assert sent_schema["$defs"]["_NestedItem"]["additionalProperties"] is False
     assert sent_strict_tool["additionalProperties"] is False
     assert sent_strict_tool["properties"]["cfg"]["additionalProperties"] is False
     assert "additionalProperties" not in sent_loose_tool
+    assert fmt_strict.json_schema == orig_schema
+    assert tool_params == orig_tool
 
-    # Original schema & tool parameters were NOT mutated
-    assert fmt_strict.json_schema == orig_schema_snapshot
-    assert tool_params == orig_tool_snapshot
-
-    # strict=False leaves schema untouched
-    req_non_strict = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="go"),)),),
-        output_options=LLMOutputOptions(text_format=fmt_non_strict),
+    # strict=False and native provider_options schemas remain untouched
+    spec_loose = adapter.build_request(
+        _req("go", output_options=LLMOutputOptions(text_format=fmt_loose)), stream=False
     )
-    spec_ns = adapter.build_request(req_non_strict, stream=False)
-    ns_schema = (
-        spec_ns.json_body["response_format"]["json_schema"]["schema"]
-        if isinstance(adapter, OpenAIChatCompletionsAdapter)
-        else spec_ns.json_body["text"]["format"]["schema"]
+    loose_schema = (
+        spec_loose.json_body["response_format"]["json_schema"]["schema"]
+        if is_chat
+        else spec_loose.json_body["text"]["format"]["schema"]
     )
-    assert "additionalProperties" not in ns_schema
+    assert "additionalProperties" not in loose_schema
 
-    # Native provider_options schema override is NOT transformed
-    raw_override_schema = {"type": "object", "properties": {"a": {"type": "string"}}}
-    opt_payload = (
+    raw_schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    opt_values = (
         {
             "response_format": {
                 "type": "json_schema",
-                "json_schema": {
-                    "name": "raw",
-                    "strict": True,
-                    "schema": raw_override_schema,
-                },
+                "json_schema": {"name": "raw", "strict": True, "schema": raw_schema},
             }
         }
-        if isinstance(adapter, OpenAIChatCompletionsAdapter)
+        if is_chat
         else {
             "text": {
                 "format": {
                     "type": "json_schema",
                     "name": "raw",
                     "strict": True,
-                    "schema": raw_override_schema,
+                    "schema": raw_schema,
                 }
             }
         }
     )
-    req_override = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="go"),)),),
-        provider_options=(
-            LLMProviderOptions(protocol=adapter.protocol, values=opt_payload),
+    spec_ov = adapter.build_request(
+        _req(
+            "go",
+            provider_options=(
+                LLMProviderOptions(protocol=adapter.protocol, values=opt_values),
+            ),
         ),
+        stream=False,
     )
-    spec_ov = adapter.build_request(req_override, stream=False)
     ov_schema = (
         spec_ov.json_body["response_format"]["json_schema"]["schema"]
-        if isinstance(adapter, OpenAIChatCompletionsAdapter)
+        if is_chat
         else spec_ov.json_body["text"]["format"]["schema"]
     )
     assert "additionalProperties" not in ov_schema
 
 
 # ---------------------------------------------------------------------------
-# R7: Responses unknown message content preservation & Chat assistant grouping
+# R7 & R13: Responses unknown message preservation & Chat assistant grouping
 # ---------------------------------------------------------------------------
 
 
 async def test_r7_r13_responses_preserves_unknown_message_intact_and_replays() -> None:
     adapter = OpenAIResponsesAdapter()
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
-    )
-
-    raw_mixed_msg = {
+    raw_mixed = {
         "id": "msg_1",
         "type": "message",
         "role": "assistant",
@@ -641,7 +697,7 @@ async def test_r7_r13_responses_preserves_unknown_message_intact_and_replays() -
             {"type": "output_text", "text": "B"},
         ],
     }
-    raw_unknown_msg = {
+    raw_unknown = {
         "id": "msg_2",
         "type": "message",
         "role": "assistant",
@@ -661,60 +717,67 @@ async def test_r7_r13_responses_preserves_unknown_message_intact_and_replays() -
             "id": "resp_u1",
             "model": "gpt-5",
             "status": "completed",
-            "output": [raw_mixed_msg, raw_unknown_msg, raw_fc],
+            "output": [raw_mixed, raw_unknown, raw_fc],
         },
-        request=req,
+        request=_req(),
         provider_id="conn-r7",
     )
-
-    # R13: messages containing unknown content are preserved intact in original order.
     assert len(resp.output) == 3
     assert isinstance(resp.output[0], LLMProviderItem)
     assert resp.output[0].provider_type == "message"
-    assert resp.output[0].native.payload == raw_mixed_msg
-
+    assert resp.output[0].native.payload == raw_mixed
     assert isinstance(resp.output[1], LLMProviderItem)
-    assert resp.output[1].provider_type == "message"
-    assert resp.output[1].native.payload == raw_unknown_msg
-
+    assert resp.output[1].native.payload == raw_unknown
     assert isinstance(resp.output[2], LLMToolCall)
     assert resp.output[2].native is not None
     assert resp.output[2].native.payload["vendor_trace"] == "trace-42"
 
-    # Full resp.output replays losslessly on the same named connection!
     edited_tc = resp.output[2].model_copy(update={"arguments": '{"edited":true}'})
     replay_spec = adapter.build_request(
         LLMRequest(model="gpt-5", input=(resp.output[0], resp.output[1], edited_tc)),
         stream=False,
         provider_id="conn-r7",
     )
-    assert replay_spec.json_body["input"][0] == raw_mixed_msg
-    assert replay_spec.json_body["input"][1] == raw_unknown_msg
+    assert replay_spec.json_body["input"][:2] == [raw_mixed, raw_unknown]
     assert replay_spec.json_body["input"][2]["vendor_trace"] == "trace-42"
     assert replay_spec.json_body["input"][2]["arguments"] == '{"edited":true}'
 
-    # Streaming response.output_item.done preserves unknown message intact too.
     sse_resp = _sse(
         [
-            f'event: response.output_item.done\ndata: {{"type":"response.output_item.done","output_index":0,"item":{json.dumps(raw_unknown_msg)}}}\n\n',
-            f'event: response.completed\ndata: {{"type":"response.completed","response":{{"id":"resp_u2","model":"gpt-5","status":"completed","output":[{json.dumps(raw_unknown_msg)}]}}}}\n\n',
+            (
+                "response.output_item.done",
+                {
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": raw_unknown,
+                },
+            ),
+            (
+                "response.completed",
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_u2",
+                        "model": "gpt-5",
+                        "status": "completed",
+                        "output": [raw_unknown],
+                    },
+                },
+            ),
         ]
     )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: sse_resp)
-    ) as client:
+    async with _mock_client([sse_resp]) as client:
         provider = HTTPLLMProvider(
             adapter,
             base_url="https://api.openai.com/v1",
             provider_id="conn-r7",
             client=client,
         )
-        chunks = [c async for c in provider.astream(req)]
+        chunks, _ = await _collect_stream(provider, _req())
     items = [c for c in chunks if isinstance(c, LLMStreamItem)]
     assert len(items) == 1
     assert isinstance(items[0].item, LLMProviderItem)
-    assert items[0].item.provider_type == "message"
-    assert items[0].item.native.payload == raw_unknown_msg
+    assert items[0].item.native.payload == raw_unknown
 
 
 def test_r7_chat_flushes_consecutive_assistant_messages_but_groups_same_turn() -> None:
@@ -732,10 +795,7 @@ def test_r7_chat_flushes_consecutive_assistant_messages_but_groups_same_turn() -
             LLMMessage(role="assistant", content=(TextContent(text="fourth"),)),
         ),
     )
-
-    spec = adapter.build_request(req, stream=False)
-    msgs = spec.json_body["messages"]
-    assert msgs == [
+    assert adapter.build_request(req, stream=False).json_body["messages"] == [
         {"role": "user", "content": "q"},
         {"role": "assistant", "content": "first"},
         {"role": "assistant", "content": "second"},
@@ -761,71 +821,56 @@ def test_r7_chat_flushes_consecutive_assistant_messages_but_groups_same_turn() -
 
 
 # ---------------------------------------------------------------------------
-# R8: Case-insensitive header merging & comprehensive credential redaction
+# R8 & R14: Case-insensitive headers, credential redaction & __cause__ policy
 # ---------------------------------------------------------------------------
 
 
-async def test_r8_case_insensitive_headers_and_credential_redaction() -> None:
+async def test_r8_r14_headers_redaction_and_cause_preservation() -> None:
     captured: list[httpx.Request] = []
-    adapter = OpenAIChatCompletionsAdapter(
-        headers={"authorization": "Bearer adapter-default", "x-custom": "from-adapter"}
+    url_secret, hdr_secret, client_secret, adapter_secret = (
+        "url-pass-98765",
+        "header-secret-54321",
+        "client-token-24680",
+        "adapter-key-77777",
     )
-
-    url_secret = "url-pass-98765"
-    hdr_secret = "header-secret-54321"
-    client_secret = "client-token-24680"
-
-    responses = [
-        # 1. Success to verify single deduplicated headers
-        httpx.Response(
-            200,
-            json={
-                "id": "c1",
-                "model": "gpt-5",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "ok"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
-        ),
-        # 2. HTTP 500 echoing header & client secrets in message/code/type
+    outcomes: list[Any] = [
+        _chat_resp("ok"),
         httpx.Response(
             500,
             json={
                 "error": {
-                    "message": f"failed {hdr_secret} {client_secret}",
+                    "message": f"failed {hdr_secret} {client_secret} {adapter_secret}",
                     "code": f"code_{hdr_secret}",
                     "type": f"type_{client_secret}",
                 }
             },
         ),
-        # 3. HTTP 500 echoing URL password secret
+        httpx.Response(500, json={"error": {"message": f"upstream {url_secret}"}}),
+        httpx.ReadTimeout("plain socket timeout"),
+        httpx.ReadTimeout(f"timeout leaking {url_secret} {hdr_secret}"),
         httpx.Response(
-            500,
-            json={"error": {"message": f"upstream error for {url_secret}"}},
+            200,
+            json={
+                "id": "r_fail",
+                "status": "failed",
+                "error": {"code": "err", "message": f"leaked {hdr_secret}"},
+            },
         ),
     ]
 
-    def handler(req: httpx.Request) -> httpx.Response:
-        captured.append(req)
-        if not responses:
-            raise httpx.ReadTimeout(f"timeout to {url_secret} with {hdr_secret}")
-        return responses.pop(0)
-
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
-    )
-
-    async with httpx.AsyncClient(
+    async with _mock_client(
+        outcomes,
+        captured_requests=captured,
         headers={"X-API-Key": client_secret},
-        transport=httpx.MockTransport(handler),
     ) as client:
         provider = HTTPLLMProvider(
-            adapter,
+            OpenAIChatCompletionsAdapter(
+                headers={
+                    "authorization": "Bearer adapter-default",
+                    "x-custom": "from-adapter",
+                    "X-Auth-Token": adapter_secret,
+                }
+            ),
             base_url="https://api.example.com/v1",
             headers={
                 "Authorization": f"Bearer {hdr_secret}",
@@ -833,23 +878,19 @@ async def test_r8_case_insensitive_headers_and_credential_redaction() -> None:
             },
             client=client,
         )
-
         assert hdr_secret not in repr(provider)
 
-        await provider.ainvoke(req)
-        # No duplicate Authorization or X-Custom headers despite differing casing!
+        await provider.ainvoke(_req())
         assert captured[0].headers.get_list("authorization") == [f"Bearer {hdr_secret}"]
         assert captured[0].headers.get_list("x-custom") == ["from-connection"]
 
-        # HTTP error redacts connection Authorization token and injected client X-API-Key
         with pytest.raises(ProviderAPIError) as api_err:
-            await provider.ainvoke(req)
-        for secret in (hdr_secret, client_secret):
+            await provider.ainvoke(_req())
+        for secret in (hdr_secret, client_secret, adapter_secret):
             assert secret not in str(api_err.value)
             assert secret not in (api_err.value.error_code or "")
             assert secret not in (api_err.value.error_type or "")
 
-        # URL with embedded credentials redacts password in repr, HTTP error, and timeout error
         url_provider = HTTPLLMProvider(
             OpenAIChatCompletionsAdapter(),
             base_url=f"https://svc:{url_secret}@api.example.com/v1",
@@ -858,219 +899,175 @@ async def test_r8_case_insensitive_headers_and_credential_redaction() -> None:
         )
         assert url_secret not in repr(url_provider)
 
-        with pytest.raises(ProviderAPIError) as url_api_err:
-            await url_provider.ainvoke(req)
-        assert url_secret not in str(url_api_err.value)
+        with pytest.raises(ProviderAPIError) as url_err:
+            await url_provider.ainvoke(_req())
+        assert url_secret not in str(url_err.value)
 
-        with pytest.raises(ProviderTimeoutError) as t_err:
-            await url_provider.ainvoke(req)
-        assert url_secret not in str(t_err.value)
-        assert hdr_secret not in str(t_err.value)
+        # Clean timeout preserves __cause__; secret-leaking timeout suppresses __cause__.
+        with pytest.raises(ProviderTimeoutError) as clean_err:
+            await url_provider.ainvoke(_req())
+        assert isinstance(clean_err.value.__cause__, httpx.ReadTimeout)
 
+        with pytest.raises(ProviderTimeoutError) as leaky_err:
+            await url_provider.ainvoke(_req())
+        assert url_secret not in str(leaky_err.value)
+        assert hdr_secret not in str(leaky_err.value)
+        assert leaky_err.value.__cause__ is None
 
-async def test_r8_redacts_secrets_in_responses_2xx_failed_payload() -> None:
-    secret = "sk-responses-2xx-secret"
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                200,
-                json={
-                    "id": "r_fail",
-                    "status": "failed",
-                    "error": {"code": "err", "message": f"leaked {secret}"},
-                },
-            )
-        )
-    ) as client:
-        provider = HTTPLLMProvider(
+        # Responses 2xx status="failed" also redacts secrets
+        resp_provider = HTTPLLMProvider(
             OpenAIResponsesAdapter(),
             base_url="https://api.openai.com/v1",
-            api_key=secret,
+            api_key=hdr_secret,
             client=client,
         )
-        with pytest.raises(ProviderAPIError) as err:
-            await provider.ainvoke(req)
-        assert secret not in str(err.value)
+        with pytest.raises(ProviderAPIError) as r_err:
+            await resp_provider.ainvoke(_req())
+        assert hdr_secret not in str(r_err.value)
 
 
 # ---------------------------------------------------------------------------
-# R9: Chat streaming vs non-streaming consistency & malformed stream tool calls
+# R9: Chat streaming vs non-streaming equivalence & malformed stream tool calls
 # ---------------------------------------------------------------------------
 
 
 async def test_r9_chat_streaming_and_non_streaming_equivalence_and_tool_validation() -> (
     None
 ):
-    annotation = {"type": "url_citation", "url": "https://example.com"}
-    json_payload = {
-        "id": "cmpl-eq",
-        "model": "gpt-5",
-        "system_fingerprint": "fp_1",
-        "choices": [
-            {
-                "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "reasoning_content": "plan A",
-                    "content": "Answer",
-                    "annotations": [annotation],
-                    "tool_calls": [
-                        {
-                            "id": "call_1",
-                            "type": "function",
-                            "function": {"name": "search", "arguments": '{"q":"hi"}'},
-                        },
-                        {
-                            "id": "call_2",
-                            "type": "function",
-                            "function": {"name": "fetch", "arguments": '{"id":2}'},
-                        },
-                    ],
-                },
-                "finish_reason": "tool_calls",
-            }
-        ],
-        "usage": {
-            "prompt_tokens": 12,
-            "completion_tokens": 8,
-            "total_tokens": 20,
-        },
-    }
-
-    sse_equivalent = _sse(
-        [
-            'data: {"id":"cmpl-eq","model":"gpt-5","system_fingerprint":"fp_1","choices":[{"index":0,"delta":{"reasoning_content":"plan "},"finish_reason":null}]}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[{"index":0,"delta":{"reasoning_content":"A"},"finish_reason":null}]}\n\n',
-            f'data: {{"id":"cmpl-eq","model":"gpt-5","choices":[{{"index":0,"delta":{{"content":"Ans","annotations":[{json.dumps(annotation)}]}},"finish_reason":null}}]}}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[{"index":0,"delta":{"content":"wer"},"finish_reason":null}]}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"search","arguments":"{\\"q\\":"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"hi\\"}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"fetch","arguments":"{\\"id\\":2}"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
-            'data: {"id":"cmpl-eq","model":"gpt-5","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}\n\n',
-            "data: [DONE]\n\n",
-        ],
-        headers={"x-request-id": "req-eq"},
-    )
-
-    # Malformed streaming tool_calls: missing index, and missing call_id/name
-    sse_missing_index = _sse(
-        [
-            'data: {"id":"bad1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"id":"c1","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
-    )
-    sse_missing_id = _sse(
-        [
-            'data: {"id":"bad2","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"f","arguments":"{}"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"bad2","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
-    )
-
-    queue = [
-        httpx.Response(200, json=json_payload, headers={"x-request-id": "req-eq"}),
-        sse_equivalent,
-        sse_missing_index,
-        sse_missing_id,
+    ann = {"type": "url_citation", "url": "https://example.com"}
+    usage = {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}
+    outcomes = [
+        _chat_resp(
+            "Answer",
+            id="cmpl-eq",
+            finish_reason="tool_calls",
+            usage=usage,
+            headers={"x-request-id": "req-eq"},
+            top_extra={"system_fingerprint": "fp_1"},
+            reasoning_content="plan A",
+            annotations=[ann],
+            tool_calls=[
+                _tc_delta(
+                    id="call_1", type="function", name="search", arguments='{"q":"hi"}'
+                ),
+                _tc_delta(
+                    id="call_2", type="function", name="fetch", arguments='{"id":2}'
+                ),
+            ],
+        ),
+        _sse(
+            [
+                _chat_chunk(
+                    {"reasoning_content": "plan "},
+                    id="cmpl-eq",
+                    system_fingerprint="fp_1",
+                ),
+                _chat_chunk({"reasoning_content": "A"}, id="cmpl-eq"),
+                _chat_chunk({"content": "Ans", "annotations": [ann]}, id="cmpl-eq"),
+                _chat_chunk({"content": "wer"}, id="cmpl-eq"),
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0,
+                                id="call_1",
+                                type="function",
+                                name="search",
+                                arguments='{"q":',
+                            )
+                        ]
+                    },
+                    id="cmpl-eq",
+                ),
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(0, arguments='"hi"}'),
+                            _tc_delta(
+                                1,
+                                id="call_2",
+                                type="function",
+                                name="fetch",
+                                arguments='{"id":2}',
+                            ),
+                        ]
+                    },
+                    id="cmpl-eq",
+                ),
+                _chat_chunk({}, id="cmpl-eq", finish_reason="tool_calls"),
+                {"id": "cmpl-eq", "model": "gpt-5", "choices": [], "usage": usage},
+                "[DONE]",
+            ],
+            headers={"x-request-id": "req-eq"},
+        ),
+        _sse(
+            [
+                _chat_chunk(
+                    {"tool_calls": [_tc_delta(id="c1", name="f", arguments="{}")]},
+                    id="bad1",
+                ),
+                "[DONE]",
+            ]
+        ),
+        _sse(
+            [
+                _chat_chunk(
+                    {"tool_calls": [_tc_delta(0, name="f", arguments="{}")]}, id="bad2"
+                ),
+                _chat_chunk({}, id="bad2", finish_reason="tool_calls"),
+                "[DONE]",
+            ]
+        ),
     ]
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="go"),)),),
-    )
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: queue.pop(0))
-    ) as client:
+    async with _mock_client(outcomes) as client:
         provider = HTTPLLMProvider(
             OpenAIChatCompletionsAdapter(),
             base_url="https://api.example.com/v1",
             provider_id="conn-eq",
             client=client,
         )
-
-        r_sync = await provider.ainvoke(req)
-        stream_chunks = [c async for c in provider.astream(req)]
-        assert isinstance(stream_chunks[-1], LLMStreamCompleted)
-        r_stream = stream_chunks[-1].response
-
+        r_sync = await provider.ainvoke(_req("go"))
+        _, r_stream = await _collect_stream(provider, _req("go"))
         assert r_stream == r_sync
         assert isinstance(r_stream.output[1], LLMMessage)
         assert isinstance(r_stream.output[1].content[0], TextContent)
-        assert r_stream.output[1].content[0].annotations == (annotation,)
+        assert r_stream.output[1].content[0].annotations == (ann,)
 
-        with pytest.raises(ProviderProtocolError):
-            _ = [c async for c in provider.astream(req)]
-
-        with pytest.raises(ProviderProtocolError):
-            _ = [c async for c in provider.astream(req)]
+        for _ in range(2):
+            with pytest.raises(ProviderProtocolError):
+                await _collect_stream(provider, _req("go"))
 
 
 # ---------------------------------------------------------------------------
-# R10: Anonymous Chat plaintext reasoning replays naturally across turns
+# R10 & R15: Anonymous plaintext reasoning & explicit native reasoning field map
 # ---------------------------------------------------------------------------
 
 
-async def test_r10_anonymous_chat_plaintext_reasoning_replays_naturally() -> None:
+async def test_r10_r15_reasoning_anonymous_replay_and_explicit_native_field() -> None:
     sent_bodies: list[dict[str, Any]] = []
-    queue = [
-        httpx.Response(
-            200,
-            json={
-                "id": "cmpl-r10-1",
-                "model": "deepseek-reasoner",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "reasoning_content": "step 1",
-                            "content": "answer 1",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
+    outcomes = [
+        _chat_resp(
+            "answer 1",
+            id="r10-1",
+            model="deepseek-reasoner",
+            reasoning_content="step 1",
         ),
-        httpx.Response(
-            200,
-            json={
-                "id": "cmpl-r10-2",
-                "model": "deepseek-reasoner",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "answer 2"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
-        ),
+        _chat_resp("answer 2", id="r10-2", model="deepseek-reasoner"),
     ]
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        sent_bodies.append(json.loads(req.content))
-        return queue.pop(0)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        provider = HTTPLLMProvider(
-            OpenAIChatCompletionsAdapter(),
+    async with _mock_client(outcomes, captured_bodies=sent_bodies) as client:
+        adapter = OpenAIChatCompletionsAdapter()
+        anon_provider = HTTPLLMProvider(
+            adapter,
             base_url="https://api.example.com/v1",
             provider_id=None,
             client=client,
         )
-        turn1 = LLMRequest(
-            model="deepseek-reasoner",
-            input=(LLMMessage(role="user", content=(TextContent(text="q1"),)),),
-        )
-        r1 = await provider.ainvoke(turn1)
+        turn1 = _req("q1", model="deepseek-reasoner")
+        r1 = await anon_provider.ainvoke(turn1)
         assert r1.reasoning == (LLMReasoning(text="step 1"),)
         assert r1.reasoning[0].native is None
 
-        # Multi-turn replay on anonymous provider succeeds cleanly
         turn2 = LLMRequest(
             model="deepseek-reasoner",
             input=(
@@ -1079,8 +1076,7 @@ async def test_r10_anonymous_chat_plaintext_reasoning_replays_naturally() -> Non
                 LLMMessage(role="user", content=(TextContent(text="q2"),)),
             ),
         )
-        r2 = await provider.ainvoke(turn2)
-        assert r2.text == "answer 2"
+        assert (await anon_provider.ainvoke(turn2)).text == "answer 2"
 
     assert sent_bodies[1]["messages"][1] == {
         "role": "assistant",
@@ -1088,198 +1084,265 @@ async def test_r10_anonymous_chat_plaintext_reasoning_replays_naturally() -> Non
         "reasoning_content": "step 1",
     }
 
-
-# ---------------------------------------------------------------------------
-# R11: Stable streaming tool_call item_key for non-consecutive indices & id conflicts
-# ---------------------------------------------------------------------------
-
-
-async def test_r11_chat_streaming_tool_call_keys_and_conflicting_id() -> None:
-    sse_sparse = _sse(
-        [
-            'data: {"id":"sp1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"f0","arguments":"{\\"a\\":"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"sp1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"c2","type":"function","function":{"name":"f2","arguments":"{\\"b\\":2}"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"sp1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"sp1","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
+    # R15: explicit native payload with `reasoning` key preserves `reasoning` field name
+    explicit_reasoning = LLMReasoning(
+        text="vendor thought",
+        native=LLMNativeData(
+            provider_id="conn-a",
+            protocol="openai.chat_completions",
+            payload={"reasoning": "vendor thought"},
+        ),
     )
-    sse_conflict = _sse(
-        [
-            'data: {"id":"cf1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"f0","arguments":"{"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"cf1","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c_other","function":{"arguments":"}"}}]},"finish_reason":null}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
+    spec_r = adapter.build_request(
+        LLMRequest(model="m", input=(explicit_reasoning,)),
+        stream=False,
+        provider_id="conn-a",
     )
-    queue = [sse_sparse, sse_conflict]
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="go"),)),),
+    assert spec_r.json_body["messages"] == [
+        {"role": "assistant", "content": None, "reasoning": "vendor thought"}
+    ]
+
+    explicit_rc = LLMReasoning(
+        text="rc thought",
+        native=LLMNativeData(
+            provider_id="conn-a",
+            protocol="openai.chat_completions",
+            payload={"reasoning_content": "rc thought"},
+        ),
     )
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: queue.pop(0))
-    ) as client:
-        provider = HTTPLLMProvider(
-            OpenAIChatCompletionsAdapter(),
-            base_url="https://api.example.com/v1",
-            client=client,
-        )
-        chunks = [c async for c in provider.astream(req)]
-        delta_keys = [c.item_key for c in chunks if isinstance(c, LLMStreamDelta)]
-        item_keys = [c.item_key for c in chunks if isinstance(c, LLMStreamItem)]
-        assert delta_keys == ["tool_call_0", "tool_call_2", "tool_call_0"]
-        assert item_keys == ["tool_call_0", "tool_call_2"]
-
-        with pytest.raises(ProviderProtocolError, match="Conflicting tool_call id"):
-            _ = [c async for c in provider.astream(req)]
+    spec_rc = adapter.build_request(
+        LLMRequest(model="m", input=(explicit_rc,)),
+        stream=False,
+        provider_id="conn-a",
+    )
+    assert spec_rc.json_body["messages"] == [
+        {"role": "assistant", "content": None, "reasoning_content": "rc thought"}
+    ]
 
 
 # ---------------------------------------------------------------------------
-# R12: Chat non-function tool calls preserved as LLMProviderItem (sync & stream)
+# R11, R12, R17: Streaming tool_call keys, conflicts, custom tools & no guessing
 # ---------------------------------------------------------------------------
 
 
-async def test_r12_chat_non_function_tool_calls_preserved_and_replayed() -> None:
+async def test_r11_r12_r17_streaming_tool_calls_keys_custom_and_unknown_fields() -> (
+    None
+):
     custom_tc = {
         "id": "ct_1",
         "type": "custom",
         "custom": {"name": "sql_exec", "input": "SELECT 1"},
     }
-    json_resp = httpx.Response(
-        200,
-        json={
-            "id": "c-r12",
-            "model": "gpt-5",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": None,
-                        "tool_calls": [custom_tc],
+    outcomes = [
+        # 1. R11: sparse interleaved indices 0 and 2
+        _sse(
+            [
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0,
+                                id="c0",
+                                type="function",
+                                name="f0",
+                                arguments='{"a":',
+                            )
+                        ]
                     },
-                    "finish_reason": "tool_calls",
-                }
-            ],
-        },
-    )
-    sse_resp = _sse(
-        [
-            'data: {"id":"c-r12","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ct_1","type":"custom","custom":{"name":"sql_exec","input":"SELECT "}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"c-r12","model":"gpt-5","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"custom":{"input":"1"}}]},"finish_reason":null}]}\n\n',
-            'data: {"id":"c-r12","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
-    )
-    queue = [json_resp, sse_resp]
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="query"),)),),
-    )
+                    id="sp1",
+                ),
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                2,
+                                id="c2",
+                                type="function",
+                                name="f2",
+                                arguments='{"b":2}',
+                            )
+                        ]
+                    },
+                    id="sp1",
+                ),
+                _chat_chunk({"tool_calls": [_tc_delta(0, arguments="1}")]}, id="sp1"),
+                _chat_chunk({}, id="sp1", finish_reason="tool_calls"),
+                "[DONE]",
+            ]
+        ),
+        # 2. R11: conflicting call_id on same index
+        _sse(
+            [
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0, id="c0", type="function", name="f0", arguments="{"
+                            )
+                        ]
+                    }
+                ),
+                _chat_chunk(
+                    {"tool_calls": [_tc_delta(0, id="c_other", arguments="}")]}
+                ),
+                "[DONE]",
+            ]
+        ),
+        # 3 & 4. R12: non-function custom tool call (sync & stream)
+        _chat_resp(
+            None, id="c-r12", finish_reason="tool_calls", tool_calls=[custom_tc]
+        ),
+        _sse(
+            [
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0,
+                                id="ct_1",
+                                type="custom",
+                                custom={"name": "sql_exec", "input": "SELECT "},
+                            )
+                        ]
+                    },
+                    id="c-r12",
+                ),
+                _chat_chunk(
+                    {"tool_calls": [_tc_delta(0, custom={"input": "1"})]}, id="c-r12"
+                ),
+                _chat_chunk({}, id="c-r12", finish_reason="tool_calls"),
+                "[DONE]",
+            ]
+        ),
+        # 5. R17: unknown string fields are NOT recursively concatenated across chunks
+        _sse(
+            [
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0,
+                                id="c9",
+                                type="function",
+                                name="run",
+                                arguments='{"x":',
+                                status="in_progress",
+                                meta={"stage": "init"},
+                            )
+                        ]
+                    },
+                    id="r17",
+                ),
+                _chat_chunk(
+                    {
+                        "tool_calls": [
+                            _tc_delta(
+                                0,
+                                arguments="1}",
+                                status="completed",
+                                meta={"stage": "done"},
+                            )
+                        ]
+                    },
+                    id="r17",
+                ),
+                _chat_chunk({}, id="r17", finish_reason="tool_calls"),
+                "[DONE]",
+            ]
+        ),
+    ]
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: queue.pop(0))
-    ) as client:
+    async with _mock_client(outcomes) as client:
         adapter = OpenAIChatCompletionsAdapter()
         provider = HTTPLLMProvider(
             adapter,
             base_url="https://api.example.com/v1",
-            provider_id="conn-r12",
+            provider_id="conn-tc",
             client=client,
         )
-        r_sync = await provider.ainvoke(req)
-        stream_chunks = [c async for c in provider.astream(req)]
-        assert isinstance(stream_chunks[-1], LLMStreamCompleted)
-        r_stream = stream_chunks[-1].response
+        chunks_sp, _ = await _collect_stream(provider, _req("go"))
+        assert [c.item_key for c in chunks_sp if isinstance(c, LLMStreamDelta)] == [
+            "tool_call_0",
+            "tool_call_2",
+            "tool_call_0",
+        ]
+        assert [c.item_key for c in chunks_sp if isinstance(c, LLMStreamItem)] == [
+            "tool_call_0",
+            "tool_call_2",
+        ]
 
-    assert r_sync == r_stream
-    assert r_sync.tool_calls == ()
-    assert len(r_sync.output) == 1
-    assert isinstance(r_sync.output[0], LLMProviderItem)
-    assert r_sync.output[0].provider_type == "tool_call.custom"
-    assert r_sync.output[0].native.payload == custom_tc
-    assert not any(isinstance(c, LLMStreamDelta) for c in stream_chunks)
+        with pytest.raises(ProviderProtocolError, match="Conflicting tool_call id"):
+            await _collect_stream(provider, _req("go"))
 
-    # Replaying preserved custom tool call attaches it to assistant tool_calls
-    replay_spec = adapter.build_request(
-        LLMRequest(model="gpt-5", input=r_sync.output),
-        stream=False,
-        provider_id="conn-r12",
-    )
-    assert replay_spec.json_body["messages"] == [
-        {"role": "assistant", "content": None, "tool_calls": [custom_tc]}
-    ]
+        r_sync = await provider.ainvoke(_req("query"))
+        chunks_custom, r_stream = await _collect_stream(provider, _req("query"))
+        assert r_sync == r_stream
+        assert r_sync.tool_calls == ()
+        assert isinstance(r_sync.output[0], LLMProviderItem)
+        assert r_sync.output[0].provider_type == "tool_call.custom"
+        assert r_sync.output[0].native.payload == custom_tc
+        assert not any(isinstance(c, LLMStreamDelta) for c in chunks_custom)
+
+        replay_spec = adapter.build_request(
+            LLMRequest(model="gpt-5", input=r_sync.output),
+            stream=False,
+            provider_id="conn-tc",
+        )
+        assert replay_spec.json_body["messages"] == [
+            {"role": "assistant", "content": None, "tool_calls": [custom_tc]}
+        ]
+
+        # R17 check: unknown fields took latest value, NOT concatenated!
+        _, r_r17 = await _collect_stream(provider, _req("go"))
+        tc = r_r17.tool_calls[0]
+        assert tc.arguments == '{"x":1}'
+        assert tc.native is not None
+        assert tc.native.payload["status"] == "completed"
+        assert tc.native.payload["meta"] == {"stage": "done"}
 
 
 # ---------------------------------------------------------------------------
-# R14: Adapter auth header redaction & conditional __cause__ preservation
+# R16 & §3: Post-finish_reason guard, model fallback, audio default, bad status
 # ---------------------------------------------------------------------------
 
 
-async def test_r14_adapter_auth_header_redaction_and_cause_preservation() -> None:
-    adapter_secret = "adapter-key-77777"
-    req = LLMRequest(
-        model="gpt-5",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
+@pytest.mark.parametrize(
+    "follow_up_finish",
+    [None, "stop"],
+)
+async def test_r16_chat_rejects_generation_after_finish_reason(
+    follow_up_finish: str | None,
+) -> None:
+    sse_bad = _sse(
+        [
+            _chat_chunk({"content": "ok"}, finish_reason="stop"),
+            _chat_chunk({"content": "extra"}, finish_reason=follow_up_finish),
+            "[DONE]",
+        ]
     )
-
-    # 1. Adapter-provided X-API-Key echoed in HTTP 500 is redacted
-    # 2. Clean timeout (no secret in exc) preserves __cause__
-    # 3. Secret-leaking timeout suppresses __cause__
-    outcomes: list[Any] = [
-        httpx.Response(500, json={"error": {"message": f"bad key {adapter_secret}"}}),
-        httpx.ReadTimeout("plain socket timeout"),
-        httpx.ReadTimeout(f"timeout leaking {adapter_secret}"),
-    ]
-
-    def handler(_: httpx.Request) -> httpx.Response:
-        item = outcomes.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with _mock_client([sse_bad]) as client:
         provider = HTTPLLMProvider(
-            OpenAIChatCompletionsAdapter(headers={"X-API-Key": adapter_secret}),
+            OpenAIChatCompletionsAdapter(),
             base_url="https://api.example.com/v1",
             client=client,
         )
-        with pytest.raises(ProviderAPIError) as api_err:
-            await provider.ainvoke(req)
-        assert adapter_secret not in str(api_err.value)
-
-        with pytest.raises(ProviderTimeoutError) as clean_err:
-            await provider.ainvoke(req)
-        assert isinstance(clean_err.value.__cause__, httpx.ReadTimeout)
-
-        with pytest.raises(ProviderTimeoutError) as leaky_err:
-            await provider.ainvoke(req)
-        assert adapter_secret not in str(leaky_err.value)
-        assert leaky_err.value.__cause__ is None
+        with pytest.raises(ProviderProtocolError, match="after finish_reason"):
+            await _collect_stream(provider, _req())
 
 
-# ---------------------------------------------------------------------------
-# §3 local correctness checks
-# ---------------------------------------------------------------------------
-
-
-async def test_section3_effective_model_fallback_audio_default_post_finish_and_bad_status() -> (
+async def test_r16_and_section3_valid_post_finish_model_fallback_audio_and_bad_status() -> (
     None
 ):
-    # 1. Missing model in response falls back to effective overridden model across all 3 adapters
-    chat_req = LLMRequest(
+    chat_req = _req(
         model="base-chat",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
         provider_options=(
             LLMProviderOptions(
                 protocol="openai.chat_completions", values={"model": "override-chat"}
             ),
         ),
     )
-    resp_req = LLMRequest(
+    resp_req = _req(
         model="base-resp",
-        input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
         provider_options=(
             LLMProviderOptions(
                 protocol="openai.responses", values={"model": "override-resp"}
@@ -1296,6 +1359,7 @@ async def test_section3_effective_model_fallback_audio_default_post_finish_and_b
         ),
     )
 
+    # Chat: missing model falls back to override, unknown audio format -> application/octet-stream
     chat_adapter = OpenAIChatCompletionsAdapter()
     r_chat = chat_adapter.parse_response(
         {
@@ -1315,56 +1379,57 @@ async def test_section3_effective_model_fallback_audio_default_post_finish_and_b
         request=chat_req,
     )
     assert r_chat.model == "override-chat"
-    # Unknown audio format falls back to application/octet-stream (not audio/wav)
     assert isinstance(r_chat.media[0], AudioContent)
     assert isinstance(r_chat.media[0].source, DataSource)
     assert r_chat.media[0].source.mime_type == "application/octet-stream"
 
-    resp_adapter = OpenAIResponsesAdapter()
-    r_resp = resp_adapter.parse_response(
-        {"id": "r1", "status": "completed", "output": []},
-        request=resp_req,
+    # Chat: empty delta + repeated finish_reason + late usage remain legal
+    sse_valid_post = _sse(
+        [
+            _chat_chunk({"content": "ok"}, finish_reason="stop"),
+            _chat_chunk({}, finish_reason="stop"),
+            {
+                "id": "s1",
+                "model": "gpt-5",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 1,
+                    "total_tokens": 4,
+                },
+            },
+            "[DONE]",
+        ]
     )
-    assert r_resp.model == "override-resp"
+    async with _mock_client([sse_valid_post]) as client:
+        provider = HTTPLLMProvider(
+            chat_adapter, base_url="https://api.example.com/v1", client=client
+        )
+        _, r_post = await _collect_stream(provider, _req())
+    assert r_post.text == "ok"
+    assert r_post.usage is not None and r_post.usage.total_tokens == 4
 
-    # Non-string unhashable status (list/dict) raises ProviderProtocolError (not TypeError)
+    # Responses: model fallback & unhashable non-string status -> ProviderProtocolError
+    resp_adapter = OpenAIResponsesAdapter()
+    assert (
+        resp_adapter.parse_response(
+            {"id": "r1", "status": "completed", "output": []}, request=resp_req
+        ).model
+        == "override-resp"
+    )
     for bad_status in (["completed"], {"state": "completed"}):
         with pytest.raises(ProviderProtocolError):
             resp_adapter.parse_response(
-                {"id": "r_bad", "status": bad_status, "output": []},
-                request=resp_req,
+                {"id": "r_bad", "status": bad_status, "output": []}, request=resp_req
             )
 
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda _: httpx.Response(
-                200, json={"data": [{"index": 0, "embedding": [0.5]}]}
-            )
-        )
+    # Embeddings: model fallback
+    async with _mock_client(
+        [httpx.Response(200, json={"data": [{"index": 0, "embedding": [0.5]}]})]
     ) as client:
         emb_provider = HTTPEmbeddingProvider(
             OpenAIEmbeddingsAdapter(),
             base_url="https://api.example.com/v1",
             client=client,
         )
-        r_emb = await emb_provider.ainvoke(emb_req)
-    assert r_emb.model == "override-emb"
-
-    # Chat stream emitting generation content AFTER finish_reason raises ProviderProtocolError
-    sse_contradictory = _sse(
-        [
-            'data: {"id":"c2","model":"gpt-5","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
-            'data: {"id":"c2","model":"gpt-5","choices":[{"index":0,"delta":{"content":"extra"},"finish_reason":null}]}\n\n',
-            "data: [DONE]\n\n",
-        ]
-    )
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda _: sse_contradictory)
-    ) as client:
-        chat_provider = HTTPLLMProvider(
-            chat_adapter,
-            base_url="https://api.example.com/v1",
-            client=client,
-        )
-        with pytest.raises(ProviderProtocolError, match="after finish_reason"):
-            _ = [c async for c in chat_provider.astream(chat_req)]
+        assert (await emb_provider.ainvoke(emb_req)).model == "override-emb"
