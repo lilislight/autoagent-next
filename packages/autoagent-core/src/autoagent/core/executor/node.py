@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from time import monotonic_ns
 from types import MappingProxyType
 from typing import Any
@@ -24,6 +24,7 @@ def prepare_input(
     incoming: dict[str, Any],
     input_value: Any,
     trace: NodeTrace | None = None,
+    on_prepared: Callable[[Any, ExecutionFailure | None], None] | None = None,
 ) -> Any:
     """Return an owned input that can outlive incoming activation references."""
     contract = node.contract.input
@@ -44,6 +45,8 @@ def prepare_input(
             )
         except Exception as exc:
             failure = ExecutionFailure("input_mapping", exc)
+            if on_prepared is not None:
+                on_prepared(UNSET, failure)
             if trace is not None:
                 trace.hook(
                     "InputMapped",
@@ -67,8 +70,13 @@ def prepare_input(
         else:
             prepared = prepare_map(contract, value)
     except ContractError as exc:
-        raise ExecutionFailure("input_contract", exc) from exc
+        failure = ExecutionFailure("input_contract", exc)
+        if on_prepared is not None:
+            on_prepared(UNSET, failure)
+        raise failure from exc
     else:
+        if on_prepared is not None:
+            on_prepared(prepared, None)
         if duration is not None and trace.full:
             capture_started = monotonic_ns()
             data = (
@@ -94,6 +102,7 @@ def finish_map(
     outputs: list[Any],
     context: Mapping[str, Any],
     trace: NodeTrace | None = None,
+    on_result: Callable[[Any, ExecutionFailure | None], None] | None = None,
 ) -> Any:
     aggregate = node.definition.map.aggregate
     if aggregate is None:
@@ -104,6 +113,8 @@ def finish_map(
         result = call_hook(aggregate, ctx)
     except Exception as exc:
         failure = ExecutionFailure("aggregation", exc)
+        if on_result is not None:
+            on_result(UNSET, failure)
         if trace is not None:
             trace.hook(
                 "Aggregated", monotonic_ns() - started, error=failure.info(trace.key)
@@ -115,8 +126,13 @@ def finish_map(
     try:
         output = node.output_contract.capture_hook_value(result)
     except ContractError as exc:
-        raise ExecutionFailure("output_contract", exc) from exc
+        failure = ExecutionFailure("output_contract", exc)
+        if on_result is not None:
+            on_result(UNSET, failure)
+        raise failure from exc
     else:
+        if on_result is not None:
+            on_result(output, None)
         if trace is not None and trace.full:
             data = output
         return output

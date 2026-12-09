@@ -6,9 +6,9 @@ import asyncio
 import logging
 from collections import defaultdict
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
-from heapq import heappush
+from heapq import heapify, heappush
 from time import monotonic_ns
 from typing import Any
 from uuid import uuid4
@@ -66,6 +66,13 @@ from ..values import (
     prepare_context,
 )
 from ..workflow import ConditionContext, OutputBinding, OutputBindingContext, Workflow
+from ._recovery import (
+    RecoveryRecorder,
+    RecoveryWriteError,
+    _key,
+    _load_error,
+    _restore_failure,
+)
 from .result import (
     InvocationResult,
     InvocationState,
@@ -102,6 +109,11 @@ class _Drive:
         execution: NodeExecution,
         unit: int | Unit,
     ) -> None:
+        if state.recovery is not None:
+            timeout = node.definition.timeout
+            state.recovery.claim(
+                key, unit, None if timeout is None else timeout.seconds
+            )
         task = asyncio.create_task(_run_slot(state, self, key, node, execution, unit))
         self.tasks[task] = key
         if node.definition.map is not None:
@@ -139,6 +151,7 @@ class Invocation:
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
         event_sink: EventSink | None = None,
+        _recovery: RecoveryRecorder | None = None,
     ) -> None:
         if invocation_id is not None and (
             not isinstance(invocation_id, str) or not invocation_id.strip()
@@ -163,15 +176,11 @@ class Invocation:
         self._terminal: InvocationResult | None = None
         self._owner: asyncio.AbstractEventLoop | None = None
         self._active: _Drive | None = None
-        if event_sink is None:
-            return
-        runtime_level, user_enabled = _sink_configuration(event_sink)
-        if user_enabled:
-            self._state.user_events = UserEventRecorder(self.id, event_sink)
-        if runtime_level is not None:
-            events = self._state.events = EventRecorder(
-                self.id, event_sink, runtime_level
-            )
+        events = self._configure_events(self._state, event_sink)
+        if _recovery is not None:
+            _recovery.attach(self._state, ir, self.id)
+            _recovery.commit("created")
+        if events is not None:
             started = monotonic_ns()
             data = _NO_DATA
             if events.full:
@@ -189,6 +198,17 @@ class Invocation:
                 data=data,
                 started=started,
             )
+
+    def _configure_events(
+        self, state: RuntimeState, sink: EventSink | None
+    ) -> EventRecorder | None:
+        if sink is not None:
+            level, user_enabled = _sink_configuration(sink)
+            if user_enabled:
+                state.user_events = UserEventRecorder(self.id, sink)
+            if level is not None:
+                state.events = EventRecorder(self.id, sink, level)
+        return state.events
 
     @property
     def id(self) -> str:
@@ -246,6 +266,16 @@ class Invocation:
         )
         self._begin_cancellation(state)
         drive = self._active
+        if state.recovery is not None:
+            try:
+                state.recovery.commit("cancel_requested")
+            except RecoveryWriteError:
+                if drive is None:
+                    state.discard_execution()
+                    self._finish(state, "failed")
+                else:
+                    drive.wake()
+                raise
         if drive is None:
             try:
                 state.discard_execution()
@@ -333,11 +363,13 @@ class Invocation:
             waiting.unit.continuation = waiting.continuation, waiting.output, response
             execution.enqueue(waiting.unit)
             state.runnable[waiting.occurrence] = None
+            if state.recovery is not None:
+                state.recovery.set_work(waiting.occurrence, waiting.unit, "pending")
             if ready_ns is not None:
                 events.nodes[waiting.occurrence].accept_response(
                     waiting.unit.index, ready_ns
                 )
-            if waiting.user_call is not None:
+            if waiting.user_call is not None and state.user_events is not None:
                 if user_responses is None:
                     user_responses = []
                 user_responses.append(
@@ -352,6 +384,14 @@ class Invocation:
         if state.observation.status == "running":
             # Accepted continuations can run even if event delivery is interrupted.
             self._active.wake()
+        if state.recovery is not None:
+            try:
+                state.recovery.commit("responses")
+            except RecoveryWriteError:
+                if self._active is None:
+                    state.discard_execution()
+                    self._finish(state, "failed")
+                raise
         state.observation.publish()
         if events is not None:
             started = monotonic_ns()
@@ -387,6 +427,10 @@ class Invocation:
             raise InvocationControlError(
                 f"Cannot {operation} an invocation in state {status!r}."
             )
+        if state.recovery is not None and state.recovery.delivering:
+            raise InvocationControlError(
+                "The recovery storage callback cannot drive this invocation."
+            )
         owner = asyncio.get_running_loop()
         self._check_owner(operation, owner)
         return owner, state
@@ -410,6 +454,8 @@ class Invocation:
     ) -> InvocationResult:
         observation = state.observation
         observation.status = status
+        if state.recovery is not None and state.recovery.failure is None:
+            state.recovery.commit("boundary")
         if status in ("paused", "suspended"):
             result = InvocationResult(self.id, InvocationState(observation.boundary()))
         else:
@@ -565,7 +611,13 @@ async def _drive_segments(
     clock = asyncio.get_running_loop().time
     key: OccurrenceKey | None = None
     try:
+        if state.recovery is not None and state.recovery.restoring:
+            outcome = _resume_checkpoint(ir, state, drive)
+            if outcome is not None:
+                return outcome
         while state.observation.status != "cancelling" and not (errors and fail_fast):
+            if state.recovery is not None:
+                state.recovery.check()
             if state.observation.status == "running":
                 if state.retries:
                     state.activate_due_retries(clock())
@@ -611,6 +663,8 @@ async def _drive_segments(
                     break
                 task = drive.completions.get_nowait()
 
+        if state.recovery is not None:
+            state.recovery.check()
         if state.observation.status == "cancelling":
             return "cancelled"
         pausing = state.observation.status == "pausing"
@@ -635,9 +689,15 @@ async def _drive_segments(
         if not errors and not state.observation.outputs:
             raise WorkflowNoOutput("No structural exit completed.")
     except (LoopControlError, WorkflowNoOutput, WorkflowStalled) as exc:
+        if key is None and state.recovery is not None:
+            key = state.recovery.resume_key
         info = _failure_info(exc, key)
         errors.append(info)
         state.invalidate_suspensions()
+        if state.recovery is not None:
+            state.recovery.terminal_failure = True
+            state.recovery.clear_frame()
+            state.recovery.commit("scheduler_failed")
         if state.events is not None and not isinstance(exc, WorkflowNoOutput):
             state.events.emit(
                 "SchedulerFailed",
@@ -651,18 +711,94 @@ async def _drive_segments(
     return "failed" if errors else "completed"
 
 
-def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None:
+def _resume_checkpoint(
+    ir: WorkflowIR, state: RuntimeState, drive: _Drive
+) -> InvocationStatus | None:
+    recovery = state.recovery
+    recovery.restoring = False
+    if recovery.cancel_on_drive:
+        state.observation.set_status("cancelling")
+        return "cancelled"
+    if recovery.terminal_failure:
+        return "failed"
+    if state.retries:
+        now = asyncio.get_running_loop().time()
+        wall = recovery.wall_clock()
+        state.retries = [
+            (now + max(0, deadline - wall), sequence, key, unit)
+            for deadline, sequence, key, unit in state.retries
+        ]
+        heapify(state.retries)
+    if recovery.frame is not None:
+        stage, identity, args = recovery.frame
+        key = _key(identity)
+        recovery.resume_key = key
+        if stage in ("start", "prepared", "prepare_failed"):
+            _start_node(ir, state, key, restored=(stage, args))
+        elif stage == "failure":
+            _fail_route(ir, state, state.occurrences[key], _load_error(args[0]))
+            _record_node_settlement(state, key)
+        elif stage == "finish_failed":
+            _node_failed(ir, state, key, _restore_failure(args[0]))
+        else:
+            _complete_node(
+                ir,
+                state,
+                key,
+                ir.node(key[0]),
+                args[0] if args else UNSET,
+                recovery.frame_execution,
+                restored=(stage, args),
+            )
+    for key in tuple(recovery.finished):
+        if state.observation.errors and ir.failure_policy == "fail_fast":
+            break
+        recovery.resume_key = key
+        execution = state.executions.pop(key)
+        state.runnable.pop(key, None)
+        if execution.failure is not None:
+            _node_failed(ir, state, key, execution.failure)
+        else:
+            _complete_node(ir, state, key, ir.node(key[0]), execution.output, execution)
+    if not (state.observation.errors and ir.failure_policy == "fail_fast"):
+        for key, unit in recovery.claimed:
+            execution = state.executions.get(key)
+            if execution is not None and not execution.abandoned:
+                drive.submit(state, ir.node(key[0]), key, execution, unit)
+    recovery.claimed.clear()
+    recovery.resume_key = None
+    return None
+
+
+def _start_node(
+    ir: WorkflowIR,
+    state: RuntimeState,
+    key: OccurrenceKey,
+    *,
+    restored: tuple | None = None,
+) -> None:
     node = ir.node(key[0])
     occurrence = state.occurrences[key]
     occurrence.status = "running"
+    recovery = state.recovery
+    if recovery is not None and restored is None:
+        recovery.mark_frame("start", key)
     events = state.events
     trace = None
     if events is not None:
-        events.start_node(key, occurrence.activations)
+        if restored is None:
+            events.start_node(key, occurrence.activations)
         if events.standard:
             trace = events.nodes[key]
     try:
-        prepared, context = _prepare_node(ir, node, occurrence, state, trace)
+        if restored is not None and restored[0] == "prepared":
+            stored, context = restored[1]
+            prepared = stored[0] if stored else UNSET
+            state.consume_inputs(occurrence)
+        elif restored is not None and restored[0] == "prepare_failed":
+            raise _restore_failure(restored[1][0])
+        else:
+            prepared, context = _prepare_node(ir, node, occurrence, state, trace)
     except ExecutionFailure as exc:
         _node_failed(ir, state, key, exc)
         return
@@ -680,6 +816,9 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
         return
     state.executions[key] = execution
     state.runnable[key] = None
+    if recovery is not None:
+        recovery.clear_frame()
+        recovery.start_execution(key, execution)
     if trace is not None:
         trace.units_ready_ns = monotonic_ns()
         events.charge(trace.units_ready_ns, trace)
@@ -724,6 +863,7 @@ async def _run_slot(
     initial_budget = None if timeout is None else timeout.seconds
     steps = 0
     events = state.events
+    recovery = state.recovery
     user_events = state.user_events
     mappers = node.user_events if user_events is not None else None
     chunk_mapper = call_mapper = suspend_mapper = response_mapper = None
@@ -777,7 +917,7 @@ async def _run_slot(
                     )
                 events.charge(bookkeeping, trace)
             user_call = on_chunk = None
-            if track_segments:
+            if track_segments or recovery is not None:
                 segment_index = 1 if fresh else unit.user_segment
                 handler_name = None if continuation is None else continuation[0]
                 if chunk_mapper is not None:
@@ -829,6 +969,8 @@ async def _run_slot(
                     state.abandon_units(key, execution)
                     if options is not None:
                         drive.cancel_map(key)
+                    if recovery is not None:
+                        recovery.commit("segment_failed")
                     if call is not None:
                         call.end(
                             "OperatorCallFailed",
@@ -841,7 +983,7 @@ async def _run_slot(
                 else:
                     unit.attempt += 1
                     unit.budget = initial_budget
-                    if track_segments:
+                    if track_segments or recovery is not None:
                         unit.user_segment = 1
                 deadline = None
                 if delay:
@@ -860,6 +1002,18 @@ async def _run_slot(
                     drive.wake()
                 else:
                     execution.enqueue(unit)
+                if recovery is not None:
+                    if deadline is None:
+                        recovery.set_work(key, unit, "pending")
+                    else:
+                        recovery.set_work(
+                            key,
+                            unit,
+                            "retry",
+                            recovery.wall_clock() + delay,
+                            state.retry_order,
+                        )
+                    recovery.commit("segment_retry")
                 if call is not None:
                     bookkeeping = monotonic_ns()
                     backoff = seconds_ns(delay)
@@ -894,9 +1048,14 @@ async def _run_slot(
                 if isinstance(output, SegmentSuspension):
                     if fresh:
                         unit = Unit(index)
-                    if track_segments:
+                    if track_segments or recovery is not None:
                         unit.user_segment = segment_index + 1
-                    if suspend_mapper is not None or response_mapper is not None:
+                    response_enabled = response_mapper is not None or (
+                        recovery is not None
+                        and node.user_events is not None
+                        and node.user_events.responded is not None
+                    )
+                    if suspend_mapper is not None or response_enabled:
                         user_call = UserEventCall(
                             index, unit.attempt, segment_index, handler_name
                         )
@@ -907,7 +1066,7 @@ async def _run_slot(
                         execution,
                         unit,
                         output,
-                        user_call if response_mapper is not None else None,
+                        user_call if response_enabled else None,
                     )
                     if trace is not None:
                         _record_suspension(
@@ -941,6 +1100,15 @@ async def _run_slot(
                         execution.outputs[index] = output
                         if options.aggregate is None:
                             execution.inputs[index] = UNSET
+                    if recovery is not None:
+                        recovery.remove_work(key, index)
+                        if options is not None:
+                            recovery.map_cell("output", key, index, output)
+                            if options.aggregate is None:
+                                recovery.map_cell("input", key, index, UNSET)
+                        if not execution.remaining:
+                            recovery.finished[key] = None
+                        recovery.commit("segment_output")
                     if call is not None:
                         call.end(
                             "OperatorCallCompleted",
@@ -970,6 +1138,8 @@ async def _run_slot(
             unit = _take_unit(execution)
             if unit is None:
                 return
+            if recovery is not None:
+                recovery.claim(key, unit, initial_budget)
     finally:
         access.owner = None
         _current.reset(token)
@@ -1011,6 +1181,8 @@ def _settle_slot(
     if execution.failure is not None:
         if not execution.active:
             del state.executions[key]
+            if state.recovery is not None:
+                state.recovery.finished.pop(key, None)
             _node_failed(ir, state, key, execution.failure)
     else:
         node = ir.node(key[0])
@@ -1056,6 +1228,19 @@ def _suspend(
             execution.inputs = UNSET
         else:
             execution.inputs[unit.index] = UNSET
+            if state.recovery is not None:
+                state.recovery.map_cell("input", key, unit.index, UNSET)
+    if state.recovery is not None:
+        state.recovery.wait(
+            key,
+            unit,
+            suspension_id,
+            suspended.continuation,
+            suspended.request,
+            suspended.output,
+            user_call,
+        )
+        state.recovery.commit("segment_suspended")
     state.observation.publish()
     return suspension_id
 
@@ -1104,37 +1289,74 @@ def _complete_node(
     node: NodeIR,
     output: Any,
     execution: NodeExecution,
+    *,
+    restored: tuple | None = None,
 ) -> None:
     events = state.events
-    trace = events.nodes[key] if events is not None and events.standard else None
-    try:
-        if node.definition.map is not None:
-            output = finish_map(
-                node, execution.inputs, execution.outputs, execution.context, trace
-            )
-        if (binding := node.definition.output_binding) is not None:
-            _commit_binding(binding, output, state, trace)
-    except ExecutionFailure as exc:
-        _node_failed(ir, state, key, exc)
-        return
-
     occurrence = state.occurrences[key]
-    # The Node has completed. Its Scope stays active until the routing delta
-    # is planned and committed, so the planner can project this departure.
-    occurrence.status = "completed"
-    if events is not None:
-        events.end_node(key, "NodeCompleted", data=output if events.full else _NO_DATA)
-    if (
-        state.user_events is not None
-        and node.user_events is not None
-        and (mapper := node.user_events.node_output) is not None
-    ):
-        state.user_events.map(mapper, "node_output", key, output)
+    recovery = state.recovery
+    stage = "aggregate" if restored is None else restored[0]
+    if stage != "route":
+        trace = events.nodes[key] if events is not None and events.standard else None
+        if recovery is not None:
+            if not execution.remaining and execution.outputs == []:
+                recovery.start_execution(key, execution)
+            recovery.finished.pop(key, None)
+            recovery.touch("executions", key)
+            if node.definition.map is None:
+                recovery.mark_frame("finish", key, output, execution=execution)
+            elif stage == "aggregate":
+                recovery.mark_frame("aggregate", key, execution=execution)
+
+        try:
+            if stage == "aggregate" and node.definition.map is not None:
+                output = finish_map(
+                    node,
+                    execution.inputs,
+                    execution.outputs,
+                    execution.context,
+                    trace,
+                    partial(recovery.aggregated, key, execution)
+                    if recovery is not None
+                    else None,
+                )
+            if (
+                stage != "complete"
+                and (binding := node.definition.output_binding) is not None
+            ):
+                if recovery is not None:
+                    recovery.mark_frame("finish", key, output, execution=execution)
+                _commit_binding(binding, output, state, trace)
+        except ExecutionFailure as exc:
+            _node_failed(ir, state, key, exc)
+            return
+
+        # A completed Node still contributes to its Scope until routing settles.
+        occurrence.status = "completed"
+        if recovery is not None:
+            recovery.touch("occurrences", key)
+            recovery.mark_frame(
+                "route", key, output, 0, (), (), None, execution=execution
+            )
+        if events is not None:
+            events.end_node(
+                key, "NodeCompleted", data=output if events.full else _NO_DATA
+            )
+        if (
+            state.user_events is not None
+            and node.user_events is not None
+            and (mapper := node.user_events.node_output) is not None
+        ):
+            state.user_events.map(mapper, "node_output", key, output)
     if state.observation.errors and ir.failure_policy != "continue_running_branch":
         state.settle_completed_route(occurrence, output, None)
+        if recovery is not None:
+            _record_node_settlement(state, key)
         return
     if events is None or not ir.outgoing(node.id):
         _settle_outgoing(ir, state, key, occurrence, output)
+        if recovery is not None:
+            _record_node_settlement(state, key)
     else:
         routing = RoutingTrace(events, key)
         try:
@@ -1142,9 +1364,24 @@ def _complete_node(
         except BaseException:
             # An interrupted route ends the drive before it can admit responses.
             state.invalidate_suspensions()
+            if recovery is not None:
+                recovery.clear_frame()
             raise
+        else:
+            if recovery is not None:
+                _record_node_settlement(state, key)
         finally:
             routing.finish()
+
+
+def _record_node_settlement(state: RuntimeState, key: OccurrenceKey) -> None:
+    if (recovery := state.recovery) is not None:
+        if recovery.frame_execution is not None:
+            recovery.end_execution(key, recovery.frame_execution)
+        recovery.finished.pop(key, None)
+        recovery.clear_frame()
+        recovery.scheduler()
+        recovery.commit("node_settled")
 
 
 def _node_failed(
@@ -1160,10 +1397,18 @@ def _node_failed(
     fail_fast = workflow.failure_policy == "fail_fast"
     if fail_fast:
         _fail_route(workflow, state, occurrence, info)
+        if state.recovery is not None:
+            _record_node_settlement(state, key)
+    elif state.recovery is not None:
+        state.recovery.mark_frame(
+            "failure", key, asdict(info), execution=state.recovery.frame_execution
+        )
     if state.events is not None:
         state.events.end_node(key, "NodeFailed", {"error": event_error(info)})
     if not fail_fast:
         _fail_route(workflow, state, occurrence, info)
+        if state.recovery is not None:
+            _record_node_settlement(state, key)
     if state.user_events is not None:
         mappers = workflow.node(key[0]).user_events
         if mappers is not None and (mapper := mappers.error) is not None:
@@ -1229,6 +1474,11 @@ def _prepare_node(
     trace: NodeTrace | None = None,
 ) -> tuple[Any, Mapping[str, Any]]:
     context = state.context
+    definition = node.definition
+    needs_snapshot = definition.stream is not None or (
+        definition.map is not None and definition.map.aggregate is not None
+    )
+    execution_context = context if needs_snapshot else EMPTY_CONTEXT
     if node.contract.input is None:
         prepared = UNSET
     elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
@@ -1244,13 +1494,11 @@ def _prepare_node(
             state.incoming(occurrence),
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
+            partial(state.recovery.prepared, occurrence.id, execution_context)
+            if state.recovery is not None
+            else None,
         )
     state.consume_inputs(occurrence)
-    definition = node.definition
-    needs_snapshot = definition.stream is not None or (
-        definition.map is not None and definition.map.aggregate is not None
-    )
-    execution_context = context if needs_snapshot else EMPTY_CONTEXT
     return prepared, execution_context
 
 
@@ -1269,11 +1517,29 @@ def _commit_binding(
         state.context = commit_context(edit)
     except Exception as exc:
         failure = ExecutionFailure("output_binding", exc)
+        if state.recovery is not None:
+            recovery = state.recovery
+            key = _key(recovery.frame[1])
+            recovery.mark_frame(
+                "finish_failed",
+                key,
+                asdict(failure.info(key)),
+                execution=recovery.frame_execution,
+            )
         if trace is not None:
             trace.hook(
                 "OutputBound", monotonic_ns() - started, error=failure.info(trace.key)
             )
         raise failure from exc
+    if state.recovery is not None:
+        recovery = state.recovery
+        recovery.context(context_changes(edit, state.context))
+        recovery.mark_frame(
+            "complete",
+            _key(recovery.frame[1]),
+            output,
+            execution=recovery.frame_execution,
+        )
     if trace is not None:
         stopped = monotonic_ns()
         data = context_changes(edit, state.context) if trace.full else _NO_DATA
@@ -1288,16 +1554,36 @@ def _settle_outgoing(
     output: Any,
     routing: RoutingTrace | None = None,
 ) -> None:
-    selected = set()
-    failed = None
+    recovery = state.recovery
+    cursor, selected, failed, pending = 0, set(), None, None
+    edges = workflow.outgoing(occurrence.node_id)
+    if recovery is not None:
+        _, cursor, selected_ids, failed_ids, pending = recovery.frame[2]
+        selected = set(selected_ids)
+        failed = set(failed_ids) if failed_ids else None
+        if routing is not None:
+            routing.evaluations.update(
+                (edge.id, edge.id in selected)
+                for edge in edges[:cursor]
+                if failed is None or edge.id not in failed
+            )
+        if pending is not None:
+            error = _load_error(pending)
+            if workflow.failure_policy == "continue_running_node":
+                _fail_route(workflow, state, occurrence, error)
+                return
+            state.observation.errors.append(error)
+            recovery.route(key, output, cursor, selected, failed)
     ctx = None
     timed = routing is not None and routing.recorder.standard
     node_id = occurrence.node_id
-    for edge in workflow.outgoing(node_id):
+    for index, edge in enumerate(edges[cursor:], cursor + 1):
         if edge.condition is None:
             selected.add(edge.id)
             if routing is not None:
                 routing.evaluations[edge.id] = True
+            if recovery is not None:
+                recovery.route(key, output, index, selected, failed)
             continue
         if ctx is None:
             ctx = ConditionContext(state.context, node_id, output)
@@ -1316,6 +1602,12 @@ def _settle_outgoing(
             policy = workflow.failure_policy
             if policy == "fail_fast":
                 _fail_route(workflow, state, occurrence, error)
+            else:
+                if failed is None:
+                    failed = set()
+                failed.add(edge.id)
+                if recovery is not None:
+                    recovery.route(key, output, index, selected, failed, asdict(error))
             if routing is not None:
                 routing.edge_failed(edge.id, error, timing)
             if policy == "fail_fast":
@@ -1324,15 +1616,16 @@ def _settle_outgoing(
                 _fail_route(workflow, state, occurrence, error)
                 return
             state.observation.errors.append(error)
-            if failed is None:
-                failed = set()
-            failed.add(edge.id)
+            if recovery is not None:
+                recovery.route(key, output, index, selected, failed)
         else:
             if routing is not None:
                 routing.condition(edge.id, started)
                 routing.evaluations[edge.id] = decision
             if decision:
                 selected.add(edge.id)
+            if recovery is not None:
+                recovery.route(key, output, index, selected, failed)
     scheduler = loop if state.uses_loops else dag
     if failed is None:
         delta = scheduler.complete(workflow, state, key, selected)

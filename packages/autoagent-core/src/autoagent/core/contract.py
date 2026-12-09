@@ -123,16 +123,22 @@ class ValueContract:
 
     def deserialize(self, record: JsonValue) -> Any:
         """Validate a JSON record and restore business types from this contract."""
+        if self._adapter is None:
+            return deserialize_value(record)
+        return materialize(self._restore_snapshot(record))
+
+    def _restore_snapshot(self, record: JsonValue) -> Any:
+        """Restore an owned value from a canonical record."""
         data = deserialize_value(record)
         if self._adapter is None:
-            return data
+            return freeze(data)
         try:
             decoded = self._adapter.validate_python(
                 data, strict=True, by_alias=False, by_name=True
             )
         except ValidationError as exc:
             raise _validation_error(self.annotation, exc) from None
-        return materialize(freeze(decoded, typed=bool(self._models)))
+        return freeze(decoded, typed=bool(self._models))
 
 
 def _validation_error(annotation: Any, exc: ValidationError) -> ContractError:

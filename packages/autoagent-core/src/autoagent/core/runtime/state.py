@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
 from time import monotonic_ns
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._event_recording import EventRecorder
 from .._user_event_recording import UserEventCall, UserEventRecorder
@@ -28,6 +28,9 @@ from ..scheduler.models import (
 )
 from ..values import EMPTY_CONTEXT
 from .result import Observation, SuspensionID
+
+if TYPE_CHECKING:
+    from ._recovery import RecoveryRecorder
 
 OccurrenceStatus = Literal[
     "ready", "running", "completed", "skipped", "failed", "cancelled"
@@ -104,6 +107,7 @@ class RuntimeState:
     ) -> None:
         self.events: EventRecorder | None = None
         self.user_events: UserEventRecorder | None = None
+        self.recovery: RecoveryRecorder | None = None
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
@@ -143,6 +147,8 @@ class RuntimeState:
             execution.delayed -= 1
             execution.enqueue(unit)
             self.runnable[key] = None
+            if self.recovery is not None:
+                self.recovery.set_work(key, unit, "pending")
 
     def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
         return {
@@ -153,9 +159,13 @@ class RuntimeState:
     def consume_inputs(self, occurrence: Occurrence) -> None:
         if occurrence.node_id == self.entry:
             self.input = UNSET
+            if self.recovery is not None:
+                self.recovery.consume_entry()
         for activation in occurrence.activations:
             self._release(activation)
         occurrence.activations = ()
+        if self.recovery is not None:
+            self.recovery.touch("occurrences", occurrence.id)
 
     def settle_completed_route(
         self,
@@ -206,7 +216,13 @@ class RuntimeState:
 
     def stop_scheduling(self) -> None:
         self.cancel_ready()
-        self.occurrences = {key: self.occurrences[key] for key in self.executions}
+        if self.recovery is None:
+            self.occurrences = {key: self.occurrences[key] for key in self.executions}
+        else:
+            for key in tuple(self.occurrences):
+                if key not in self.executions:
+                    del self.occurrences[key]
+            self.recovery.scheduler()
         self.by_scope.clear()
         self.activated_scopes.clear()
         self.completed_root_nodes.clear()
@@ -223,6 +239,8 @@ class RuntimeState:
             self.retries = [retry for retry in self.retries if retry[2] != key]
             heapify(self.retries)
             execution.delayed = 0
+        if self.recovery is not None:
+            self.recovery.abandon_execution(key, execution)
         execution.abandon()
         if self.events is not None:
             self.events.nodes[key].progress = None
@@ -232,6 +250,8 @@ class RuntimeState:
     def invalidate_suspensions(self) -> None:
         for waiting in self.suspensions.values():
             self.executions[waiting.occurrence].suspensions = None
+            if self.recovery is not None:
+                self.recovery.invalidated(waiting)
         self.suspensions.clear()
         self.observation.suspensions.clear()
 
@@ -285,6 +305,8 @@ class RuntimeState:
                 self.failed_loop_roots.add(node_id)
 
     def apply(self, delta: SchedulerDelta) -> None:
+        if self.recovery is not None:
+            self.recovery.scheduler()
         # Resolutions transfer ownership to ready occurrences before releasing
         # their own reference. Loop boundaries can transfer straight to edges.
         for item in delta.resolutions:
