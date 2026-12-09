@@ -7,6 +7,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Annotated, Any, Literal
 
+import regex
 from pydantic import (
     ConfigDict,
     Field,
@@ -27,6 +28,7 @@ type NonEmptyStr = Annotated[
 type ToolDecisionAction = Literal["allow", "ask", "deny"]
 
 _MISSING = object()
+_PATTERN_TIMEOUT_SECONDS = 0.025
 
 
 def _path_tokens(path: str) -> tuple[str | int, ...]:
@@ -211,19 +213,19 @@ class FieldCondition(Model):
         if self.op in {"regex", "glob"}:
             if not isinstance(self.value, str):
                 raise ValueError("Patterns must be strings.")
-            flags = re.DOTALL if self.op == "glob" else 0
+            flags = regex.DOTALL if self.op == "glob" else 0
             for flag in self.flags:
                 flags |= {
-                    "i": re.IGNORECASE,
-                    "m": re.MULTILINE,
-                    "s": re.DOTALL,
+                    "i": regex.IGNORECASE,
+                    "m": regex.MULTILINE,
+                    "s": regex.DOTALL,
                 }[flag]
             try:
                 pattern_str = (
                     _compile_glob(self.value) if self.op == "glob" else self.value
                 )
-                self._pattern = re.compile(pattern_str, flags)
-            except re.error:
+                self._pattern = regex.compile(pattern_str, flags)
+            except regex.error:
                 raise ValueError("Invalid policy pattern.") from None
         return self
 
@@ -243,7 +245,11 @@ class FieldCondition(Model):
             found = any(_same_json(actual, item) for item in expected)
             return found if self.op == "in" else not found
         if self.op in {"glob", "regex"}:
-            return isinstance(actual, str) and self._pattern.search(actual) is not None
+            return (
+                isinstance(actual, str)
+                and self._pattern.search(actual, timeout=_PATTERN_TIMEOUT_SECONDS)
+                is not None
+            )
         if self.op in {"prefix", "suffix"}:
             if isinstance(actual, str) and isinstance(expected, str):
                 return (

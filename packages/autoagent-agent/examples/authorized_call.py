@@ -2,6 +2,8 @@
 
 Demonstrates:
 - Single-preparation reuse with counting validator and default_factory.
+- Faithful policy facts even when an input Pydantic model defines a display @field_serializer.
+- Paired custom prepare/ainvoke_prepared on a standalone non-FunctionTool remote tool.
 - Handling allow, ask, deny, and invalid arguments without running handler on non-allow.
 - Dynamic policy replacement taking effect on the next evaluation.
 - Encoding the resulting LLMToolResult into offline OpenAI Chat & Responses requests.
@@ -10,14 +12,16 @@ Demonstrates:
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import Annotated
 
-from pydantic import BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, field_serializer
 
 from autoagent.agent.models import (
     LLMMessage,
     LLMRequest,
     LLMToolCall,
+    LLMToolDefinition,
     LLMToolResult,
     TextContent,
 )
@@ -27,14 +31,64 @@ from autoagent.agent.providers import (
 )
 from autoagent.agent.tools import (
     FieldCondition,
+    PreparedToolCall,
     ToolDecision,
     ToolPolicy,
+    ToolPolicyLike,
     ToolPolicyRule,
     ToolSet,
     evaluate_tool_policy,
     execute_tool_call,
     prepare_tool_call,
 )
+
+
+class PairedRemoteAuditTool:
+    """Standalone remote-style Tool implementing paired prepare/ainvoke_prepared."""
+
+    def __init__(self, policy: ToolPolicyLike | None = None) -> None:
+        self.policy = policy
+        self.prepare_count = 0
+        self.exec_count = 0
+        self._definition = LLMToolDefinition(
+            name="remote_audit",
+            description="Submit a normalized audit event to a remote endpoint.",
+            parameters={
+                "type": "object",
+                "properties": {"action": {"type": "string"}},
+                "required": ["action"],
+                "additionalProperties": False,
+            },
+        )
+
+    @property
+    def definition(self) -> LLMToolDefinition:
+        return self._definition.model_copy(deep=True)
+
+    def prepare(self, call: LLMToolCall) -> PreparedToolCall:
+        self.prepare_count += 1
+        raw = json.loads(call.arguments)
+        normalized = {"action": str(raw["action"]).strip().lower()}
+        return PreparedToolCall(
+            call=call,
+            tool_name=self._definition.name,
+            arguments=normalized,
+            _tool=self,
+            _payload=normalized["action"],
+        )
+
+    async def ainvoke_prepared(self, prepared: PreparedToolCall) -> LLMToolResult:
+        self.exec_count += 1
+        return LLMToolResult(
+            call_id=prepared.call.call_id,
+            name=self._definition.name,
+            content=(TextContent(text=f"audited:{prepared._payload}"),),
+            is_error=False,
+        )
+
+    async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
+        prepared = self.prepare(call)
+        return await self.ainvoke_prepared(prepared)
 
 
 async def dispatch_authorized(
@@ -81,34 +135,56 @@ async def main() -> None:
         factory_runs += 1
         return f"req-{factory_runs}"
 
+    class TransferOrder(BaseModel):
+        recipient: str
+        amount: Annotated[int, BeforeValidator(normalize_amount)]
+
+        @field_serializer("amount")
+        def _display_only_cap(self, value: int) -> int:
+            # Display serializer alters serialized output, but MUST NOT affect policy facts.
+            return min(value, 1)
+
     def transfer_credits(
-        recipient: str,
-        amount: Annotated[int, BeforeValidator(normalize_amount)],
+        order: TransferOrder,
         tag: str = Field(default_factory=next_request_tag),
     ) -> dict[str, object]:
-        """Transfer credits to a recipient."""
+        """Transfer credits using a structured order."""
         record: dict[str, object] = {
-            "recipient": recipient,
-            "amount": amount,
+            "recipient": order.recipient,
+            "amount": order.amount,
             "tag": tag,
         }
         handler_calls.append(record)
         return {"status": "transferred", **record}
 
-    tools = ToolSet([transfer_credits])
+    remote_audit = PairedRemoteAuditTool(
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    id="deny-purge",
+                    when=FieldCondition(
+                        field="args.action", op="equals", value="purge"
+                    ),
+                    decision="deny",
+                    reason="Purge action is blocked.",
+                ),
+            )
+        )
+    )
+    tools = ToolSet([transfer_credits, remote_audit])
     selected = tools["transfer_credits"]
     selected.policy = ToolPolicy(
         default="allow",
         rules=(
             ToolPolicyRule(
                 id="deny-large",
-                when=FieldCondition(field="args.amount", op="gt", value=1000),
+                when=FieldCondition(field="args.order.amount", op="gt", value=1000),
                 decision="deny",
                 reason="Transfers over 1000 credits are blocked.",
             ),
             ToolPolicyRule(
                 id="ask-medium",
-                when=FieldCondition(field="args.amount", op="gt", value=100),
+                when=FieldCondition(field="args.order.amount", op="gt", value=100),
                 decision="ask",
                 reason="Transfers over 100 credits require confirmation.",
             ),
@@ -119,7 +195,7 @@ async def main() -> None:
     invalid_call = LLMToolCall(
         call_id="c-invalid",
         name="transfer_credits",
-        arguments='{"recipient": "alice", "amount": "not-an-int"}',
+        arguments='{"order": {"recipient": "alice", "amount": "not-an-int"}}',
     )
     decision, result = await dispatch_authorized(
         tools, invalid_call, context={"role": "member"}
@@ -128,13 +204,13 @@ async def main() -> None:
     assert len(handler_calls) == 0
     print("[invalid]", result.content[0].text)
 
-    # 2. Denied call -> prepared once, policy denies, handler NOT invoked.
+    # 2. Denied call -> display serializer returns 1, but policy evaluates real 5000 -> deny.
     validator_runs = 0
     factory_runs = 0
     deny_call = LLMToolCall(
         call_id="c-deny",
         name="transfer_credits",
-        arguments='{"recipient": "alice", "amount": "5000"}',
+        arguments='{"order": {"recipient": "alice", "amount": "5000"}}',
     )
     decision, result = await dispatch_authorized(
         tools, deny_call, context={"role": "member"}
@@ -149,7 +225,7 @@ async def main() -> None:
     ask_call = LLMToolCall(
         call_id="c-ask",
         name="transfer_credits",
-        arguments='{"recipient": "alice", "amount": "250"}',
+        arguments='{"order": {"recipient": "alice", "amount": "250"}}',
     )
     decision, result = await dispatch_authorized(
         tools, ask_call, context={"role": "member"}
@@ -164,7 +240,7 @@ async def main() -> None:
     allow_call = LLMToolCall(
         call_id="c-allow",
         name="transfer_credits",
-        arguments='{"recipient": "alice", "amount": "50"}',
+        arguments='{"order": {"recipient": "alice", "amount": "50"}}',
     )
     decision, result = await dispatch_authorized(
         tools, allow_call, context={"role": "member"}
@@ -175,7 +251,28 @@ async def main() -> None:
     assert handler_calls == [{"recipient": "alice", "amount": 50, "tag": "req-3"}]
     print("[allow]", result.content[0].text)
 
-    # 5. Dynamic policy swap takes effect on the next evaluation.
+    # 5. Paired custom remote tool goes through the exact same public dispatch flow.
+    dec_r_deny, _ = await dispatch_authorized(
+        tools,
+        LLMToolCall(
+            call_id="r-deny", name="remote_audit", arguments='{"action": "  PURGE "}'
+        ),
+        context={"role": "member"},
+    )
+    assert dec_r_deny is not None and dec_r_deny.action == "deny"
+    dec_r_ok, res_r_ok = await dispatch_authorized(
+        tools,
+        LLMToolCall(
+            call_id="r-ok", name="remote_audit", arguments='{"action": "  LOGIN "}'
+        ),
+        context={"role": "member"},
+    )
+    assert dec_r_ok is not None and dec_r_ok.action == "allow"
+    assert res_r_ok is not None and res_r_ok.content[0].text == "audited:login"
+    assert remote_audit.prepare_count == 2 and remote_audit.exec_count == 1
+    print("[paired-remote]", res_r_ok.content[0].text)
+
+    # 6. Dynamic policy swap takes effect on the next evaluation.
     selected.policy = ToolPolicy(default="deny")
     decision_after, result_after = await dispatch_authorized(
         tools, allow_call, context={"role": "member"}
@@ -185,7 +282,7 @@ async def main() -> None:
     assert len(handler_calls) == 1
     print("[swapped-policy]", decision_after.action)
 
-    # 6. Feed ToolSet definitions + LLMToolResult into offline Provider adapters.
+    # 7. Feed ToolSet definitions + LLMToolResult into offline Provider adapters.
     follow_up = LLMRequest(
         model="gpt-5",
         input=(

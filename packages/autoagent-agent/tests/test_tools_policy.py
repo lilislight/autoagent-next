@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import time
 from typing import Any
-from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -275,18 +275,34 @@ def test_glob_respects_directory_boundaries(
     )
 
 
-def test_regex_flags_and_timeout_never_allows() -> None:
+def test_regex_flags_and_real_timeout_never_allows() -> None:
     policy = ToolPolicy.from_dict(
         {"rules": [_rule(_cond(op="regex", value="secret", flags="i"))]}
     )
     assert policy.evaluate(_facts({"value": "my SECRET value"})).action == "ask"
     assert policy.evaluate(_facts({"value": 123})).action == "allow"
 
-    # Simulated TimeoutError must fail closed (deny), never fall back to allow.
-    policy.rules[0].when._pattern = Mock(search=Mock(side_effect=TimeoutError))
-    dec = policy.evaluate(_facts({"value": "text"}))
+    # Real pathological backtracking pattern must hit regex timeout quickly and fail closed (deny).
+    pathological = ToolPolicy.from_dict(
+        {"rules": [_rule(_cond(op="regex", value=r"(a|aa)+b"), decision="allow")]}
+    )
+    start = time.perf_counter()
+    dec = pathological.evaluate(_facts({"value": "a" * 40 + "c"}))
+    elapsed = time.perf_counter() - start
+    assert elapsed < 1.0
     assert dec.action == "deny"
     assert dec.reason is not None and "timed out" in dec.reason
+
+    exp = pathological.explain(_facts({"value": "a" * 40 + "c"}))
+    assert exp.decision.action == "deny"
+    assert exp.default_used is False
+
+
+def test_json_number_equality_preserves_v2_semantics() -> None:
+    """Document retained V2 _same_json behavior (R2): 1 and 1.0 remain distinct in equals."""
+    p_eq = ToolPolicy.from_dict({"rules": [_rule(_cond(op="equals", value=1))]})
+    assert p_eq.evaluate(_facts({"value": 1})).action == "ask"
+    assert p_eq.evaluate(_facts({"value": 1.0})).action == "allow"
 
 
 def test_item_conditions_relative_paths_nested_and_empty_arrays() -> None:

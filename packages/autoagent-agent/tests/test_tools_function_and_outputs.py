@@ -192,15 +192,17 @@ async def test_parameter_annotations_aliases_validators_and_kwargs() -> None:
     )
     prepared = prepare_tool_call(t_rich, call)
     assert prepared.is_valid and prepared.arguments is not None
-    # JSON facts preserve alias keys, defaults, transformed values, and serializer output.
+    # R6: JSON facts reflect real effective parameter values (not display serializer output).
     assert prepared.arguments == {
         "addr": {"city": "Paris", "zipCode": "75001"},
-        "payload": {"token": "***"},
+        "payload": {"token": "real-secret"},
         "count": 6,
         "_mode": "fast",
         "model_dump": "safe",
         "tagName": "release",
     }
+    # Normal Pydantic serialization of _SecretPayload still works unchanged.
+    assert _SecretPayload(token="real-secret").model_dump() == {"token": "***"}
     result = await t_rich.ainvoke_prepared(prepared)
     assert not result.is_error
     # Handler received real Python objects and parameter names.
@@ -443,3 +445,126 @@ def test_definition_returns_detached_copy() -> None:
     defn = t.definition
     defn.parameters["properties"]["injected"] = {"type": "string"}
     assert "injected" not in t.definition.parameters["properties"]
+
+
+async def test_r9_internal_name_collision_annotated_alias_and_typed_kwargs() -> None:
+    # 1. Internal generated field name must never collide with user parameter `autoagent_arg_0`.
+    def with_colliding_names(
+        _value: int, autoagent_arg_0: str, model_dump: int = 1
+    ) -> dict[str, Any]:
+        return {
+            "_value": _value,
+            "autoagent_arg_0": autoagent_arg_0,
+            "model_dump": model_dump,
+        }
+
+    t_col = FunctionTool(with_colliding_names)
+    props = t_col.definition.parameters["properties"]
+    assert set(props) == {"_value", "autoagent_arg_0", "model_dump"}
+    prep_col = prepare_tool_call(
+        t_col,
+        LLMToolCall(
+            call_id="c1",
+            name="with_colliding_names",
+            arguments='{"_value": "7", "autoagent_arg_0": "hello", "model_dump": "3"}',
+        ),
+    )
+    assert prep_col.arguments == {
+        "_value": 7,
+        "autoagent_arg_0": "hello",
+        "model_dump": 3,
+    }
+    res_col = await t_col.ainvoke_prepared(prep_col)
+    assert json.loads(res_col.content[0].text) == {
+        "_value": 7,
+        "autoagent_arg_0": "hello",
+        "model_dump": 3,
+    }
+
+    # 2. R3/R9: Annotated alias on underscore & BaseModel-reserved params is preserved.
+    def with_annotated_aliases(
+        _value: Annotated[int, Field(alias="custom")] = 5,
+        model_dump: Annotated[str, Field(alias="dumpMode")] = "a",
+        _ser_only: Annotated[int, Field(serialization_alias="outOnly")] = 2,
+    ) -> dict[str, Any]:
+        return {
+            "_value": _value,
+            "model_dump": model_dump,
+            "_ser_only": _ser_only,
+        }
+
+    t_alias = FunctionTool(with_annotated_aliases)
+    alias_props = t_alias.definition.parameters["properties"]
+    assert set(alias_props) == {"custom", "dumpMode", "_ser_only"}
+    prep_alias = prepare_tool_call(
+        t_alias,
+        LLMToolCall(
+            call_id="c2",
+            name="with_annotated_aliases",
+            arguments='{"custom": "9", "dumpMode": "full", "_ser_only": "4"}',
+        ),
+    )
+    assert prep_alias.arguments == {"custom": 9, "dumpMode": "full", "_ser_only": 4}
+    res_alias = await t_alias.ainvoke_prepared(prep_alias)
+    assert json.loads(res_alias.content[0].text) == {
+        "_value": 9,
+        "model_dump": "full",
+        "_ser_only": 4,
+    }
+
+    # 3. R9: Typed **kwargs validates values, coerces types, and emits matching JSON Schema.
+    def with_typed_kwargs(
+        base: int, **weights: Annotated[int, Field(ge=0)]
+    ) -> dict[str, Any]:
+        return {"base": base, "weights": weights}
+
+    t_kw = FunctionTool(with_typed_kwargs)
+    assert t_kw.definition.parameters["additionalProperties"] == {
+        "minimum": 0,
+        "type": "integer",
+    }
+
+    prep_kw_ok = prepare_tool_call(
+        t_kw,
+        LLMToolCall(
+            call_id="c3",
+            name="with_typed_kwargs",
+            arguments='{"base": "1", "alpha": "5", "beta": 2}',
+        ),
+    )
+    assert prep_kw_ok.is_valid
+    assert prep_kw_ok.arguments == {"base": 1, "alpha": 5, "beta": 2}
+    res_kw_ok = await t_kw.ainvoke_prepared(prep_kw_ok)
+    assert json.loads(res_kw_ok.content[0].text) == {
+        "base": 1,
+        "weights": {"alpha": 5, "beta": 2},
+    }
+
+    for bad_args in (
+        '{"base": 1, "alpha": "not-an-int"}',
+        '{"base": 1, "alpha": -3}',
+    ):
+        prep_kw_bad = prepare_tool_call(
+            t_kw,
+            LLMToolCall(call_id="c4", name="with_typed_kwargs", arguments=bad_args),
+        )
+        assert not prep_kw_bad.is_valid
+        assert prep_kw_bad.error is not None and prep_kw_bad.error.is_error
+
+    # Nested Pydantic model in **kwargs emits $defs and validates/projects properly.
+    def with_model_kwargs(**places: _Address) -> dict[str, str]:
+        return {k: v.city for k, v in places.items()}
+
+    t_mkw = FunctionTool(with_model_kwargs)
+    assert "_Address" in t_mkw.definition.parameters.get("$defs", {})
+    prep_mkw = prepare_tool_call(
+        t_mkw,
+        LLMToolCall(
+            call_id="c5",
+            name="with_model_kwargs",
+            arguments='{"home": {"city": "Berlin", "zipCode": "10115"}}',
+        ),
+    )
+    assert prep_mkw.arguments == {"home": {"city": "Berlin", "zipCode": "10115"}}
+    res_mkw = await t_mkw.ainvoke_prepared(prep_mkw)
+    assert json.loads(res_mkw.content[0].text) == {"home": "Berlin"}

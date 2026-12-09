@@ -21,6 +21,7 @@ from autoagent.agent.tools import (
     ToolPolicyLike,
     ToolPolicyRule,
     evaluate_tool_policy,
+    execute_tool_call,
     prepare_tool_call,
 )
 
@@ -184,7 +185,9 @@ async def main() -> None:
     assert dec2.action == "deny"
     print("[independent-ops-deny]", dec2.action, "->", dec2.reason)
 
-    # 3. Remote-style Tool without operation_resolver evaluates via tool/args/context.
+    # 3. Remote-style Tool without operation_resolver:
+    #    - Default preparation validates against definition.parameters JSON Schema first.
+    #    - Valid arguments then flow through policy and execution via the same public API.
     remote_policy = ToolPolicy(
         default="allow",
         rules=(
@@ -199,19 +202,42 @@ async def main() -> None:
         ),
     )
     remote_tool = FakeRemoteSearchTool(policy=remote_policy)
-    dec_remote = await evaluate_tool_policy(
+
+    # 3a. Missing required `query` stops in prepare_tool_call before policy/handler.
+    prep_invalid = prepare_tool_call(
         remote_tool,
-        prepare_tool_call(
-            remote_tool,
-            LLMToolCall(
-                call_id="c3",
-                name="remote_search",
-                arguments='{"query": "API_TOKEN"}',
-            ),
+        LLMToolCall(call_id="c3-bad", name="remote_search", arguments="{}"),
+    )
+    assert not prep_invalid.is_valid and prep_invalid.error is not None
+    print("[remote-schema-invalid]", prep_invalid.error.content[0].text)
+
+    # 3b. Sensitive query denied by policy.
+    prep_denied = prepare_tool_call(
+        remote_tool,
+        LLMToolCall(
+            call_id="c3-deny",
+            name="remote_search",
+            arguments='{"query": "API_TOKEN"}',
         ),
     )
+    dec_remote = await evaluate_tool_policy(remote_tool, prep_denied)
     assert dec_remote.action == "deny"
-    print("[remote-no-operation]", dec_remote.action, "->", dec_remote.reason)
+    print("[remote-no-operation-deny]", dec_remote.action, "->", dec_remote.reason)
+
+    # 3c. Allowed remote query executes via execute_tool_call.
+    prep_ok = prepare_tool_call(
+        remote_tool,
+        LLMToolCall(
+            call_id="c3-ok",
+            name="remote_search",
+            arguments='{"query": "release notes"}',
+        ),
+    )
+    dec_remote_ok = await evaluate_tool_policy(remote_tool, prep_ok)
+    assert dec_remote_ok.action == "allow"
+    res_remote = await execute_tool_call(remote_tool, prep_ok)
+    assert not res_remote.is_error
+    print("[remote-no-operation-allow]", res_remote.content[0].text)
 
 
 if __name__ == "__main__":
