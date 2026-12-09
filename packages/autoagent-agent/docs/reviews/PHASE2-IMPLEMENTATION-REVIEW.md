@@ -163,3 +163,18 @@ R1、R5、R6、R7 中的契约选择由负责人确认。其他明确缺陷可�
 上述是实现方报告的结果，不是本轮独立复跑证据。本轮重点发现的边界场景尚需加入针对性回归；修复后按 AGENTS.md 执行与改动相称的验证，并在报告记录实际结果。建议有条件时补充少量真实 API smoke test（普通生成、流式、工具、结构化输出、Embedding），不要求把真实凭证加入单元测试或仓库。
 
 **Phase 2 状态：实现已提交、审查发现待处理、未正式验收。** 保留当前架构及 Phase 1 契约，不进行无关重构。本审查记录不修改 DESIGN、DECISIONS、ROADMAP 或正式需求。
+
+## 6. 复核补充与负责人确认口径（2026-12-09）
+
+经复核并与负责人确认，本轮修复按以下精简口径执行，保持整体架构与 Phase 1 Models 不变，不引入参数黑名单、能力数据库、厂商 SDK 或额外校验依赖：
+
+1. **R1（Chat 多候选）**：当前为单 `LLMResponse` 契约。仅支持单候选（`index == 0`）；普通响应 `len(choices) > 1` 或流式出现 `choice.index != 0` / 多候选时直接抛 `ProviderUnsupportedError`，不静默丢弃、不混拼，也不禁止原生 Options 中的 `n`。
+2. **R2（非终态响应）**：Responses 收到 `queued`/`in_progress`/`cancelled` 或缺失 `status`、Chat 非流式缺失 `finish_reason` 时，直接抛 `ProviderProtocolError` / `ProviderUnsupportedError`，不伪装为 `finish_reason="other"`；正常 `completed`/`incomplete`（含拒答、截断、工具调用）保持既有终态语义。
+3. **R3（`reasoning.enabled`）**：显式传入协议无法表达的 `enabled` 语义（如 `enabled=False`，或无对应协议字段可表达的组合）时明确抛 `ProviderUnsupportedError`，不静默忽略。
+4. **R4（音频 MIME 与流式 Base64）**：按实际发送的音频格式（含 `provider_options` 覆盖后的最终配置）确定 `mime_type`；流式多段独立 Base64 音频块按字节正确拼接后再编码，避免含 padding 片段直接字符串拼接导致损坏。
+5. **R5（匿名连接 `provider_id=None`）**：普通调用继续允许 `provider_id=None`；当请求包含连接专属的 `ProviderSource` 或需要同连接校验的 `LLMNativeData` 而当前 Provider 为匿名时，直接抛 `ProviderUnsupportedError` 提示显式配置 `provider_id`。
+6. **R6（OpenAI `strict=True` Schema 兼容）**：在 OpenAI Adapter 中增加轻量纯函数 helper，仅在 `strict=True` 时对发送副本中的 `type == "object"` 节点补全 `additionalProperties: false`（不修改原始 Request/Schema 对象，不引入 `jsonschema`，不对 `provider_options` 原生覆盖做额外加工）。
+7. **R7（未知内容保留与 Chat 连续 assistant 分组）**：Responses `message.content` 遇到未知内容块时不静默丢弃（通过 `LLMProviderItem` / 原生数据保留或明确报不支持）；Chat 输入遇到连续独立的 `LLMMessage(role="assistant")` 时先 flush 前一条消息，不强行拼接为单条消息（仅将同一轮的 `LLMReasoning` + `LLMMessage(assistant)` + `LLMToolCall` 合并）。
+8. **R8（Header 大小写与凭证脱敏）**：改用 `httpx.Headers` 做大小写不敏感合并，防止重复认证 Header；脱敏覆盖 `api_key`、连接认证 Header 及 `base_url` 中可能包含的凭证。
+9. **R9（Chat 流式/非流式一致性）**：流式补齐 `tool_calls` 的 `index`/`call_id`/`name` 校验（畸形字段抛 `ProviderProtocolError`）及 `annotations` 保留，并结合 R1/R4/R7 适当复用共享解码逻辑。
+10. **Timeout 保持不变**：`HTTPLLMProvider` / `HTTPEmbeddingProvider` 默认 `timeout=None`（关闭底层默认超时）是有意设计，总超时与重试交由上层 `autoagent-core` 的 `TimeoutPolicy` / `RetryPolicy` 统一治理，本次不改动默认超时行为。
