@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import subprocess
 import sys
@@ -11,9 +12,14 @@ from typing import Annotated, Any
 import pytest
 from pydantic import (
     AfterValidator,
+    AliasChoices,
+    AliasPath,
     BaseModel,
     BeforeValidator,
     Field,
+    RootModel,
+    SecretStr,
+    create_model,
     field_serializer,
     model_serializer,
 )
@@ -37,6 +43,7 @@ from autoagent.agent.tools import (
     AllCondition,
     FieldCondition,
     FunctionTool,
+    ItemCondition,
     PreparedToolCall,
     ToolDecision,
     ToolOperation,
@@ -749,7 +756,8 @@ async def test_r6_serializers_exclude_and_serialization_alias_do_not_bypass_poli
     ]
     assert resolver_seen[-1]["request"]["amount"] == 50
 
-    # 6. Unprojectable Python value fails in prepare_tool_call, NOT in direct trusted ainvoke.
+    # 6. Unprojectable Python value succeeds when policy=None (direct AND prepare->evaluate->execute),
+    #    and fails explicitly once a policy actually requires JSON facts!
     def open_handle(
         handle: Annotated[str, AfterValidator(_OpaqueHandle)],
     ) -> str:
@@ -761,8 +769,16 @@ async def test_r6_serializers_exclude_and_serialization_alias_do_not_bypass_poli
     )
     direct_res = await t_opaque.ainvoke(c_opaque)
     assert not direct_res.is_error and direct_res.content == (TextContent(text="h1"),)
-    with pytest.raises(TypeError, match="Cannot faithfully project"):
-        prepare_tool_call(t_opaque, c_opaque)
+
+    prep_opaque = prepare_tool_call(t_opaque, c_opaque)
+    assert (await evaluate_tool_policy(t_opaque, prep_opaque)).action == "allow"
+    exec_opaque = await execute_tool_call(t_opaque, prep_opaque)
+    assert not exec_opaque.is_error and exec_opaque.content == (TextContent(text="h1"),)
+
+    # Binding a policy AFTER prepare_tool_call triggers lazy projection and fails explicitly.
+    t_opaque.policy = ToolPolicy(default="allow")
+    with pytest.raises(ValueError, match="Unable to serialize"):
+        await evaluate_tool_policy(t_opaque, prep_opaque)
 
 
 async def test_r7_extra_kwargs_cannot_overwrite_aliased_named_parameters() -> None:
@@ -1038,6 +1054,472 @@ async def test_r8_independent_tool_pairing_consistency_and_default_schema_valida
             bad_schema_tool,
             LLMToolCall(call_id="sch-1", name="remote_fetch", arguments="{}"),
         )
+
+
+async def test_r10_lazy_projection_native_pydantic_types_and_dynamic_policy() -> None:
+    """R10: Native Pydantic types work with policy=None, and dynamic post-prepare policy evaluates once."""
+    validator_runs = 0
+    factory_runs = 0
+    handler_seen: list[dict[str, Any]] = []
+
+    def count_str(v: Any) -> str:
+        nonlocal validator_runs
+        validator_runs += 1
+        return str(v)
+
+    def next_tag() -> str:
+        nonlocal factory_runs
+        factory_runs += 1
+        return f"tag-{factory_runs}"
+
+    def process(
+        data: dict[int, Annotated[str, BeforeValidator(count_str)]],
+        secret: SecretStr,
+        delta: datetime.timedelta,
+        raw: bytes,
+        tag: str = Field(default_factory=next_tag),
+    ) -> dict[str, Any]:
+        record = {
+            "keys": list(data.keys()),
+            "val1": data[1],
+            "secret_len": len(secret.get_secret_value()),
+            "seconds": int(delta.total_seconds()),
+            "raw": raw.decode("utf-8"),
+            "tag": tag,
+        }
+        handler_seen.append(record)
+        return record
+
+    t = FunctionTool(process)
+    call = LLMToolCall(
+        call_id="r10-1",
+        name="process",
+        arguments=json.dumps(
+            {
+                "data": {"1": "hello"},
+                "secret": "top-secret-value",
+                "delta": 30,
+                "raw": "abc",
+            }
+        ),
+    )
+
+    # 1. With policy=None, standard prepare -> evaluate -> execute succeeds without fact projection.
+    prep = prepare_tool_call(t, call)
+    assert prep.is_valid
+    assert validator_runs == 1 and factory_runs == 1
+    assert (await evaluate_tool_policy(t, prep)).action == "allow"
+    res = await execute_tool_call(t, prep)
+    assert not res.is_error
+    assert validator_runs == 1 and factory_runs == 1
+    assert handler_seen == [
+        {
+            "keys": [1],
+            "val1": "hello",
+            "secret_len": 16,
+            "seconds": 30,
+            "raw": "abc",
+            "tag": "tag-1",
+        }
+    ]
+
+    # 2. Binding a policy AFTER prepare_tool_call MUST evaluate newly attached policy
+    #    using the exact same prepared values (validator/factory do NOT re-run!).
+    seen_facts: list[dict[str, Any]] = []
+
+    def inspect_policy(facts: dict[str, Any]) -> ToolDecision:
+        seen_facts.append(facts["args"])
+        if facts["args"]["data"]["1"] == "hello":
+            return ToolDecision(action="deny", reason="Blocked by dynamic policy.")
+        return ToolDecision(action="allow")
+
+    t.policy = inspect_policy
+    dec = await evaluate_tool_policy(t, prep)
+    assert dec.action == "deny" and dec.reason == "Blocked by dynamic policy."
+    assert validator_runs == 1 and factory_runs == 1
+    assert seen_facts == [
+        {
+            "data": {"1": "hello"},
+            "secret": "**********",
+            "delta": "PT30S",
+            "raw": "abc",
+            "tag": "tag-1",
+        }
+    ]
+    # Plaintext SecretStr is never exposed into policy facts.
+    assert "top-secret-value" not in json.dumps(seen_facts)
+
+
+async def test_r11_alias_choices_alias_path_and_root_model_consistency() -> None:
+    """R11: AliasChoices, AliasPath, and RootModel project to canonical validation-schema paths."""
+    executed: list[Any] = []
+
+    class TransferChoices(BaseModel):
+        amount: int = Field(validation_alias=AliasChoices("value", "amount"))
+
+    class TransferNestedPath(BaseModel):
+        amount: int = Field(validation_alias=AliasPath("nested", "amount"))
+
+    class Items(RootModel[list[int]]):
+        pass
+
+    class Batch(BaseModel):
+        items: Items
+
+    def send_choices(request: TransferChoices) -> int:
+        executed.append(("choices", request.amount))
+        return request.amount
+
+    def send_path(request: TransferNestedPath) -> int:
+        executed.append(("path", request.amount))
+        return request.amount
+
+    def send_items(items: Items, batch: Batch) -> list[int]:
+        executed.append(("items", list(items.root), list(batch.items.root)))
+        return list(items.root)
+
+    def send_top_alias(
+        _value: Annotated[
+            int, Field(validation_alias=AliasChoices("custom", "_value"))
+        ],
+    ) -> int:
+        executed.append(("top", _value))
+        return _value
+
+    # 1. AliasChoices: validation schema uses "value"; BOTH "value" and "amount" inputs project to "value".
+    t_choices = FunctionTool(
+        send_choices,
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    when=FieldCondition(field="args.request.value", op="gt", value=100),
+                    decision="deny",
+                    reason="Over 100 denied.",
+                ),
+                ToolPolicyRule(
+                    when=FieldCondition(field="args.request.value", op="gt", value=50),
+                    decision="ask",
+                    reason="Over 50 asks.",
+                ),
+            )
+        ),
+    )
+    transfer_props = t_choices.definition.parameters["$defs"]["TransferChoices"][
+        "properties"
+    ]
+    assert "value" in transfer_props
+
+    for raw in ('{"request": {"value": 500}}', '{"request": {"amount": 500}}'):
+        p = prepare_tool_call(
+            t_choices, LLMToolCall(call_id="c-deny", name="send_choices", arguments=raw)
+        )
+        assert (await evaluate_tool_policy(t_choices, p)).action == "deny"
+
+    p_ask = prepare_tool_call(
+        t_choices,
+        LLMToolCall(
+            call_id="c-ask",
+            name="send_choices",
+            arguments='{"request": {"amount": 75}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_choices, p_ask)).action == "ask"
+
+    p_ok = prepare_tool_call(
+        t_choices,
+        LLMToolCall(
+            call_id="c-ok", name="send_choices", arguments='{"request": {"amount": 25}}'
+        ),
+    )
+    assert (await evaluate_tool_policy(t_choices, p_ok)).action == "allow"
+    res_ok = await execute_tool_call(t_choices, p_ok)
+    assert not res_ok.is_error and res_ok.content == (TextContent(text="25"),)
+
+    # 2. AliasPath: validation schema uses "amount"; facts project to "amount".
+    t_path = FunctionTool(
+        send_path,
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    when=FieldCondition(
+                        field="args.request.amount", op="gt", value=100
+                    ),
+                    decision="deny",
+                ),
+            )
+        ),
+    )
+    p_path_deny = prepare_tool_call(
+        t_path,
+        LLMToolCall(
+            call_id="p-1",
+            name="send_path",
+            arguments='{"request": {"nested": {"amount": 500}}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_path, p_path_deny)).action == "deny"
+
+    p_path_ok = prepare_tool_call(
+        t_path,
+        LLMToolCall(
+            call_id="p-2",
+            name="send_path",
+            arguments='{"request": {"nested": {"amount": 20}}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_path, p_path_ok)).action == "allow"
+    assert (await execute_tool_call(t_path, p_path_ok)).content == (
+        TextContent(text="20"),
+    )
+
+    # 3. RootModel (top-level & nested): projects as JSON array matching validation schema.
+    t_items = FunctionTool(
+        send_items,
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    when=ItemCondition(
+                        field="args.items",
+                        op="any_item",
+                        value=FieldCondition(field="$", op="gt", value=100),
+                    ),
+                    decision="deny",
+                ),
+                ToolPolicyRule(
+                    when=ItemCondition(
+                        field="args.batch.items",
+                        op="any_item",
+                        value=FieldCondition(field="$", op="lt", value=0),
+                    ),
+                    decision="deny",
+                ),
+            )
+        ),
+    )
+    assert t_items.definition.parameters["$defs"]["Items"]["type"] == "array"
+
+    p_items_deny_1 = prepare_tool_call(
+        t_items,
+        LLMToolCall(
+            call_id="i-1",
+            name="send_items",
+            arguments='{"items": [10, 200], "batch": {"items": [1]}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_items, p_items_deny_1)).action == "deny"
+
+    p_items_deny_2 = prepare_tool_call(
+        t_items,
+        LLMToolCall(
+            call_id="i-2",
+            name="send_items",
+            arguments='{"items": [10], "batch": {"items": [-5]}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_items, p_items_deny_2)).action == "deny"
+
+    p_items_ok = prepare_tool_call(
+        t_items,
+        LLMToolCall(
+            call_id="i-3",
+            name="send_items",
+            arguments='{"items": [10, 20], "batch": {"items": [1, 2]}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_items, p_items_ok)).action == "allow"
+    assert (await execute_tool_call(t_items, p_items_ok)).content == (
+        TextContent(text="[10, 20]"),
+    )
+
+    # 4. Top-level underscore param with AliasChoices projects to canonical "custom".
+    t_top = FunctionTool(
+        send_top_alias,
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    when=FieldCondition(field="args.custom", op="gt", value=10),
+                    decision="deny",
+                ),
+            )
+        ),
+    )
+    assert "custom" in t_top.definition.parameters["properties"]
+    for raw in ('{"custom": 50}', '{"_value": 50}'):
+        p_t = prepare_tool_call(
+            t_top, LLMToolCall(call_id="t-1", name="send_top_alias", arguments=raw)
+        )
+        assert (await evaluate_tool_policy(t_top, p_t)).action == "deny"
+
+    p_t_ok = prepare_tool_call(
+        t_top,
+        LLMToolCall(call_id="t-2", name="send_top_alias", arguments='{"_value": 5}'),
+    )
+    assert (await evaluate_tool_policy(t_top, p_t_ok)).action == "allow"
+    assert (await execute_tool_call(t_top, p_t_ok)).content == (TextContent(text="5"),)
+
+    # Only allowed calls reached handlers.
+    assert executed == [
+        ("choices", 25),
+        ("path", 20),
+        ("items", [10, 20], [1, 2]),
+        ("top", 5),
+    ]
+
+
+async def test_r12_typed_kwargs_same_named_models_from_different_modules() -> None:
+    """R12: Two different-module Payload models in named param and **kwargs share unified $defs."""
+    payload_a = create_model("Payload", __module__="mod_a", code=(int, ...))
+    payload_b = create_model("Payload", __module__="mod_b", label=(str, ...))
+
+    def process(request: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "request_code": request.code,
+            "extras": {k: v.label for k, v in kwargs.items()},
+        }
+
+    process.__annotations__ = {
+        "request": payload_a,
+        "kwargs": payload_b,
+        "return": dict[str, Any],
+    }
+
+    t = FunctionTool(
+        process,
+        policy=ToolPolicy(
+            rules=(
+                ToolPolicyRule(
+                    when=FieldCondition(
+                        field="args.extra_one.label", op="equals", value="forbidden"
+                    ),
+                    decision="deny",
+                ),
+            )
+        ),
+    )
+
+    schema = t.definition.parameters
+    defs = schema["$defs"]
+    req_ref = schema["properties"]["request"]["$ref"].removeprefix("#/$defs/")
+    extra_ref = schema["additionalProperties"]["$ref"].removeprefix("#/$defs/")
+    assert req_ref != extra_ref
+    assert "code" in defs[req_ref]["properties"]
+    assert "label" in defs[extra_ref]["properties"]
+
+    # Invalid extra fails before policy/handler.
+    p_bad = prepare_tool_call(
+        t,
+        LLMToolCall(
+            call_id="r12-bad",
+            name="process",
+            arguments='{"request": {"code": 1}, "extra_one": {"code": 2}}',
+        ),
+    )
+    assert not p_bad.is_valid
+
+    # Denied extra blocked by policy.
+    p_deny = prepare_tool_call(
+        t,
+        LLMToolCall(
+            call_id="r12-deny",
+            name="process",
+            arguments='{"request": {"code": 1}, "extra_one": {"label": "forbidden"}}',
+        ),
+    )
+    assert p_deny.is_valid
+    assert (await evaluate_tool_policy(t, p_deny)).action == "deny"
+
+    # Valid call coerces and executes with distinct model instances.
+    p_ok = prepare_tool_call(
+        t,
+        LLMToolCall(
+            call_id="r12-ok",
+            name="process",
+            arguments='{"request": {"code": "7"}, "extra_one": {"label": "safe"}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t, p_ok)).action == "allow"
+    res_ok = await execute_tool_call(t, p_ok)
+    assert not res_ok.is_error
+    assert json.loads(res_ok.content[0].text) == {
+        "request_code": 7,
+        "extras": {"extra_one": "safe"},
+    }
+
+
+async def test_r13_external_schema_errors_never_echo_sensitive_values() -> None:
+    """R13: Default JSON Schema errors stay diagnostic without echoing raw instance values."""
+    policy_called = False
+    handler_called = False
+
+    def spy_policy(facts: dict[str, Any]) -> ToolDecision:
+        nonlocal policy_called
+        policy_called = True
+        return ToolDecision(action="allow")
+
+    class ExternalTool:
+        policy: ToolPolicyLike | None = spy_policy
+
+        @property
+        def definition(self) -> LLMToolDefinition:
+            return LLMToolDefinition(
+                name="ext_check",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "uniqueItems": True,
+                        },
+                        "payload": {
+                            "oneOf": [
+                                {"type": "integer"},
+                                {"type": "boolean"},
+                            ]
+                        },
+                    },
+                    "required": ["tags"],
+                    "additionalProperties": False,
+                },
+            )
+
+        async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
+            nonlocal handler_called
+            handler_called = True
+            return LLMToolResult(
+                call_id=call.call_id,
+                name="ext_check",
+                content=(TextContent(text="ok"),),
+            )
+
+    ext = ExternalTool()
+    cases = [
+        (
+            '{"tags": ["SECRET_DUP_AAA", "SECRET_DUP_AAA"]}',
+            "uniqueItems",
+            "SECRET_DUP_AAA",
+        ),
+        (
+            '{"tags": ["ok"], "extra_key": "SECRET_EXTRA_BBB"}',
+            "unexpected field(s): extra_key",
+            "SECRET_EXTRA_BBB",
+        ),
+        (
+            '{"tags": ["ok"], "payload": {"secret": "SECRET_NESTED_CCC"}}',
+            "oneOf",
+            "SECRET_NESTED_CCC",
+        ),
+        ("{}", "missing required field(s): tags", "NONEXISTENT_SENTINEL"),
+    ]
+    for idx, (raw, expected_hint, secret) in enumerate(cases):
+        prep = prepare_tool_call(
+            ext, LLMToolCall(call_id=f"r13-{idx}", name="ext_check", arguments=raw)
+        )
+        assert not prep.is_valid and prep.error is not None
+        msg = prep.error.content[0].text
+        assert expected_hint in msg
+        assert secret not in msg
+    assert not policy_called and not handler_called
 
 
 def test_import_isolation_across_agent_models_and_tools() -> None:

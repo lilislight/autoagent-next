@@ -1,35 +1,32 @@
-"""Internal JSON normalization, fact projection, and JSON Schema validation helpers."""
+"""Internal JSON parsing, faithful policy-fact projection, and JSON Schema helpers."""
 
 from __future__ import annotations
 
 import dataclasses
-import datetime
-import decimal
-import enum
-import ipaddress
 import json
 import math
-import pathlib
-import uuid
 from collections.abc import Mapping
 from typing import Any
 
 import pydantic_core
-from pydantic import BaseModel, JsonValue
+from pydantic import AliasChoices, AliasPath, BaseModel, JsonValue, RootModel
 from pydantic.fields import FieldInfo
 
-_LEAF_STRING_TYPES = (
-    pathlib.PurePath,
-    uuid.UUID,
-    decimal.Decimal,
-    ipaddress.IPv4Address,
-    ipaddress.IPv6Address,
-    ipaddress.IPv4Interface,
-    ipaddress.IPv6Interface,
-    ipaddress.IPv4Network,
-    ipaddress.IPv6Network,
+_SCALAR_CONSTRAINTS = frozenset(
+    {
+        "type",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "minLength",
+        "maxLength",
+        "minItems",
+        "maxItems",
+        "multipleOf",
+        "format",
+    }
 )
-_LEAF_ISOFORMAT_TYPES = (datetime.datetime, datetime.date, datetime.time)
 
 
 def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -42,27 +39,31 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def reject_non_finite(token: str) -> Any:
+    """Reject NaN/Infinity constants directly during json.loads."""
+    raise ValueError(f"JSON numbers must be finite, got {token!r}.")
+
+
 def check_finite_json(value: Any) -> None:
-    """Reject NaN and Infinity anywhere inside a parsed JSON structure."""
+    """Reject NaN, Infinity, or non-string object keys inside JSON structures."""
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("JSON numbers must be finite.")
-        return
-    if isinstance(value, Mapping):
+    elif isinstance(value, Mapping):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError("JSON object keys must be strings.")
             check_finite_json(item)
-        return
-    if isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             check_finite_json(item)
 
 
 def parse_json_object(raw: str) -> dict[str, JsonValue]:
     """Parse a JSON string into a finite dict, rejecting duplicate keys and non-objects."""
-    decoded = json.loads(raw, object_pairs_hook=unique_json_object)
-    check_finite_json(decoded)
+    decoded = json.loads(
+        raw, object_pairs_hook=unique_json_object, parse_constant=reject_non_finite
+    )
     if not isinstance(decoded, dict):
         raise TypeError("Tool arguments must be a JSON object.")
     return decoded
@@ -77,12 +78,12 @@ def clone_json_value(value: Any) -> Any:
             raise ValueError("JSON numbers must be finite.")
         return value
     if isinstance(value, Mapping):
-        result: dict[str, Any] = {}
+        out: dict[str, Any] = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError("JSON object keys must be strings.")
-            result[key] = clone_json_value(item)
-        return result
+            out[key] = clone_json_value(item)
+        return out
     if isinstance(value, (list, tuple)):
         return [clone_json_value(item) for item in value]
     raise TypeError(f"Expected JSON-compatible value, got {type(value).__name__}.")
@@ -96,108 +97,116 @@ def clone_json_mapping(mapping: Mapping[str, Any]) -> dict[str, JsonValue]:
 
 
 def input_field_key(field_name: str, field_info: FieldInfo) -> str:
-    """Return the canonical input key for a Pydantic field, ignoring serialization_alias."""
-    if isinstance(field_info.validation_alias, str):
-        return field_info.validation_alias
-    if isinstance(field_info.alias, str):
-        return field_info.alias
-    return field_name
+    """Return the canonical validation-schema key for a Pydantic field."""
+    alias = field_info.validation_alias
+    if isinstance(alias, str):
+        return alias
+    if isinstance(alias, AliasChoices):
+        for choice in alias.choices:
+            if isinstance(choice, str):
+                return choice
+            if (
+                isinstance(choice, AliasPath)
+                and len(choice.path) == 1
+                and isinstance(choice.path[0], str)
+            ):
+                return choice.path[0]
+        return field_name
+    if isinstance(alias, AliasPath):
+        return field_name
+    return field_info.alias if isinstance(field_info.alias, str) else field_name
 
 
 def project_policy_fact(value: Any) -> Any:
-    """Project a validated Python value into faithful JSON facts for policy evaluation.
-
-    Reads real model/dataclass field values directly instead of calling Pydantic
-    output serializers, so display serializers, serialization_alias, and
-    Field(exclude=True) cannot alter or hide security-relevant values.
-    """
+    """Project validated Python values into faithful JSON facts without display serializers."""
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("Policy fact numbers must be finite.")
         return value
-    if isinstance(value, enum.Enum):
-        return project_policy_fact(value.value)
+    if isinstance(value, RootModel):
+        return project_policy_fact(value.root)
     if isinstance(value, BaseModel):
-        result: dict[str, Any] = {}
+        out: dict[str, Any] = {}
         for field_name, field_info in type(value).model_fields.items():
             key = input_field_key(field_name, field_info)
-            if key in result:
+            if key in out:
                 raise ValueError(
-                    f"Duplicate projected policy fact key {key!r} on "
-                    f"{type(value).__name__}."
+                    f"Duplicate policy fact key {key!r} on {type(value).__name__}."
                 )
-            result[key] = project_policy_fact(getattr(value, field_name))
-        if value.model_extra:
-            for extra_key, extra_val in value.model_extra.items():
-                if not isinstance(extra_key, str):
-                    raise TypeError("Policy fact object keys must be strings.")
-                if extra_key in result:
-                    raise ValueError(
-                        f"Extra key {extra_key!r} conflicts with field on "
-                        f"{type(value).__name__}."
-                    )
-                result[extra_key] = project_policy_fact(extra_val)
-        return result
+            out[key] = project_policy_fact(getattr(value, field_name))
+        for extra_key, extra_val in (value.model_extra or {}).items():
+            if not isinstance(extra_key, str):
+                raise TypeError("Policy fact object keys must be strings.")
+            if extra_key in out:
+                raise ValueError(
+                    f"Extra key {extra_key!r} conflicts with field on {type(value).__name__}."
+                )
+            out[extra_key] = project_policy_fact(extra_val)
+        return out
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {
-            field.name: project_policy_fact(getattr(value, field.name))
-            for field in dataclasses.fields(value)
+            f.name: project_policy_fact(getattr(value, f.name))
+            for f in dataclasses.fields(value)
         }
     if isinstance(value, Mapping):
-        projected: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError("Policy fact object keys must be strings.")
-            projected[key] = project_policy_fact(item)
-        return projected
+        mapped: dict[str, Any] = {}
+        for raw_key, item in value.items():
+            key = (
+                raw_key
+                if isinstance(raw_key, str)
+                else str(raw_key)
+                if isinstance(raw_key, (bool, int, float))
+                else str(pydantic_core.to_jsonable_python(raw_key))
+            )
+            if key in mapped:
+                raise ValueError(f"Duplicate JSON object key after projection: {key!r}")
+            mapped[key] = project_policy_fact(item)
+        return mapped
     if isinstance(value, (list, tuple, set, frozenset)):
         return [project_policy_fact(item) for item in value]
-    if isinstance(value, _LEAF_ISOFORMAT_TYPES):
-        return value.isoformat()
-    if isinstance(value, _LEAF_STRING_TYPES):
-        return str(value)
-    raise TypeError(
-        f"Cannot faithfully project value of type {type(value).__name__} "
-        "into JSON policy facts."
-    )
+    leaf = pydantic_core.to_jsonable_python(value)
+    check_finite_json(leaf)
+    return leaf
 
 
 def encode_json_text(value: Any) -> str:
     """Convert an ordinary Python/Pydantic value to strict finite JSON text."""
-    jsonable = pydantic_core.to_jsonable_python(value)
-    return json.dumps(jsonable, ensure_ascii=False, allow_nan=False)
+    return json.dumps(
+        pydantic_core.to_jsonable_python(value), ensure_ascii=False, allow_nan=False
+    )
 
 
 def _format_jsonschema_error(error: Any) -> str:
+    """Format a jsonschema ValidationError safely without echoing raw instance values."""
     loc = ".".join(str(part) for part in error.absolute_path) or "arguments"
     validator = getattr(error, "validator", None)
-    validator_value = getattr(error, "validator_value", None)
-    if validator == "type":
-        return f"{loc}: expected type {validator_value!r}"
-    if validator == "enum":
-        return f"{loc}: value is not one of the allowed choices"
-    if validator == "const":
-        return f"{loc}: value does not match required constant"
-    if validator == "pattern":
-        return f"{loc}: string does not match pattern"
-    if validator == "format":
-        return f"{loc}: string does not match format {validator_value!r}"
-    return f"{loc}: {error.message}"
+    expected = getattr(error, "validator_value", None)
+    if (
+        validator == "required"
+        and isinstance(expected, list)
+        and isinstance(error.instance, Mapping)
+    ):
+        missing = [
+            k for k in expected if isinstance(k, str) and k not in error.instance
+        ]
+        if missing:
+            return f"{loc}: missing required field(s): {', '.join(missing)}"
+    if validator == "additionalProperties" and isinstance(error.instance, Mapping):
+        allowed = set(error.schema.get("properties", ()))
+        extras = sorted(str(k) for k in error.instance if k not in allowed)
+        if extras:
+            return f"{loc}: unexpected field(s): {', '.join(extras)}"
+    if validator in _SCALAR_CONSTRAINTS:
+        return f"{loc}: violates {validator} constraint ({expected!r})"
+    return f"{loc}: violates {validator} constraint" if validator else f"{loc}: invalid"
 
 
 def validate_against_json_schema(
-    instance: dict[str, Any],
-    schema: Mapping[str, Any],
-    *,
-    tool_name: str,
+    instance: dict[str, Any], schema: Mapping[str, Any], *, tool_name: str
 ) -> str | None:
-    """Validate parsed JSON arguments against a tool's JSON Schema without remote refs.
-
-    Returns a readable error string when arguments violate the schema, or None
-    when valid. Invalid schemas or remote/unresolvable $ref errors raise ValueError.
-    """
+    """Validate parsed JSON arguments against a tool's JSON Schema without remote refs."""
     from jsonschema.exceptions import SchemaError
     from jsonschema.validators import validator_for
     from referencing import Registry
@@ -229,6 +238,8 @@ def validate_against_json_schema(
             f"remote schema: {exc}"
         ) from exc
 
-    if not errors:
-        return None
-    return "; ".join(_format_jsonschema_error(err) for err in errors[:8])
+    return (
+        "; ".join(_format_jsonschema_error(err) for err in errors[:8])
+        if errors
+        else None
+    )

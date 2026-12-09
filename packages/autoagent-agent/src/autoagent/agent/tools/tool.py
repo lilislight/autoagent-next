@@ -6,7 +6,7 @@ import copy
 import functools
 import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import (
     Annotated,
     Any,
@@ -23,7 +23,6 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
-    TypeAdapter,
     ValidationError,
     create_model,
 )
@@ -45,7 +44,6 @@ from autoagent.agent.tools._json import (
     clone_json_mapping,
     clone_json_value,
     encode_json_text,
-    input_field_key,
     parse_json_object,
     project_policy_fact,
     validate_against_json_schema,
@@ -93,46 +91,68 @@ class Tool(Protocol):
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult: ...
 
 
-@dataclass(frozen=True, slots=True)
 class PreparedToolCall:
-    """Single-preparation result reused across policy evaluation and execution.
+    """Single-preparation result reused across policy evaluation and execution."""
 
-    Holds either a model-facing argument error (`error is not None`) or the
-    validated JSON-compatible `arguments` facts together with opaque execution
-    state bound to the specific Tool instance.
-    """
+    __slots__ = (
+        "_arguments",
+        "_custom_prepare",
+        "_payload",
+        "_project",
+        "_tool",
+        "call",
+        "error",
+        "tool_name",
+    )
 
-    call: LLMToolCall
-    tool_name: str
-    arguments: dict[str, JsonValue] | None = None
-    error: LLMToolResult | None = None
-    _tool: Any = field(default=None, repr=False, compare=False)
-    _payload: Any = field(default=None, repr=False, compare=False)
-    _custom_prepare: bool = field(default=False, repr=False, compare=False)
+    def __init__(
+        self,
+        call: LLMToolCall,
+        tool_name: str,
+        arguments: dict[str, JsonValue] | None = None,
+        error: LLMToolResult | None = None,
+        *,
+        _tool: Any = None,
+        _payload: Any = None,
+        _custom_prepare: bool = False,
+        _project: Callable[[], dict[str, JsonValue]] | None = None,
+    ) -> None:
+        self.call = call
+        self.tool_name = tool_name
+        self.error = error
+        self._arguments = arguments
+        self._tool = _tool
+        self._payload = _payload
+        self._custom_prepare = _custom_prepare
+        self._project = _project
 
     @property
     def is_valid(self) -> bool:
-        """Return True when argument preparation succeeded without error."""
         return self.error is None
 
+    @property
+    def arguments(self) -> dict[str, JsonValue] | None:
+        """Return JSON-compatible policy arguments, projecting lazily on first access."""
+        if self.error is not None:
+            return None
+        if self._arguments is None and self._project is not None:
+            self._arguments = self._project()
+        return self._arguments
 
-def _validate_policy(policy: ToolPolicyLike | None) -> ToolPolicyLike | None:
-    if policy is not None and not callable(policy):
-        raise TypeError("Tool policy must be a ToolPolicy, callable, or None.")
-    return policy
+    def __repr__(self) -> str:
+        return (
+            f"PreparedToolCall(call={self.call!r}, tool_name={self.tool_name!r}, "
+            f"is_valid={self.is_valid!r})"
+        )
 
 
-def _validate_operation_resolver(
-    resolver: ToolOperationResolver | None,
-) -> ToolOperationResolver | None:
-    if resolver is not None and not callable(resolver):
-        raise TypeError("operation_resolver must be callable or None.")
-    return resolver
+def _check_callable_or_none(value: Any, label: str) -> Any:
+    if value is not None and not callable(value):
+        raise TypeError(f"{label} must be callable or None.")
+    return value
 
 
-def _validate_operation_schema(
-    schema: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
+def _clone_optional_schema(schema: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if schema is None:
         return None
     if not isinstance(schema, Mapping):
@@ -140,28 +160,11 @@ def _validate_operation_schema(
     return clone_json_mapping(schema)
 
 
-def _argument_error_result(
-    call: LLMToolCall, tool_name: str, message: str
-) -> LLMToolResult:
+def _error_result(call: LLMToolCall, tool_name: str, text: str) -> LLMToolResult:
     return LLMToolResult(
         call_id=call.call_id,
         name=tool_name,
-        content=(TextContent(text=f"Invalid tool arguments: {message}"),),
-        is_error=True,
-    )
-
-
-def _execution_error_result(
-    call: LLMToolCall, tool_name: str, exc: Exception
-) -> LLMToolResult:
-    detail = str(exc).strip()
-    suffix = f": {detail}" if detail else ""
-    return LLMToolResult(
-        call_id=call.call_id,
-        name=tool_name,
-        content=(
-            TextContent(text=f"Tool execution failed ({type(exc).__name__}){suffix}"),
-        ),
+        content=(TextContent(text=text),),
         is_error=True,
     )
 
@@ -170,15 +173,13 @@ def _format_validation_error(error: ValidationError) -> str:
     details = error.errors(
         include_url=False, include_input=False, include_context=False
     )
-    parts: list[str] = []
-    for item in details:
-        loc = ".".join(str(part) for part in item["loc"]) or "arguments"
-        parts.append(f"{loc}: {item['msg']}")
-    return "; ".join(parts)
+    return "; ".join(
+        f"{'.'.join(str(p) for p in item['loc']) or 'arguments'}: {item['msg']}"
+        for item in details
+    )
 
 
 def _convert_return_value(value: Any) -> tuple[LLMContent, ...]:
-    """Convert a tool handler return value into LLMToolResult.content blocks."""
     if isinstance(value, str):
         return (TextContent(text=value),)
     if isinstance(value, _CONTENT_TYPES):
@@ -186,36 +187,33 @@ def _convert_return_value(value: Any) -> tuple[LLMContent, ...]:
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         if len(value) == 0:
             return (TextContent(text="[]"),)
-        has_content = any(isinstance(item, _CONTENT_TYPES) for item in value)
-        if has_content:
-            blocks: list[LLMContent] = []
-            for item in value:
-                if isinstance(item, _CONTENT_TYPES):
-                    blocks.append(item)
-                elif isinstance(item, str):
-                    blocks.append(TextContent(text=item))
-                else:
-                    blocks.append(TextContent(text=encode_json_text(item)))
-            return tuple(blocks)
+        if any(isinstance(item, _CONTENT_TYPES) for item in value):
+            return tuple(
+                item
+                if isinstance(item, _CONTENT_TYPES)
+                else TextContent(
+                    text=item if isinstance(item, str) else encode_json_text(item)
+                )
+                for item in value
+            )
     return (TextContent(text=encode_json_text(value)),)
 
 
 def _resolve_callable_source(handler: Callable[..., Any]) -> Callable[..., Any]:
     if isinstance(handler, functools.partial):
         return _resolve_callable_source(handler.func)
-    if inspect.isfunction(handler) or inspect.ismethod(handler):
-        return handler
-    return handler.__call__
+    return (
+        handler
+        if inspect.isfunction(handler) or inspect.ismethod(handler)
+        else handler.__call__
+    )
 
 
 def _resolve_param_type_hints(source: Callable[..., Any]) -> dict[str, Any]:
-    """Resolve parameter annotations only (ignoring return), supporting local types."""
-    raw_annotations = getattr(source, "__annotations__", None)
-    if not raw_annotations:
+    raw = getattr(source, "__annotations__", None)
+    if not raw:
         return {}
-    param_annotations = {
-        key: value for key, value in raw_annotations.items() if key != "return"
-    }
+    param_annotations = {k: v for k, v in raw.items() if k != "return"}
     if not param_annotations:
         return {}
 
@@ -259,40 +257,35 @@ def _check_supported_signature(handler: Callable[..., Any]) -> inspect.Signature
             "Tool handlers must return a single result; generators are unsupported."
         )
     signature = inspect.signature(handler)
-    for parameter in signature.parameters.values():
-        if parameter.kind in (
+    for param in signature.parameters.values():
+        if param.kind in (
             inspect.Parameter.POSITIONAL_ONLY,
             inspect.Parameter.VAR_POSITIONAL,
         ):
             raise TypeError(
-                f"Tool parameter {parameter.name!r} uses unsupported kind "
-                f"{parameter.kind.name}; only named parameters are supported."
+                f"Tool parameter {param.name!r} uses unsupported kind "
+                f"{param.kind.name}; only named parameters are supported."
             )
     return signature
 
 
 def _has_explicit_input_alias(annotation: Any) -> bool:
-    """Return True if Annotated metadata already declares an input alias."""
     current = annotation
     while get_origin(current) is Annotated:
         args = get_args(current)
-        for meta in args[1:]:
-            if isinstance(meta, FieldInfo) and (
-                meta.alias is not None or meta.validation_alias is not None
-            ):
-                return True
+        if any(
+            isinstance(m, FieldInfo)
+            and (m.alias is not None or m.validation_alias is not None)
+            for m in args[1:]
+        ):
+            return True
         current = args[0]
     return False
 
 
 def _build_input_model(
     handler: Callable[..., Any],
-) -> tuple[
-    type[BaseModel],
-    tuple[tuple[str, str], ...],
-    bool,
-    TypeAdapter[dict[str, Any]] | None,
-]:
+) -> tuple[type[BaseModel], tuple[tuple[str, str], ...]]:
     source = _resolve_callable_source(handler)
     signature = _check_supported_signature(handler)
     try:
@@ -304,59 +297,50 @@ def _build_input_model(
     bindings: list[tuple[str, str]] = []
     accepts_var_keyword = False
     var_keyword_annotation: Any = Any
-    taken_names = set(signature.parameters.keys()) | _RESERVED_MODEL_NAMES
-    internal_counter = 0
+    taken = set(signature.parameters) | _RESERVED_MODEL_NAMES
+    counter = 0
 
-    for parameter in signature.parameters.values():
-        if parameter.kind == inspect.Parameter.VAR_KEYWORD:
+    for param in signature.parameters.values():
+        ann = hints.get(param.name, param.annotation)
+        annotation = Any if ann is inspect.Parameter.empty else ann
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
             accepts_var_keyword = True
-            ann = hints.get(parameter.name, parameter.annotation)
-            var_keyword_annotation = Any if ann is inspect.Parameter.empty else ann
+            var_keyword_annotation = annotation
             continue
 
-        annotation = hints.get(parameter.name, parameter.annotation)
-        if annotation is inspect.Parameter.empty:
-            annotation = Any
-
         needs_internal = (
-            parameter.name.startswith("_") or parameter.name in _RESERVED_MODEL_NAMES
+            param.name.startswith("_") or param.name in _RESERVED_MODEL_NAMES
         )
         if needs_internal:
-            field_name = f"autoagent_arg_{internal_counter}"
-            while field_name in taken_names:
-                internal_counter += 1
-                field_name = f"autoagent_arg_{internal_counter}"
-            internal_counter += 1
-            taken_names.add(field_name)
+            while (field_name := f"autoagent_arg_{counter}") in taken:
+                counter += 1
+            counter += 1
+            taken.add(field_name)
         else:
-            field_name = parameter.name
+            field_name = param.name
 
-        has_annotated_alias = _has_explicit_input_alias(annotation)
-        if isinstance(parameter.default, FieldInfo):
-            field_info = copy.copy(parameter.default)
+        has_alias = _has_explicit_input_alias(annotation)
+        if isinstance(param.default, FieldInfo):
+            info = copy.copy(param.default)
             if (
                 needs_internal
-                and not has_annotated_alias
-                and field_info.alias is None
-                and field_info.validation_alias is None
+                and not has_alias
+                and info.alias is None
+                and info.validation_alias is None
             ):
-                field_info.alias = parameter.name
-            fields[field_name] = (annotation, field_info)
+                info.alias = param.name
+            fields[field_name] = (annotation, info)
         else:
-            default = (
-                ...
-                if parameter.default is inspect.Parameter.empty
-                else parameter.default
+            default = ... if param.default is inspect.Parameter.empty else param.default
+            fields[field_name] = (
+                (annotation, Field(default=default, alias=param.name))
+                if needs_internal and not has_alias
+                else (annotation, default)
             )
-            if needs_internal and not has_annotated_alias:
-                fields[field_name] = (
-                    annotation,
-                    Field(default=default, alias=parameter.name),
-                )
-            else:
-                fields[field_name] = (annotation, default)
+        bindings.append((field_name, param.name))
 
-        bindings.append((field_name, parameter.name))
+    if accepts_var_keyword and var_keyword_annotation is not Any:
+        fields["__pydantic_extra__"] = (dict[str, var_keyword_annotation], ...)
 
     model = create_model(
         "ToolArguments",
@@ -367,19 +351,29 @@ def _build_input_model(
         ),
         **fields,
     )
-    extra_adapter: TypeAdapter[dict[str, Any]] | None = None
-    if accepts_var_keyword and var_keyword_annotation is not Any:
-        extra_adapter = TypeAdapter(dict[str, var_keyword_annotation])
-    return model, tuple(bindings), accepts_var_keyword, extra_adapter
+    return model, tuple(bindings)
 
 
 def _default_callable_name(handler: Callable[..., Any]) -> str:
     if isinstance(handler, functools.partial):
         return _default_callable_name(handler.func)
     name = getattr(handler, "__name__", None)
-    if isinstance(name, str) and name:
-        return name
-    return type(handler).__name__
+    return name if isinstance(name, str) and name else type(handler).__name__
+
+
+def _pick(override: Any, config_val: Any, fallback: Any = None) -> Any:
+    return (
+        override
+        if override is not _UNSET
+        else (config_val if config_val is not None else fallback)
+    )
+
+
+def _assert_prepared_matches(
+    tool_obj: Tool, prepared: PreparedToolCall, tool_name: str
+) -> None:
+    if prepared._tool is not tool_obj or prepared.tool_name != tool_name:
+        raise ValueError("PreparedToolCall does not match the given Tool instance.")
 
 
 class FunctionTool:
@@ -399,64 +393,16 @@ class FunctionTool:
         if not callable(handler):
             raise TypeError("FunctionTool handler must be callable.")
 
-        config: _ToolDecoratorConfig | None = getattr(handler, _TOOL_CONFIG_ATTR, None)
-
-        resolved_name = (
-            name
-            if name is not _UNSET
-            else (
-                config.name
-                if config is not None and config.name is not None
-                else _default_callable_name(handler)
-            )
+        cfg: _ToolDecoratorConfig | None = getattr(handler, _TOOL_CONFIG_ATTR, None)
+        resolved_name = _pick(
+            name, cfg.name if cfg else None, _default_callable_name(handler)
         )
         if not isinstance(resolved_name, str) or not resolved_name.strip():
             raise ValueError("Tool name must be a non-empty string.")
 
-        resolved_description = (
-            description
-            if description is not _UNSET
-            else (
-                config.description
-                if config is not None and config.description is not None
-                else inspect.getdoc(handler)
-            )
-        )
-        resolved_strict = (
-            strict
-            if strict is not _UNSET
-            else (config.strict if config is not None else None)
-        )
-        resolved_policy = (
-            policy
-            if policy is not _UNSET
-            else (config.policy if config is not None else None)
-        )
-        resolved_resolver = (
-            operation_resolver
-            if operation_resolver is not _UNSET
-            else (config.operation_resolver if config is not None else None)
-        )
-        resolved_schema = (
-            operation_schema
-            if operation_schema is not _UNSET
-            else (config.operation_schema if config is not None else None)
-        )
-
-        input_model, bindings, accepts_var_keyword, extra_adapter = _build_input_model(
-            handler
-        )
+        input_model, bindings = _build_input_model(handler)
         try:
             parameters = input_model.model_json_schema(by_alias=True, mode="validation")
-            if extra_adapter is not None:
-                extra_schema = extra_adapter.json_schema(mode="validation")
-                if "additionalProperties" in extra_schema:
-                    parameters["additionalProperties"] = extra_schema[
-                        "additionalProperties"
-                    ]
-                extra_defs = extra_schema.get("$defs")
-                if isinstance(extra_defs, dict) and extra_defs:
-                    parameters.setdefault("$defs", {}).update(extra_defs)
             check_finite_json(parameters)
         except Exception as exc:
             raise TypeError(
@@ -467,118 +413,88 @@ class FunctionTool:
         self._input_model = input_model
         self._bindings = bindings
         self._named_params = frozenset(param_name for _, param_name in bindings)
-        self._fact_bindings = tuple(
-            (
-                input_field_key(param_name, input_model.model_fields[field_name]),
-                param_name,
-            )
-            for field_name, param_name in bindings
-        )
-        self._accepts_var_keyword = accepts_var_keyword
-        self._extra_adapter = extra_adapter
         self._definition = LLMToolDefinition(
             name=resolved_name,
-            description=resolved_description,
+            description=_pick(
+                description, cfg.description if cfg else None, inspect.getdoc(handler)
+            ),
             parameters=parameters,
-            strict=resolved_strict,
+            strict=_pick(strict, cfg.strict if cfg else None),
         )
-        self._policy = _validate_policy(resolved_policy)
-        self._operation_resolver = _validate_operation_resolver(resolved_resolver)
-        self._operation_schema = _validate_operation_schema(resolved_schema)
+        self._policy = _check_callable_or_none(
+            _pick(policy, cfg.policy if cfg else None), "Tool policy"
+        )
+        self._operation_resolver = _check_callable_or_none(
+            _pick(operation_resolver, cfg.operation_resolver if cfg else None),
+            "operation_resolver",
+        )
+        self._operation_schema = _clone_optional_schema(
+            _pick(operation_schema, cfg.operation_schema if cfg else None)
+        )
 
     @property
     def definition(self) -> LLMToolDefinition:
-        """Return a detached copy of the tool's LLM definition."""
         return self._definition.model_copy(deep=True)
 
     @property
     def policy(self) -> ToolPolicyLike | None:
-        """Current policy bound to this tool instance, or None."""
         return self._policy
 
     @policy.setter
     def policy(self, value: ToolPolicyLike | None) -> None:
-        self._policy = _validate_policy(value)
+        self._policy = _check_callable_or_none(value, "Tool policy")
 
     @property
     def operation_resolver(self) -> ToolOperationResolver | None:
-        """Optional operation resolver for permission evaluation."""
         return self._operation_resolver
 
     @property
     def operation_schema(self) -> dict[str, Any] | None:
-        """Optional JSON Schema describing operations for policy editors."""
-        if self._operation_schema is None:
-            return None
-        return copy.deepcopy(self._operation_schema)
+        return (
+            copy.deepcopy(self._operation_schema)
+            if self._operation_schema is not None
+            else None
+        )
 
     def _validate_call(
         self, call: LLMToolCall
-    ) -> tuple[dict[str, Any], dict[str, Any]] | LLMToolResult:
-        """Parse and validate call arguments once, returning (kwargs, extras) or error."""
+    ) -> tuple[BaseModel, dict[str, Any]] | LLMToolResult:
         if call.name != self._definition.name:
             raise ValueError(
-                f"Tool call name {call.name!r} does not match tool "
-                f"{self._definition.name!r}."
+                f"Tool call name {call.name!r} does not match tool {self._definition.name!r}."
             )
         try:
-            raw = parse_json_object(call.arguments)
-            validated = self._input_model.model_validate(raw)
+            validated = self._input_model.model_validate(
+                parse_json_object(call.arguments)
+            )
         except ValidationError as exc:
-            return _argument_error_result(
-                call, self._definition.name, _format_validation_error(exc)
+            return _error_result(
+                call,
+                self._definition.name,
+                f"Invalid tool arguments: {_format_validation_error(exc)}",
             )
         except (TypeError, ValueError) as exc:
-            return _argument_error_result(call, self._definition.name, str(exc))
+            return _error_result(
+                call, self._definition.name, f"Invalid tool arguments: {exc}"
+            )
 
-        kwargs: dict[str, Any] = {
+        kwargs = {
             param_name: getattr(validated, field_name)
             for field_name, param_name in self._bindings
         }
-        extras: dict[str, Any] = {}
-        if self._accepts_var_keyword and validated.model_extra:
+        if validated.model_extra:
             conflicts = sorted(
-                key for key in validated.model_extra if key in self._named_params
+                k for k in validated.model_extra if k in self._named_params
             )
             if conflicts:
-                return _argument_error_result(
+                return _error_result(
                     call,
                     self._definition.name,
-                    "Extra keyword argument(s) conflict with named parameter(s): "
-                    + ", ".join(conflicts),
+                    "Invalid tool arguments: Extra keyword argument(s) conflict with "
+                    f"named parameter(s): {', '.join(conflicts)}",
                 )
-            if self._extra_adapter is not None:
-                try:
-                    extras = self._extra_adapter.validate_python(validated.model_extra)
-                except ValidationError as exc:
-                    return _argument_error_result(
-                        call, self._definition.name, _format_validation_error(exc)
-                    )
-            else:
-                extras = dict(validated.model_extra)
-            kwargs.update(extras)
-
-        return kwargs, extras
-
-    def _project_facts(
-        self, kwargs: Mapping[str, Any], extras: Mapping[str, Any]
-    ) -> dict[str, JsonValue]:
-        facts_args: dict[str, JsonValue] = {}
-        for fact_key, param_name in self._fact_bindings:
-            if fact_key in facts_args:
-                raise ValueError(
-                    f"Duplicate policy fact argument key {fact_key!r} on tool "
-                    f"{self._definition.name!r}."
-                )
-            facts_args[fact_key] = project_policy_fact(kwargs[param_name])
-        for extra_key, extra_val in extras.items():
-            if extra_key in facts_args:
-                raise ValueError(
-                    f"Extra argument key {extra_key!r} conflicts with projected "
-                    f"policy fact key on tool {self._definition.name!r}."
-                )
-            facts_args[extra_key] = project_policy_fact(extra_val)
-        return facts_args
+            kwargs.update(validated.model_extra)
+        return validated, kwargs
 
     async def _execute_kwargs(
         self, call: LLMToolCall, kwargs: Mapping[str, Any]
@@ -589,8 +505,13 @@ class FunctionTool:
                 result = await result
             content = _convert_return_value(result)
         except Exception as exc:  # noqa: BLE001
-            return _execution_error_result(call, self._definition.name, exc)
-
+            detail = str(exc).strip()
+            suffix = f": {detail}" if detail else ""
+            return _error_result(
+                call,
+                self._definition.name,
+                f"Tool execution failed ({type(exc).__name__}){suffix}",
+            )
         return LLMToolResult(
             call_id=call.call_id,
             name=self._definition.name,
@@ -599,43 +520,39 @@ class FunctionTool:
         )
 
     def prepare(self, call: LLMToolCall) -> PreparedToolCall:
-        """Parse and validate call arguments once for both policy and execution."""
-        validated = self._validate_call(call)
-        if isinstance(validated, LLMToolResult):
+        """Validate arguments once; project JSON policy facts lazily when needed."""
+        result = self._validate_call(call)
+        if isinstance(result, LLMToolResult):
             return PreparedToolCall(
-                call=call,
-                tool_name=self._definition.name,
-                error=validated,
+                call,
+                self._definition.name,
+                error=result,
                 _tool=self,
                 _custom_prepare=True,
             )
-        kwargs, extras = validated
-        facts_args = self._project_facts(kwargs, extras)
+        validated, kwargs = result
         return PreparedToolCall(
-            call=call,
-            tool_name=self._definition.name,
-            arguments=facts_args,
+            call,
+            self._definition.name,
             _tool=self,
             _payload=kwargs,
             _custom_prepare=True,
+            _project=lambda: project_policy_fact(validated),
         )
 
     async def ainvoke_prepared(self, prepared: PreparedToolCall) -> LLMToolResult:
-        """Execute this tool using an already-prepared call without re-validating."""
-        if prepared._tool is not self or prepared.tool_name != self._definition.name:
-            raise ValueError(
-                "PreparedToolCall does not match this FunctionTool instance."
-            )
+        """Execute an already-prepared call without re-validating."""
+        _assert_prepared_matches(self, prepared, self._definition.name)
         if prepared.error is not None:
             return prepared.error
         return await self._execute_kwargs(prepared.call, prepared._payload)
 
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
-        """Validate and invoke this tool directly without policy fact projection."""
-        validated = self._validate_call(call)
-        if isinstance(validated, LLMToolResult):
-            return validated
-        kwargs, _ = validated
+        """Validate and invoke directly without policy fact projection."""
+        result = self._validate_call(call)
+        if isinstance(result, LLMToolResult):
+            return result
+        _, kwargs = result
         return await self._execute_kwargs(call, kwargs)
 
 
@@ -671,22 +588,21 @@ def tool[F: Callable[..., Any]](
     """Attach optional tool metadata to a callable without wrapping or altering it."""
     if name is not None and (not isinstance(name, str) or not name.strip()):
         raise ValueError("Tool name must be a non-empty string.")
-    validated_policy = _validate_policy(policy)
-    validated_resolver = _validate_operation_resolver(operation_resolver)
-    validated_schema = _validate_operation_schema(operation_schema)
+    config = _ToolDecoratorConfig(
+        name=name,
+        description=description,
+        strict=strict,
+        policy=_check_callable_or_none(policy, "Tool policy"),
+        operation_resolver=_check_callable_or_none(
+            operation_resolver, "operation_resolver"
+        ),
+        operation_schema=_clone_optional_schema(operation_schema),
+    )
 
     def decorate(func: F) -> F:
         if not callable(func):
             raise TypeError("@tool can only decorate callables.")
         _check_supported_signature(func)
-        config = _ToolDecoratorConfig(
-            name=name,
-            description=description,
-            strict=strict,
-            policy=validated_policy,
-            operation_resolver=validated_resolver,
-            operation_schema=validated_schema,
-        )
         setattr(func, _TOOL_CONFIG_ATTR, config)
         return func
 
@@ -695,8 +611,6 @@ def tool[F: Callable[..., Any]](
 
 def as_tool(candidate: Tool | Callable[..., Any]) -> Tool:
     """Return a Tool unchanged or adapt a plain Python callable into a FunctionTool."""
-    if isinstance(candidate, FunctionTool):
-        return candidate
     if isinstance(candidate, Tool):
         return candidate
     if callable(candidate):
@@ -714,10 +628,10 @@ def prepare_tool_call(tool_obj: Tool, call: LLMToolCall) -> PreparedToolCall:
         raise ValueError(
             f"Tool call name {call.name!r} does not match tool {tool_name!r}."
         )
+
     prepare_fn = getattr(tool_obj, "prepare", None)
-    invoke_prepared_fn = getattr(tool_obj, "ainvoke_prepared", None)
     if callable(prepare_fn):
-        if not callable(invoke_prepared_fn):
+        if not callable(getattr(tool_obj, "ainvoke_prepared", None)):
             raise TypeError(
                 f"Tool {tool_name!r} implements prepare() without a paired "
                 "ainvoke_prepared() method."
@@ -725,29 +639,24 @@ def prepare_tool_call(tool_obj: Tool, call: LLMToolCall) -> PreparedToolCall:
         prepared = prepare_fn(call)
         if not isinstance(prepared, PreparedToolCall):
             raise TypeError("Tool.prepare() must return a PreparedToolCall.")
-        if prepared.tool_name != tool_name:
+        if prepared.tool_name != tool_name or prepared.call != call:
             raise ValueError(
-                f"PreparedToolCall tool_name {prepared.tool_name!r} does not match "
-                f"tool {tool_name!r}."
-            )
-        if prepared.call != call:
-            raise ValueError(
-                "PreparedToolCall call identity does not match the incoming call."
+                "PreparedToolCall identity does not match the incoming tool call."
             )
         if prepared._tool is not None and prepared._tool is not tool_obj:
             raise ValueError("PreparedToolCall is bound to a different Tool instance.")
         if prepared.error is not None:
-            if not isinstance(prepared.error, LLMToolResult):
-                raise TypeError("PreparedToolCall.error must be an LLMToolResult.")
-            if not prepared.error.is_error:
-                raise ValueError("PreparedToolCall.error must have is_error=True.")
-            if prepared.error.call_id != call.call_id:
+            if (
+                not isinstance(prepared.error, LLMToolResult)
+                or not prepared.error.is_error
+                or prepared.error.call_id != call.call_id
+            ):
                 raise ValueError(
-                    "PreparedToolCall.error call_id does not match the incoming call."
+                    "PreparedToolCall.error must be an is_error LLMToolResult for call_id."
                 )
             return PreparedToolCall(
-                call=call,
-                tool_name=tool_name,
+                call,
+                tool_name,
                 error=prepared.error,
                 _tool=tool_obj,
                 _custom_prepare=True,
@@ -757,8 +666,8 @@ def prepare_tool_call(tool_obj: Tool, call: LLMToolCall) -> PreparedToolCall:
                 "Valid PreparedToolCall must provide JSON-compatible arguments."
             )
         return PreparedToolCall(
-            call=call,
-            tool_name=tool_name,
+            call,
+            tool_name,
             arguments=clone_json_mapping(prepared.arguments),
             _tool=tool_obj,
             _payload=prepared._payload,
@@ -769,11 +678,10 @@ def prepare_tool_call(tool_obj: Tool, call: LLMToolCall) -> PreparedToolCall:
         parsed = parse_json_object(call.arguments)
     except (TypeError, ValueError) as exc:
         return PreparedToolCall(
-            call=call,
-            tool_name=tool_name,
-            error=_argument_error_result(call, tool_name, str(exc)),
+            call,
+            tool_name,
+            error=_error_result(call, tool_name, f"Invalid tool arguments: {exc}"),
             _tool=tool_obj,
-            _custom_prepare=False,
         )
 
     schema_error = validate_against_json_schema(
@@ -781,20 +689,14 @@ def prepare_tool_call(tool_obj: Tool, call: LLMToolCall) -> PreparedToolCall:
     )
     if schema_error is not None:
         return PreparedToolCall(
-            call=call,
-            tool_name=tool_name,
-            error=_argument_error_result(call, tool_name, schema_error),
+            call,
+            tool_name,
+            error=_error_result(
+                call, tool_name, f"Invalid tool arguments: {schema_error}"
+            ),
             _tool=tool_obj,
-            _custom_prepare=False,
         )
-
-    return PreparedToolCall(
-        call=call,
-        tool_name=tool_name,
-        arguments=parsed,
-        _tool=tool_obj,
-        _custom_prepare=False,
-    )
+    return PreparedToolCall(call, tool_name, arguments=parsed, _tool=tool_obj)
 
 
 def _normalize_operations(raw: Any) -> tuple[ToolOperation, ...]:
@@ -809,15 +711,13 @@ def _normalize_operations(raw: Any) -> tuple[ToolOperation, ...]:
             "operation_resolver must return a ToolOperation, an iterable of "
             "ToolOperation, or None."
         )
-    operations: list[ToolOperation] = []
-    for item in raw:
+    operations = tuple(raw)
+    for item in operations:
         if not isinstance(item, ToolOperation):
             raise TypeError(
-                f"operation_resolver items must be ToolOperation, got "
-                f"{type(item).__name__}."
+                f"operation_resolver items must be ToolOperation, got {type(item).__name__}."
             )
-        operations.append(item)
-    return tuple(operations)
+    return operations
 
 
 async def evaluate_tool_policy(
@@ -828,39 +728,41 @@ async def evaluate_tool_policy(
 ) -> ToolDecision:
     """Evaluate a tool's bound policy against prepared call facts and optional operations."""
     definition = tool_obj.definition
-    if prepared._tool is not tool_obj or prepared.tool_name != definition.name:
-        raise ValueError("PreparedToolCall does not match the given Tool instance.")
-    if prepared.error is not None or prepared.arguments is None:
+    _assert_prepared_matches(tool_obj, prepared, definition.name)
+    if prepared.error is not None:
         raise ValueError(
             "Cannot evaluate policy for a PreparedToolCall with argument errors."
         )
 
-    context_facts: dict[str, JsonValue] = (
-        clone_json_mapping(context) if context is not None else {}
-    )
-    policy = getattr(tool_obj, "policy", None)
+    context_facts = clone_json_mapping(context) if context is not None else {}
+    policy = _check_callable_or_none(getattr(tool_obj, "policy", None), "Tool policy")
     if policy is None:
         return ToolDecision(action="allow")
-    if not callable(policy):
-        raise TypeError("Tool policy must be callable or None.")
 
-    resolver = getattr(tool_obj, "operation_resolver", None)
+    args = prepared.arguments
+    if args is None:
+        raise ValueError(
+            "Cannot evaluate policy for a PreparedToolCall without arguments."
+        )
+
+    resolver = _check_callable_or_none(
+        getattr(tool_obj, "operation_resolver", None), "operation_resolver"
+    )
     operations: tuple[ToolOperation, ...] = ()
     if resolver is not None:
-        if not callable(resolver):
-            raise TypeError("operation_resolver must be callable or None.")
-        raw_ops = resolver(clone_json_value(prepared.arguments))
+        raw_ops = resolver(clone_json_value(args))
         if inspect.isawaitable(raw_ops):
             raw_ops = await raw_ops
         operations = _normalize_operations(raw_ops)
 
     tool_facts = definition.model_dump(mode="json")
+    shared = len(operations) > 1
 
     async def _eval_one(operation: ToolOperation | None) -> ToolDecision:
         facts: dict[str, Any] = {
-            "tool": clone_json_value(tool_facts),
-            "args": clone_json_value(prepared.arguments),
-            "context": clone_json_value(context_facts),
+            "tool": clone_json_value(tool_facts) if shared else tool_facts,
+            "args": clone_json_value(args),
+            "context": clone_json_value(context_facts) if shared else context_facts,
         }
         if operation is not None:
             facts["operation"] = operation.model_dump(mode="json")
@@ -875,19 +777,14 @@ async def evaluate_tool_policy(
 
     if not operations:
         return await _eval_one(None)
-
-    decisions: list[ToolDecision] = []
-    for operation in operations:
-        decisions.append(await _eval_one(operation))
-    return combine_decisions(decisions)
+    return combine_decisions([await _eval_one(op) for op in operations])
 
 
 async def execute_tool_call(
     tool_obj: Tool, prepared: PreparedToolCall
 ) -> LLMToolResult:
     """Execute a prepared tool call, reusing the exact prepared arguments."""
-    if prepared._tool is not tool_obj or prepared.tool_name != tool_obj.definition.name:
-        raise ValueError("PreparedToolCall does not match the given Tool instance.")
+    _assert_prepared_matches(tool_obj, prepared, tool_obj.definition.name)
     if prepared.error is not None:
         return prepared.error
     if prepared._custom_prepare:

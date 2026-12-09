@@ -15,7 +15,7 @@ import asyncio
 import json
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, Field, field_serializer
+from pydantic import AliasChoices, BaseModel, BeforeValidator, Field, field_serializer
 
 from autoagent.agent.models import (
     LLMMessage,
@@ -137,7 +137,9 @@ async def main() -> None:
 
     class TransferOrder(BaseModel):
         recipient: str
-        amount: Annotated[int, BeforeValidator(normalize_amount)]
+        amount: Annotated[int, BeforeValidator(normalize_amount)] = Field(
+            validation_alias=AliasChoices("amount", "credits")
+        )
 
         @field_serializer("amount")
         def _display_only_cap(self, value: int) -> int:
@@ -204,13 +206,14 @@ async def main() -> None:
     assert len(handler_calls) == 0
     print("[invalid]", result.content[0].text)
 
-    # 2. Denied call -> display serializer returns 1, but policy evaluates real 5000 -> deny.
+    # 2. Denied call -> uses alternate alias "credits" AND has display serializer returning 1,
+    #    yet policy evaluates canonical real amount 5000 -> deny.
     validator_runs = 0
     factory_runs = 0
     deny_call = LLMToolCall(
         call_id="c-deny",
         name="transfer_credits",
-        arguments='{"order": {"recipient": "alice", "amount": "5000"}}',
+        arguments='{"order": {"recipient": "alice", "credits": "5000"}}',
     )
     decision, result = await dispatch_authorized(
         tools, deny_call, context={"role": "member"}

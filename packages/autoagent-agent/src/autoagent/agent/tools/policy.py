@@ -14,13 +14,16 @@ from pydantic import (
     JsonValue,
     PrivateAttr,
     StringConstraints,
-    field_validator,
     model_serializer,
     model_validator,
 )
 
 from autoagent.agent.models._base import Model
-from autoagent.agent.tools._json import check_finite_json, unique_json_object
+from autoagent.agent.tools._json import (
+    check_finite_json,
+    reject_non_finite,
+    unique_json_object,
+)
 
 type NonEmptyStr = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1)
@@ -290,11 +293,6 @@ class AllCondition(Model):
 
     all: tuple[Condition, ...] = Field(min_length=1)
 
-    @field_validator("all", mode="before")
-    @classmethod
-    def _coerce_sequence(cls, value: Any) -> Any:
-        return tuple(value) if isinstance(value, list) else value
-
     def matches(self, facts: Any) -> bool:
         """Return True iff every child condition matches."""
         return all(item.matches(facts) for item in self.all)
@@ -304,11 +302,6 @@ class AnyCondition(Model):
     """Logical disjunction over one or more conditions."""
 
     any: tuple[Condition, ...] = Field(min_length=1)
-
-    @field_validator("any", mode="before")
-    @classmethod
-    def _coerce_sequence(cls, value: Any) -> Any:
-        return tuple(value) if isinstance(value, list) else value
 
     def matches(self, facts: Any) -> bool:
         """Return True iff at least one child condition matches."""
@@ -395,11 +388,6 @@ class ToolPolicy(Model):
     default: ToolDecisionAction = "allow"
     rules: tuple[ToolPolicyRule, ...] = ()
 
-    @field_validator("rules", mode="before")
-    @classmethod
-    def _coerce_rules(cls, value: Any) -> Any:
-        return tuple(value) if isinstance(value, list) else value
-
     @model_validator(mode="after")
     def _validate_unique_rule_ids(self) -> ToolPolicy:
         seen: set[str] = set()
@@ -418,8 +406,11 @@ class ToolPolicy(Model):
     @classmethod
     def from_json(cls, text: str) -> ToolPolicy:
         """Parse a ToolPolicy from a JSON string, rejecting duplicate keys."""
-        decoded = json.loads(text, object_pairs_hook=unique_json_object)
-        check_finite_json(decoded)
+        decoded = json.loads(
+            text,
+            object_pairs_hook=unique_json_object,
+            parse_constant=reject_non_finite,
+        )
         return cls.model_validate(decoded)
 
     def to_dict(self) -> dict[str, Any]:
