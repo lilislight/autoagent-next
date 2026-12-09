@@ -1,50 +1,69 @@
 # Phase 2 实现与验证报告 — Provider 适配层（`providers`）
 
-> 本报告记录按 [DESIGN.md](../DESIGN.md) §5、[PHASE2.md](../requirements/PHASE2.md)、[DECISIONS.md](../DECISIONS.md) 以及实现审查报告 [PHASE2-IMPLEMENTATION-REVIEW.md](../reviews/PHASE2-IMPLEMENTATION-REVIEW.md) §6 确认口径完成 `autoagent.agent.providers` 实现与 R1–R9 审查修复的交付内容、协议边界、实测验证结果与未验证风险。
+> 本报告记录按 [DESIGN.md](../DESIGN.md) §5、[PHASE2.md](../requirements/PHASE2.md)、[DECISIONS.md](../DECISIONS.md)、[第一轮实现审查及确认口径](../reviews/PHASE2-IMPLEMENTATION-REVIEW.md)（R1–R9）以及 [第二轮实现审查与精简要求](../reviews/PHASE2-IMPLEMENTATION-REVIEW-2.md)（R10–R14、§3 局部问题与 §4 代码精简）完成 `autoagent.agent.providers` 修复、精简与验证的实际结果。
 
 ## 1. 交付摘要
 
-在 `packages/autoagent-agent/src/autoagent/agent/providers/` 下完成了基于原生 `httpx` 的轻量 Provider 适配层及全部 R1–R9 审查修复，未修改 Phase 1 Models、`src/autoagent/agent/__init__.py`、`packages/autoagent-core/` 或任何设计/决策/需求/评审/路线图文档：
+在 `packages/autoagent-agent/src/autoagent/agent/providers/` 下完成了基于原生 `httpx` 的 Provider 适配层、两轮审查修复（R1–R14 与 §3 局部问题）以及针对性的代码去重与精简。全程未修改 Phase 1 Models、`src/autoagent/agent/__init__.py`、`packages/autoagent-core/` 或任何设计/决策/需求/评审/路线图文档：
 
-- **依赖与锁文件**：
-  - `packages/autoagent-agent/pyproject.toml` 声明运行时依赖 `httpx>=0.28,<1`（不引入 `openai`、`anthropic`、`litellm` 等厂商 SDK，也不引入 `jsonschema`），已通过 `uv sync --all-packages` 锁定 `httpx==0.29.0`。
-- **源码实现（`src/autoagent/agent/providers/`，共 9 个文件）**：
-  - `errors.py`：轻量统一错误层次（`ProviderError`、`ProviderNetworkError`、`ProviderTimeoutError`、`ProviderAPIError`、`ProviderProtocolError`、`ProviderUnsupportedError`），保留 `provider_id`、`protocol`、`status_code`、`request_id`、`error_code`、`error_type`、`retryable` 及原始异常链。
-  - `sse.py`：与厂商无关的增量 UTF-8 SSE 解析器（`SSEEvent`、`SSEParser`、`iter_sse_events`）。
-  - `base.py`：行为接口 `LLMProvider`、`EmbeddingProvider`，无状态适配器协议 `LLMAdapter`、`EmbeddingAdapter`，请求描述 `HTTPRequestSpec` 与 `merge_provider_options`。
-  - `http.py`：`HTTPLLMProvider` 与 `HTTPEmbeddingProvider`（保持默认 `timeout=None` 不变；使用 `httpx.Headers` 做大小写不敏感 Header 合并；脱敏覆盖 `api_key`、连接/注入 Client 的认证 Header 以及 `base_url` 内嵌凭证，并覆盖 HTTP 错误、2xx 远端失败、网络/超时错误及 `repr`）。
-  - `_openai_common.py`：OpenAI 兼容错误解析、匿名连接/跨连接 `ProviderSource` 与 `LLMNativeData` 身份校验、以及 `strict=True` 轻量纯函数 `prepare_strict_json_schema`。
-  - `openai_chat.py`、`openai_responses.py`、`openai_embeddings.py`：首批三个无状态协议 Adapter。
-  - `__init__.py`：统一导出全部公开符号；`src/autoagent/agent/__init__.py` 保持仅导出 `__version__`。
-- **离线单元测试（5 个 Provider 测试文件，53 项 Provider 用例；本包总计 67 项用例）**：
+- **依赖状态**：`packages/autoagent-agent/pyproject.toml` 声明运行时依赖 `httpx>=0.28,<1`（锁定 `httpx==0.29.0`），未引入任何厂商 SDK 或 `jsonschema`。
+- **源码模块（9 个文件，共 3298 行，较上轮精简 364 行）**：`__init__.py`、`base.py`、`errors.py`、`sse.py`、`http.py`、`_openai_common.py`、`openai_chat.py`、`openai_responses.py`、`openai_embeddings.py`。
+- **离线测试（5 个 Provider 测试文件，58 项 Provider 用例；本包共 72 项用例）**：
   - `tests/test_providers_sse.py`（2 项）
   - `tests/test_providers_openai_chat.py`（15 项）
   - `tests/test_providers_openai_responses.py`（13 项）
   - `tests/test_providers_embeddings_lifecycle_and_errors.py`（6 项）
-  - `tests/test_providers_review_regressions.py`（17 项，专门覆盖 R1–R9 全部回归场景）
+  - `tests/test_providers_review_regressions.py`（22 项，覆盖 R1–R14 与 §3 全部回归场景）
 
-## 2. 审查修复记录（R1–R9 对照 §6 确认口径）
+## 2. 本轮修复记录（R10–R14 与 §3 局部问题）
 
-| 审查项 | 修复内容 | 回归测试覆盖 |
+### 2.1 经负责人确认的语义变更与修复
+
+| 项目 | 确认口径与实现 | 回归测试 |
 | --- | --- | --- |
-| **R1**（Chat 多候选） | Chat 非流式 `len(choices) > 1` 或 `choice.index != 0`、流式多候选或 `choice.index != 0` 直接抛 `ProviderUnsupportedError`；不禁止原生 `provider_options` 中的 `n`，保留合法单候选与 usage-only 事件 | `test_r1_chat_rejects_multi_candidate_responses_and_streams` |
-| **R2**（非终态响应） | Responses `queued`/`in_progress` 抛 `ProviderUnsupportedError`，`cancelled` 或缺失/非法 `status` 抛 `ProviderProtocolError`；流式 `response.completed`/`response.incomplete` 校验内部 `status` 一致性，`response.cancelled` 抛 `ProviderProtocolError`；Chat 非流式缺失 `finish_reason` 抛 `ProviderProtocolError` | `test_r2_responses_rejects_non_terminal_and_missing_status`、`test_r2_responses_stream_inconsistent_terminal_and_chat_missing_finish_reason` |
-| **R3**（`reasoning.enabled`） | Chat 与 Responses 对 `enabled=False` 或 `enabled=True` 且无 `effort` 明确抛 `ProviderUnsupportedError`，不再静默忽略；`enabled=True` 搭配 `effort` 正常映射 `effort`，全 `None` 为空操作 | `test_r3_reasoning_enabled_validation_and_valid_combinations` |
-| **R4**（音频 MIME 与流式 Base64） | 按响应格式或实际发送配置（含 `provider_options` 覆盖）解析音频 `mime_type`；新增 `_combine_base64_chunks` 兼容多段含 padding 的独立 Base64 音频帧按字节拼接与连续流分片，保证普通与流式解码字节一致 | `test_r4_audio_mime_and_padded_streaming_base64_aggregation` |
-| **R5**（匿名连接保护） | 普通调用继续允许 `provider_id=None`；涉及连接专属 `ProviderSource`、`LLMNativeData` 或 `encrypted_content` 回放时若当前 Provider 为匿名则明确抛 `ProviderUnsupportedError`；匿名解码不再以 `protocol` 作为伪连接 ID | `test_r5_anonymous_connection_blocks_connection_scoped_replay` |
-| **R6**（`strict=True` Schema 兼容） | 新增轻量纯函数 `prepare_strict_json_schema`，仅在 `LLMJsonSchemaFormat(strict=True)` 或 `LLMToolDefinition(strict=True)` 时对发送副本中的 `type == "object"` 节点补全 `additionalProperties: false`；不修改原始 Schema，不处理 `strict=False` 与 `provider_options` 原生覆盖 | `test_r6_strict_schema_adds_additional_properties_false_without_mutating_input` |
-| **R7**（未知内容保留与 Chat 分组） | Responses `message.content` 中的未知内容块以 `LLMProviderItem(provider_type="message.content.<type>", ...)` 保留（覆盖普通与流式 `output_item.done`），不静默丢失；保留 `function_call`/`tool_calls` 额外协议字段；Chat 输入遇到连续独立 `LLMMessage(role="assistant")` 时先 flush，不再强行拼接 | `test_r7_responses_preserves_unknown_message_content_and_tool_call_extras`、`test_r7_chat_flushes_consecutive_assistant_messages_but_groups_same_turn` |
-| **R8**（Header 大小写与凭证脱敏） | 改用 `httpx.Headers` 大小写不敏感合并，消除重复认证 Header；脱敏覆盖 `api_key`、连接/Client 认证 Header 与 `base_url` 内嵌密码，覆盖 `repr`、HTTP 错误、2xx 远端失败、网络/超时错误及错误附加字段 | `test_r8_case_insensitive_headers_and_credential_redaction`、`test_r8_redacts_secrets_in_responses_2xx_failed_payload` |
-| **R9**（Chat 流式/非流式一致性） | 抽取共享终态解码 `_build_response_from_message`；流式补齐 `tool_calls` 的 `index`/`call_id`/`name`/`arguments` 校验（畸形抛 `ProviderProtocolError`）与 `annotations` 保留，保证语义等价的 JSON 与 SSE 返回完全一致的 `LLMResponse` | `test_r9_chat_streaming_and_non_streaming_equivalence_and_tool_validation` |
-| **Timeout** | 保持 `HTTPLLMProvider` / `HTTPEmbeddingProvider` 默认 `timeout=None` 不变 | 既有测试保持通过 |
+| **R10**（匿名明文推理回放） | Chat 解码普通明文 `reasoning_content`/`reasoning` 不再生成连接专属 `LLMNativeData`（`native=None`），编码明文 `LLMReasoning` 默认映射为 `reasoning_content`，匿名 Provider（`provider_id=None`）可自然多轮回放；`ProviderSource`、`encrypted_content`、`LLMProviderItem`、带 `id` 音频引用及含扩展字段的 `native` 仍强制校验 `provider_id` | `test_r10_anonymous_chat_plaintext_reasoning_replays_naturally`、`test_r5_anonymous_connection_blocks_connection_scoped_replay` |
+| **R13**（Responses 未知 `message.content`） | Responses `message.content` 全为已知块（`output_text`/`refusal`）时正常解码为 `LLMMessage`；只要含任意未知块，整条原始 `message` 以 `LLMProviderItem(provider_type="message", id=..., native=LLMNativeData(..., payload=dict(raw)))` 保留（同时提取其中 `refusal`），保持顺序完整且支持同连接完整无损回放 | `test_r7_r13_responses_preserves_unknown_message_intact_and_replays` |
+| **R14**（凭证脱敏与异常链） | 将 Adapter 提供的 `spec.headers` 纳入已知认证 Header 脱敏范围；传输/超时异常默认保留 `raise ... from exc` 原始异常链，**仅当检测到 `str(exc)` 实际包含已知秘密时**使用 `from None` 截断原异常链，防止 traceback 泄漏凭证 | `test_r14_adapter_auth_header_redaction_and_cause_preservation`、`test_r8_case_insensitive_headers_and_credential_redaction` |
+| **§3 音频未知格式** | 响应与实际发送配置（含 `provider_options` 覆盖）均未声明音频格式时，使用中性 `"application/octet-stream"`，不再无依据猜测 `"audio/wav"` | `test_section3_effective_model_fallback_audio_default_post_finish_and_bad_status` |
 
-## 3. 首批协议支持范围与显式不支持边界
+### 2.2 明确缺陷与局部正确性修复
 
-| 协议 Adapter | 已支持范围 | 明确报 `ProviderUnsupportedError` 的场景 |
+| 项目 | 修复内容 | 回归测试 |
 | --- | --- | --- |
-| `OpenAIChatCompletionsAdapter` (`openai.chat_completions`) | 普通/流式；`instructions`、同轮 `LLMReasoning` + `LLMMessage(assistant)` + 多 `LLMToolCall` 分组（连续独立 assistant 消息独立成条）；原始未解析工具 `arguments` 与扩展字段；`URLSource`/`DataSource` 图片、`DataSource` 音频、`DataSource`/`ProviderSource` 文件；`json_object`/`json_schema`（`strict=True` 自动补 `additionalProperties: false`）、`reasoning.effort`、`modalities`/`audio`（动态 `mime_type` 与安全 Base64 聚合）；`Usage`、`annotations`、拒答与截断、同连接 `LLMProviderItem` | 多候选响应/流（`len(choices) > 1` 或 `index != 0`）、未解析 `AssetSource`、`VideoContent`、多模态 `LLMToolResult`、`reasoning.budget_tokens`、`reasoning.enabled=False`、无 `effort` 的 `reasoning.enabled=True`、`image` 输出模态、匿名/跨连接 `ProviderSource` 或 `LLMNativeData`、无明文的加密/签名/隐藏 `LLMReasoning` |
-| `OpenAIResponsesAdapter` (`openai.responses`) | 普通/流式；顶层 `instructions`；平铺输入/输出（`message`、`function_call`、`function_call_output` 含多模态、`reasoning` 含 `summary` 与 `encrypted_content`、hosted `LLMProviderItem`、未知 message 内容块保留）及同连接无损 `LLMNativeData` 回放；`URLSource`/`DataSource`/`ProviderSource` 图片与文件；`json_object`/`json_schema`（`strict=True` 自动补 `additionalProperties: false`）、`reasoning.effort`；`Usage`、拒答、`incomplete` 截断、`failed` 错误；流式优先解码权威终态并校验终态 `status` 一致性 | 非终态 `queued`/`in_progress`、未解析 `AssetSource`、`stop_sequences`、`reasoning.budget_tokens`、`reasoning.enabled=False`、无 `effort` 的 `reasoning.enabled=True`、非文本 `output_options`、`AudioContent`/`VideoContent` 输入、匿名/跨连接/跨协议 `LLMProviderItem`/`LLMNativeData`/`ProviderSource`/`encrypted_content`、签名推理 |
-| `OpenAIEmbeddingsAdapter` (`openai.embeddings`) | 普通调用；单条 `str`、纯文本 `EmbeddingItem` 与批量混合输入；`dimensions`、`encoding_format`、`user`、`provider_options`；浮点向量与 Base64 字符串向量、`Usage` | 含非文本内容的多模态 `EmbeddingItem`、`task_type` |
+| **R11**（流式 `tool_call` `item_key` 稳定性） | Chat 流式终态 `LLMStreamItem` 复用上游真实 `tool_call` `index` 作为 `item_key`（与 Delta 一致，允许非连续 index 如 0 与 2）；同一 `index` 出现不同非空 `call_id` 时抛 `ProviderProtocolError` | `test_r11_chat_streaming_tool_call_keys_and_conflicting_id` |
+| **R12**（非 `function` 工具调用） | Chat 普通与流式均区分 `type == "function"` 与非 `function`（如 `custom`）工具调用；非 `function` 工具调用不伪装为本地 `LLMToolCall`，以 `LLMProviderItem(provider_type="tool_call.<type>", ...)` 保留并支持同连接回放至 `assistant.tool_calls` | `test_r12_chat_non_function_tool_calls_preserved_and_replayed` |
+| **§3 有效 `model` 回退** | Chat、Responses、Embeddings 响应缺少 `model` 时，回退到应用 `provider_options` 合并后的实际发送 `model`（不再误用被覆盖前的 `request.model`） | `test_section3_effective_model_fallback_audio_default_post_finish_and_bad_status` |
+| **§3 Chat `finish_reason` 后生成** | `finish_reason` 到达后继续允许合法晚到 Usage、`choices=[]`、空 delta 与 `[DONE]`；若后续事件继续发送生成类 delta（`content`/`reasoning`/`tool_calls` 等）或冲突的 `finish_reason`，抛 `ProviderProtocolError` | `test_section3_effective_model_fallback_audio_default_post_finish_and_bad_status` |
+| **§3 Responses 非字符串 `status`** | 在集合成员判断前先检查 `isinstance(status, str)`，`list`/`dict` 等不可哈希异常载荷稳定归一为 `ProviderProtocolError` 而非 `TypeError` | `test_section3_effective_model_fallback_audio_default_post_finish_and_bad_status` |
+
+> 第一轮 R1–R9 修复（Chat 多候选拒绝、非终态拒绝、`reasoning.enabled`、非 WAV 音频与含 padding 流式 Base64 拼接、匿名连接保护、`strict=True` 补 `additionalProperties: false`、Chat 连续独立 assistant 分组、大小写不敏感 Header 合并、Chat 流式/非流式一致性及默认 `timeout=None`）全部保留并持续由回归测试保护。
+
+## 3. 代码精简前后对比与必要复杂度说明
+
+### 3.1 模块规模对比（行数）
+
+| 模块 | 初版 (`56c7012`) | 一轮修复 (`33e29a4`) | 本轮精简后 | 较上轮变化 |
+| --- | ---: | ---: | ---: | ---: |
+| `http.py` | 502 | 606 | **498** | -108 (-17.8%) |
+| `openai_chat.py` | 957 | 1291 | **1145** | -146 (-11.3%) |
+| `openai_responses.py` | 837 | 968 | **760** | -208 (-21.5%) |
+| `openai_embeddings.py` | 219 | 219 | **185** | -34 (-15.5%) |
+| `_openai_common.py` | 109 | 162 | **325** | +163（承接三适配器公共逻辑） |
+| `sse.py` | 154 | 154 | **120** | -34 (-22.1%) |
+| `base.py` / `errors.py` / `__init__.py` | 265 | 265 | **265** | 0 |
+| **Provider 源码合计** | **3043** | **3665** | **3298** | **-367 (-10.0%)** |
+
+### 3.2 实际消除/合并的重复逻辑
+
+- **`http.py`**：提取私有组合辅助组件 `_HTTPConnection`，统一 `HTTPLLMProvider` 与 `HTTPEmbeddingProvider` 的 Client 初始化、所有权关闭、URL 拼接/脱敏、大小写不敏感 Header 构建、已知凭证收集（含 `spec.headers`）、传输异常包装（含条件截断 `__cause__`）及非流式 JSON 发送与错误解码流程；保留两类公开 Provider 接口独立、无多层继承。
+- **`_openai_common.py` 合并三适配器共同语义**：抽取 `extract_reasoning_effort`、`resolve_effective_option`、`resolve_response_model`、`parse_sse_json`、`stream_headers`、`encode_tool_function`、`encode_json_schema_format`、`parse_llm_usage`，消除 Chat/Responses/Embeddings 之间重复的 Options 解析、工具/Schema 编码、SSE JSON 解析与 Usage 映射。
+- **`openai_chat.py` / `openai_responses.py`**：引入局部 `_proto` / `_unsup` 错误构造辅助消除数十处重复参数传递；Responses 流式增量改为 `_DELTA_EVENT_MAP` 查表分派；移除 R13 原先拆分 `message.content.*` 产生的特殊回放拒绝逻辑；`sse.py` 改用标准 `\r\n|\r|\n` 正则按行切分，简化状态机同时严格遵守 SSE 换行规范。
+
+### 3.3 保留的必要复杂度说明
+
+- **外部 wire 边界校验**：对不可信的服务端 JSON/SSE 保留了必要的类型/终态/候选索引/`call_id` 冲突校验，确保畸形或残缺响应不会伪造成功 `LLMResponse` 或抛出未归一化 `TypeError`/`KeyError`。
+- **Chat 流式状态机与 Base64 帧拼接**：Chat Completions 协议本身为纯增量流（无服务端权威终态），且需兼顾 `function` 与非 `function` 工具调用、非连续 `index`、晚到 Usage、独立含 padding Base64 音频帧与 `finish_reason` 后状态一致性，因此 `openai_chat.py` 的流式累积与共用终态构造属于协议固有复杂度。
+- **两类 HTTP Provider 独立薄封装**：按已确认设计保持 `HTTPLLMProvider` 与 `HTTPEmbeddingProvider` 为平铺公开类、不引入 `BaseHTTPProvider` 继承树或独立 Transport 抽象。
 
 ## 4. 实际验证结果
 
@@ -52,21 +71,18 @@
 
 | 检查项 | 命令 | 结果 |
 | --- | --- | --- |
-| 依赖同步 | `uv sync --all-packages` | 通过（20 个包均已同步，无锁文件变动） |
-| Agent 单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（**67 passed**：14 models + 53 providers） |
-| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（**67 passed**） |
-| 全量工作区测试 | `uv run pytest` | 通过（**396 passed**：67 agent + 329 core） |
+| 依赖同步 | `uv sync --all-packages` | 通过（20 个包已同步，无锁文件变动） |
+| Agent 单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（**72 passed**：14 models + 58 providers） |
+| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（**72 passed**） |
+| 全量工作区测试 | `uv run pytest` | 通过（**401 passed**：72 agent + 329 core） |
 | 代码 Lint | `uv run ruff check .` | 通过（All checks passed） |
 | 代码格式检查（Agent 源码、测试与报告） | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/docs/reports` | 通过（28 files already formatted） |
-| 代码格式检查（Agent 整包目录） | `uv run ruff format --check packages/autoagent-agent` | 未通过：仅报既有只读评审文档 `packages/autoagent-agent/docs/reviews/PHASE1-REVIEW.md:153`（其余 38 个文件全部通过） |
-| 代码格式检查（全工作区） | `uv run ruff format --check .` | 未通过：仅报 3 处既有只读文档差异（上述 `PHASE1-REVIEW.md:153`，以及 `packages/autoagent-core/docs/DESIGN.md:232`、`packages/autoagent-core/docs/reviews/PHASE3.1-SEMANTICS-REVIEW.md:32`），其余 105 个文件通过 |
+| 代码格式检查（Agent 整包目录） | `uv run ruff format --check packages/autoagent-agent` | 未通过：仅报既有只读评审文档 `packages/autoagent-agent/docs/reviews/PHASE1-REVIEW.md:153`（其余 39 个文件全部通过） |
 | 包构建 | `uv build --package autoagent-agent` | 通过（生成 `dist/autoagent_agent-0.1.0.tar.gz` 与 `dist/autoagent_agent-0.1.0-py3-none-any.whl`） |
 
-## 5. Phase 1 Models 契约评估与未验证风险
+## 5. 未验证风险与验收状态
 
-- **Phase 1 Models 保持不变**：R1–R9 全部修复均在 `providers` 适配层内完成，未改动任何 Phase 1 Model。
-- **未验证风险**：
-  - 全部测试均基于 `httpx.MockTransport` 与离线 fixtures，未对真实 OpenAI 或第三方兼容服务端发起在线联调（建议后续验收前按需执行可选在线 smoke test）。
-  - 当前仓库 `dev` 依赖未安装 `mypy` / `pyright`，未执行独立静态类型检查器。
-  - R6 仅按确认口径补全 `type == "object"` 节点的 `additionalProperties: false`；对于包含 `default` 未列在 `required` 中的复杂 Pydantic 模型，不同版本 OpenAI strict 端点的具体校验规则仍建议在线 smoke test 验证。
-- **验收状态**：本报告仅记录审查修复与验证事实，不构成 Phase 2 正式验收结论；提交供 Review Agent 复审及项目负责人确认。
+- **离线验证边界**：全部测试均基于 `httpx.MockTransport` 与离线 JSON/SSE fixtures，未对真实 OpenAI 或第三方兼容服务端发起在线联调（建议验收前按需执行可选在线 smoke test）。
+- **静态类型检查**：当前仓库 `dev` 依赖未安装 `mypy` / `pyright`，未运行独立静态类型检查器。
+- **凭证脱敏边界**：R14 脱敏覆盖框架可识别的 `api_key`、连接/注入 Client/Adapter 常见认证 Header 与 `base_url` 内嵌密码；不对任意自定义 `httpx.Auth` 内部私有状态或无边界业务响应扫描作保证。
+- **验收状态**：本报告仅记录第二轮审查修复、精简与验证事实，不构成 Phase 2 正式验收结论；提交供 Review Agent 复审及项目负责人确认。

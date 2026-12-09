@@ -25,11 +25,11 @@ from autoagent.agent.models import (
     LLMStreamChunk,
     LLMStreamCompleted,
     LLMStreamDelta,
+    LLMStreamDeltaKind,
     LLMStreamItem,
     LLMTextFormat,
     LLMToolCall,
     LLMToolResult,
-    LLMUsage,
     ProviderSource,
     TextContent,
     URLSource,
@@ -38,8 +38,14 @@ from autoagent.agent.models import (
 from autoagent.agent.providers._openai_common import (
     check_native_compatibility,
     check_provider_source,
+    encode_json_schema_format,
+    encode_tool_function,
+    extract_reasoning_effort,
+    parse_llm_usage,
     parse_openai_error,
-    prepare_strict_json_schema,
+    parse_sse_json,
+    resolve_response_model,
+    stream_headers,
 )
 from autoagent.agent.providers.base import (
     HTTPRequestSpec,
@@ -53,9 +59,14 @@ from autoagent.agent.providers.errors import (
 )
 from autoagent.agent.providers.sse import SSEEvent
 
-_STANDARD_FUNCTION_CALL_KEYS = frozenset(
-    {"id", "type", "call_id", "name", "arguments", "status"}
-)
+_STD_FC_KEYS = frozenset({"id", "type", "call_id", "name", "arguments", "status"})
+
+_DELTA_EVENT_MAP: dict[str, tuple[LLMStreamDeltaKind, str | None]] = {
+    "response.output_text.delta": ("text", "content_index"),
+    "response.function_call_arguments.delta": ("tool_arguments", None),
+    "response.reasoning_summary_text.delta": ("reasoning_summary", "summary_index"),
+    "response.reasoning_text.delta": ("reasoning", "content_index"),
+}
 
 
 class OpenAIResponsesAdapter:
@@ -74,94 +85,64 @@ class OpenAIResponsesAdapter:
         self._headers = dict(headers) if headers is not None else {}
         self._query = dict(query) if query is not None else {}
 
+    def _proto(
+        self, msg: str, provider_id: str | None, request_id: str | None = None
+    ) -> ProviderProtocolError:
+        return ProviderProtocolError(
+            msg, provider_id=provider_id, protocol=self.protocol, request_id=request_id
+        )
+
+    def _unsup(
+        self, msg: str, provider_id: str | None, request_id: str | None = None
+    ) -> ProviderUnsupportedError:
+        return ProviderUnsupportedError(
+            msg, provider_id=provider_id, protocol=self.protocol, request_id=request_id
+        )
+
     def build_request(
-        self,
-        request: LLMRequest,
-        *,
-        stream: bool,
-        provider_id: str | None = None,
+        self, request: LLMRequest, *, stream: bool, provider_id: str | None = None
     ) -> HTTPRequestSpec:
         body: dict[str, Any] = {
             "model": request.model,
-            "input": self._encode_input(request, provider_id=provider_id),
+            "input": self._encode_input(request, provider_id),
         }
-
         if request.instructions is not None:
-            if isinstance(request.instructions, str):
-                body["instructions"] = request.instructions
-            else:
-                body["instructions"] = "".join(p.text for p in request.instructions)
-
+            body["instructions"] = (
+                request.instructions
+                if isinstance(request.instructions, str)
+                else "".join(p.text for p in request.instructions)
+            )
         if request.tools:
             body["tools"] = [
-                {
-                    "type": "function",
-                    "name": tool.name,
-                    "parameters": (
-                        prepare_strict_json_schema(tool.parameters)
-                        if tool.strict is True
-                        else tool.parameters
-                    ),
-                    **(
-                        {"description": tool.description}
-                        if tool.description is not None
-                        else {}
-                    ),
-                    **({"strict": tool.strict} if tool.strict is not None else {}),
-                }
-                for tool in request.tools
+                {"type": "function", **encode_tool_function(t)} for t in request.tools
             ]
-
         if request.tool_choice is not None:
-            if isinstance(request.tool_choice, LLMNamedToolChoice):
-                body["tool_choice"] = {
-                    "type": "function",
-                    "name": request.tool_choice.name,
-                }
-            else:
-                body["tool_choice"] = request.tool_choice
-
-        if request.parallel_tool_calls is not None:
-            body["parallel_tool_calls"] = request.parallel_tool_calls
-        if request.max_output_tokens is not None:
-            body["max_output_tokens"] = request.max_output_tokens
-        if request.temperature is not None:
-            body["temperature"] = request.temperature
-        if request.top_p is not None:
-            body["top_p"] = request.top_p
+            body["tool_choice"] = (
+                {"type": "function", "name": request.tool_choice.name}
+                if isinstance(request.tool_choice, LLMNamedToolChoice)
+                else request.tool_choice
+            )
+        for attr in (
+            "parallel_tool_calls",
+            "max_output_tokens",
+            "temperature",
+            "top_p",
+        ):
+            val = getattr(request, attr)
+            if val is not None:
+                body[attr] = val
         if request.stop_sequences:
-            raise ProviderUnsupportedError(
-                "OpenAI Responses API does not support stop_sequences",
-                provider_id=provider_id,
-                protocol=self.protocol,
+            raise self._unsup(
+                "OpenAI Responses API does not support stop_sequences", provider_id
             )
 
-        if request.reasoning is not None:
-            if request.reasoning.budget_tokens is not None:
-                raise ProviderUnsupportedError(
-                    "OpenAI Responses API does not support reasoning.budget_tokens",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
-            if request.reasoning.enabled is False:
-                raise ProviderUnsupportedError(
-                    "OpenAI Responses API does not support reasoning.enabled=False; "
-                    "configure effort or provider_options explicitly",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
-            if request.reasoning.enabled is True and request.reasoning.effort is None:
-                raise ProviderUnsupportedError(
-                    "OpenAI Responses API cannot express reasoning.enabled=True "
-                    "without reasoning.effort",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
-            if request.reasoning.effort is not None:
-                body["reasoning"] = {"effort": request.reasoning.effort}
+        effort = extract_reasoning_effort(
+            request.reasoning, protocol=self.protocol, provider_id=provider_id
+        )
+        if effort is not None:
+            body["reasoning"] = {"effort": effort}
 
-        self._encode_output_options(body, request, provider_id=provider_id)
-
+        self._encode_output_options(body, request, provider_id)
         body = merge_provider_options(
             body,
             request.provider_options,
@@ -169,16 +150,11 @@ class OpenAIResponsesAdapter:
             provider_id=provider_id,
         )
         body["stream"] = stream
-
-        req_headers = dict(self._headers)
-        if stream and not any(k.lower() == "accept" for k in req_headers):
-            req_headers["Accept"] = "text/event-stream"
-
         return HTTPRequestSpec(
             method="POST",
             path=self._path,
             json_body=body,
-            headers=req_headers,
+            headers=stream_headers(self._headers, stream=stream),
             query=dict(self._query),
         )
 
@@ -192,6 +168,12 @@ class OpenAIResponsesAdapter:
     ) -> LLMResponse:
         request_id = extract_request_id(response_headers)
         status = payload.get("status")
+        if not isinstance(status, str):
+            raise self._proto(
+                f"OpenAI Responses payload has missing or non-string status: {status!r}",
+                provider_id,
+                request_id,
+            )
         if status == "failed":
             raise parse_openai_error(
                 None,
@@ -201,69 +183,37 @@ class OpenAIResponsesAdapter:
                 response_headers=response_headers,
             )
         if status in {"queued", "in_progress"}:
-            raise ProviderUnsupportedError(
-                f"OpenAI Responses returned non-terminal status {status!r}, which "
-                "is not supported by synchronous invoke/stream",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
-            )
-        if status == "cancelled":
-            raise ProviderProtocolError(
-                "OpenAI Responses returned status 'cancelled'",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
+            raise self._unsup(
+                f"OpenAI Responses returned non-terminal status {status!r}",
+                provider_id,
+                request_id,
             )
         if status not in {"completed", "incomplete"}:
-            raise ProviderProtocolError(
-                f"OpenAI Responses payload has missing or unsupported status: {status!r}",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
+            raise self._proto(
+                f"OpenAI Responses payload has non-terminal or unsupported status: {status!r}",
+                provider_id,
+                request_id,
             )
 
         raw_output = payload.get("output")
-        if raw_output is None:
-            raise ProviderProtocolError(
-                "Responses payload missing 'output' list",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
-            )
         if not isinstance(raw_output, list):
-            raise ProviderProtocolError(
-                "Responses payload 'output' must be a list",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
+            raise self._proto(
+                "Responses payload missing 'output' list", provider_id, request_id
             )
 
         output_items: list[LLMOutputItem] = []
         refusal_parts: list[str] = []
         for raw_item in raw_output:
             if not isinstance(raw_item, dict):
-                raise ProviderProtocolError(
-                    "Responses output item must be an object",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
+                raise self._proto(
+                    "Responses output item must be an object", provider_id, request_id
                 )
-            decoded_items, item_refusals = self._decode_output_item(
-                raw_item,
-                provider_id=provider_id,
-                request_id=request_id,
+            decoded, item_refusals = self._decode_item(
+                raw_item, provider_id, request_id
             )
-            output_items.extend(decoded_items)
+            if decoded is not None:
+                output_items.append(decoded)
             refusal_parts.extend(item_refusals)
-
-        finish_reason = self._resolve_finish_reason(
-            status=status,
-            incomplete_details=payload.get("incomplete_details"),
-            output=output_items,
-        )
-        usage = self._parse_usage(payload.get("usage"))
-        refusal = "".join(refusal_parts) if refusal_parts else None
 
         metadata: dict[str, Any] = {"status": status}
         if isinstance(payload.get("incomplete_details"), dict):
@@ -272,15 +222,25 @@ class OpenAIResponsesAdapter:
             metadata["request_id"] = request_id
 
         return LLMResponse(
-            model=(
-                payload["model"]
-                if isinstance(payload.get("model"), str) and payload["model"]
-                else request.model
+            model=resolve_response_model(
+                payload.get("model"),
+                request_model=request.model,
+                provider_options=request.provider_options,
+                protocol=self.protocol,
+                provider_id=provider_id,
             ),
             output=tuple(output_items),
-            finish_reason=finish_reason,
-            refusal=refusal,
-            usage=usage,
+            finish_reason=self._finish_reason(
+                status, payload.get("incomplete_details"), output_items
+            ),
+            refusal="".join(refusal_parts) if refusal_parts else None,
+            usage=parse_llm_usage(
+                payload.get("usage"),
+                input_key="input_tokens",
+                output_key="output_tokens",
+                input_details_key="input_tokens_details",
+                output_details_key="output_tokens_details",
+            ),
             provider_response_id=(
                 payload["id"] if isinstance(payload.get("id"), str) else None
             ),
@@ -302,25 +262,12 @@ class OpenAIResponsesAdapter:
             raw_data = event.data.strip()
             if raw_data == "[DONE]":
                 break
-
-            try:
-                payload = json.loads(raw_data)
-            except ValueError as exc:
-                raise ProviderProtocolError(
-                    "Invalid JSON in OpenAI Responses SSE event",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
-                ) from exc
-
-            if not isinstance(payload, dict):
-                raise ProviderProtocolError(
-                    "OpenAI Responses SSE event JSON must be an object",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
-                )
-
+            payload = parse_sse_json(
+                raw_data,
+                protocol=self.protocol,
+                provider_id=provider_id,
+                request_id=request_id,
+            )
             event_type = payload.get("type") or event.event
             if event_type == "error":
                 raise parse_openai_error(
@@ -330,7 +277,6 @@ class OpenAIResponsesAdapter:
                     provider_id=provider_id,
                     response_headers=response_headers,
                 )
-
             if event_type == "response.failed":
                 resp_obj = payload.get("response")
                 err_payload = (
@@ -345,102 +291,57 @@ class OpenAIResponsesAdapter:
                     provider_id=provider_id,
                     response_headers=response_headers,
                 )
-
             if event_type == "response.cancelled":
-                raise ProviderProtocolError(
-                    "OpenAI Responses stream was cancelled",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
+                raise self._proto(
+                    "OpenAI Responses stream was cancelled", provider_id, request_id
                 )
 
-            if event_type == "response.output_text.delta":
+            if event_type == "response.refusal.delta":
+                if isinstance(payload.get("delta"), str) and payload["delta"]:
+                    refusal_parts.append(payload["delta"])
+            elif event_type in _DELTA_EVENT_MAP:
                 delta = payload.get("delta")
                 if isinstance(delta, str) and delta:
-                    item_key = self._event_item_key(payload)
-                    content_index = payload.get("content_index")
-                    yield LLMStreamDelta(
-                        item_key=item_key,
-                        kind="text",
-                        delta=delta,
-                        content_index=(
-                            content_index if isinstance(content_index, int) else None
-                        ),
-                    )
-            elif event_type == "response.refusal.delta":
-                delta = payload.get("delta")
-                if isinstance(delta, str) and delta:
-                    refusal_parts.append(delta)
-            elif event_type == "response.function_call_arguments.delta":
-                delta = payload.get("delta")
-                if isinstance(delta, str) and delta:
+                    kind, idx_key = _DELTA_EVENT_MAP[event_type]
+                    raw_idx = payload.get(idx_key) if idx_key else None
                     yield LLMStreamDelta(
                         item_key=self._event_item_key(payload),
-                        kind="tool_arguments",
+                        kind=kind,
                         delta=delta,
-                    )
-            elif event_type == "response.reasoning_summary_text.delta":
-                delta = payload.get("delta")
-                if isinstance(delta, str) and delta:
-                    summary_index = payload.get("summary_index")
-                    yield LLMStreamDelta(
-                        item_key=self._event_item_key(payload),
-                        kind="reasoning_summary",
-                        delta=delta,
-                        content_index=(
-                            summary_index if isinstance(summary_index, int) else None
-                        ),
-                    )
-            elif event_type == "response.reasoning_text.delta":
-                delta = payload.get("delta")
-                if isinstance(delta, str) and delta:
-                    content_index = payload.get("content_index")
-                    yield LLMStreamDelta(
-                        item_key=self._event_item_key(payload),
-                        kind="reasoning",
-                        delta=delta,
-                        content_index=(
-                            content_index if isinstance(content_index, int) else None
-                        ),
+                        content_index=raw_idx if isinstance(raw_idx, int) else None,
                     )
             elif event_type == "response.output_item.done":
                 raw_item = payload.get("item")
                 if isinstance(raw_item, dict):
-                    decoded_items, item_refusals = self._decode_output_item(
-                        raw_item,
-                        provider_id=provider_id,
-                        request_id=request_id,
+                    decoded, item_refusals = self._decode_item(
+                        raw_item, provider_id, request_id
                     )
                     if item_refusals and not refusal_parts:
                         refusal_parts.extend(item_refusals)
-                    base_key = (
-                        raw_item["id"]
-                        if isinstance(raw_item.get("id"), str)
-                        else f"item_{payload.get('output_index', 0)}"
-                    )
-                    for idx, decoded in enumerate(decoded_items):
-                        item_key = base_key if idx == 0 else f"{base_key}_{idx}"
+                    if decoded is not None:
+                        item_key = (
+                            raw_item["id"]
+                            if isinstance(raw_item.get("id"), str)
+                            else f"item_{payload.get('output_index', 0)}"
+                        )
                         yield LLMStreamItem(item_key=item_key, item=decoded)
             elif event_type in {"response.completed", "response.incomplete"}:
                 final_payload = payload.get("response")
                 if not isinstance(final_payload, dict):
-                    raise ProviderProtocolError(
+                    raise self._proto(
                         f"Responses {event_type!r} event missing 'response' object",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
+                        provider_id,
+                        request_id,
                     )
-                expected_status = (
+                expected = (
                     "completed" if event_type == "response.completed" else "incomplete"
                 )
-                actual_status = final_payload.get("status")
-                if actual_status != expected_status:
-                    raise ProviderProtocolError(
+                if final_payload.get("status") != expected:
+                    raise self._proto(
                         f"Responses {event_type!r} event carried inconsistent status "
-                        f"{actual_status!r} (expected {expected_status!r})",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
+                        f"{final_payload.get('status')!r}",
+                        provider_id,
+                        request_id,
                     )
                 response = self.parse_response(
                     final_payload,
@@ -455,11 +356,10 @@ class OpenAIResponsesAdapter:
                 yield LLMStreamCompleted(response=response)
                 return
 
-        raise ProviderProtocolError(
+        raise self._proto(
             "OpenAI Responses stream ended without terminal response event",
-            provider_id=provider_id,
-            protocol=self.protocol,
-            request_id=request_id,
+            provider_id,
+            request_id,
         )
 
     def parse_error(
@@ -479,20 +379,13 @@ class OpenAIResponsesAdapter:
         )
 
     def _encode_input(
-        self,
-        request: LLMRequest,
-        *,
-        provider_id: str | None,
+        self, request: LLMRequest, provider_id: str | None
     ) -> list[dict[str, Any]]:
         encoded: list[dict[str, Any]] = []
         for item in request.input:
             if isinstance(item, LLMMessage):
                 parts = [
-                    self._encode_message_part(
-                        part,
-                        role=item.role,
-                        provider_id=provider_id,
-                    )
+                    self._encode_msg_part(part, item.role, provider_id)
                     for part in item.content
                 ]
                 msg: dict[str, Any] = {
@@ -507,51 +400,39 @@ class OpenAIResponsesAdapter:
                 tc: dict[str, Any] = {}
                 if item.native is not None:
                     check_native_compatibility(
-                        item.native,
-                        protocol=self.protocol,
-                        provider_id=provider_id,
+                        item.native, protocol=self.protocol, provider_id=provider_id
                     )
                     if isinstance(item.native.payload, dict):
                         tc = dict(item.native.payload)
-                tc["type"] = "function_call"
-                tc["call_id"] = item.call_id
-                tc["name"] = item.name
-                tc["arguments"] = item.arguments
+                tc.update(
+                    {
+                        "type": "function_call",
+                        "call_id": item.call_id,
+                        "name": item.name,
+                        "arguments": item.arguments,
+                    }
+                )
                 if item.id is not None:
                     tc["id"] = item.id
                 encoded.append(tc)
             elif isinstance(item, LLMToolResult):
-                encoded.append(self._encode_tool_result(item, provider_id=provider_id))
+                encoded.append(self._encode_tool_result(item, provider_id))
             elif isinstance(item, LLMReasoning):
-                encoded.append(self._encode_reasoning(item, provider_id=provider_id))
+                encoded.append(self._encode_reasoning(item, provider_id))
             elif isinstance(item, LLMProviderItem):
                 check_native_compatibility(
-                    item.native,
-                    protocol=self.protocol,
-                    provider_id=provider_id,
+                    item.native, protocol=self.protocol, provider_id=provider_id
                 )
-                if item.provider_type.startswith("message.content."):
-                    raise ProviderUnsupportedError(
-                        "Preserved unknown message content block cannot be replayed "
-                        "as a top-level Responses input item",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                    )
                 if not isinstance(item.native.payload, dict):
-                    raise ProviderUnsupportedError(
+                    raise self._unsup(
                         "Responses LLMProviderItem native payload must be a JSON object",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
+                        provider_id,
                     )
                 encoded.append(dict(item.native.payload))
         return encoded
 
-    def _encode_message_part(
-        self,
-        part: LLMContent,
-        *,
-        role: str,
-        provider_id: str | None,
+    def _encode_msg_part(
+        self, part: LLMContent, role: str, provider_id: str | None
     ) -> dict[str, Any]:
         if role == "assistant":
             if isinstance(part, TextContent):
@@ -559,29 +440,29 @@ class OpenAIResponsesAdapter:
                 if part.annotations:
                     obj["annotations"] = list(part.annotations)
                 return obj
-            raise ProviderUnsupportedError(
+            raise self._unsup(
                 f"Responses assistant message does not support {type(part).__name__}",
-                provider_id=provider_id,
-                protocol=self.protocol,
+                provider_id,
             )
-        return self._encode_input_part(part, provider_id=provider_id)
+        return self._encode_input_part(part, provider_id)
 
     def _encode_input_part(
-        self,
-        part: LLMContent,
-        *,
-        provider_id: str | None,
+        self, part: LLMContent, provider_id: str | None
     ) -> dict[str, Any]:
         if isinstance(part, TextContent):
             return {"type": "input_text", "text": part.text}
+        if isinstance(part, (AudioContent, VideoContent)):
+            raise self._unsup(
+                f"OpenAI Responses API does not support {type(part).__name__} input",
+                provider_id,
+            )
+        src = part.source
+        if isinstance(src, AssetSource):
+            raise self._unsup(
+                "Unresolved AssetSource is not supported; resolve before calling provider",
+                provider_id,
+            )
         if isinstance(part, ImageContent):
-            src = part.source
-            if isinstance(src, AssetSource):
-                raise ProviderUnsupportedError(
-                    "Unresolved AssetSource is not supported; resolve before calling provider",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
             img: dict[str, Any] = {"type": "input_image"}
             if isinstance(src, URLSource):
                 img["image_url"] = src.url
@@ -596,53 +477,33 @@ class OpenAIResponsesAdapter:
                 img["detail"] = part.detail
             return img
         if isinstance(part, FileContent):
-            src = part.source
-            if isinstance(src, AssetSource):
-                raise ProviderUnsupportedError(
-                    "Unresolved AssetSource is not supported; resolve before calling provider",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
-            file_part: dict[str, Any] = {"type": "input_file"}
+            fp: dict[str, Any] = {"type": "input_file"}
             if isinstance(src, URLSource):
-                file_part["file_url"] = src.url
+                fp["file_url"] = src.url
             elif isinstance(src, DataSource):
-                file_part["file_data"] = f"data:{src.mime_type};base64,{src.data}"
+                fp["file_data"] = f"data:{src.mime_type};base64,{src.data}"
                 if part.filename is not None:
-                    file_part["filename"] = part.filename
+                    fp["filename"] = part.filename
             elif isinstance(src, ProviderSource):
                 check_provider_source(
                     src, protocol=self.protocol, provider_id=provider_id
                 )
-                file_part["file_id"] = src.file_id
-            return file_part
-        if isinstance(part, (AudioContent, VideoContent)):
-            raise ProviderUnsupportedError(
-                f"OpenAI Responses API does not support {type(part).__name__} input",
-                provider_id=provider_id,
-                protocol=self.protocol,
-            )
-        raise ProviderUnsupportedError(
-            f"Unsupported content part: {type(part).__name__}",
-            provider_id=provider_id,
-            protocol=self.protocol,
+                fp["file_id"] = src.file_id
+            return fp
+        raise self._unsup(
+            f"Unsupported content part: {type(part).__name__}", provider_id
         )
 
     def _encode_tool_result(
-        self,
-        item: LLMToolResult,
-        *,
-        provider_id: str | None,
+        self, item: LLMToolResult, provider_id: str | None
     ) -> dict[str, Any]:
         output: str | list[dict[str, Any]]
         if item.content:
-            if len(item.content) == 1 and isinstance(item.content[0], TextContent):
-                output = item.content[0].text
-            else:
-                output = [
-                    self._encode_input_part(part, provider_id=provider_id)
-                    for part in item.content
-                ]
+            output = (
+                item.content[0].text
+                if len(item.content) == 1 and isinstance(item.content[0], TextContent)
+                else [self._encode_input_part(p, provider_id) for p in item.content]
+            )
         elif item.structured_content is not None:
             output = json.dumps(item.structured_content, ensure_ascii=False)
         else:
@@ -654,39 +515,28 @@ class OpenAIResponsesAdapter:
         }
 
     def _encode_reasoning(
-        self,
-        item: LLMReasoning,
-        *,
-        provider_id: str | None,
+        self, item: LLMReasoning, provider_id: str | None
     ) -> dict[str, Any]:
         if item.native is not None:
             check_native_compatibility(
-                item.native,
-                protocol=self.protocol,
-                provider_id=provider_id,
+                item.native, protocol=self.protocol, provider_id=provider_id
             )
             if isinstance(item.native.payload, dict):
                 return dict(item.native.payload)
-
         if item.encrypted_content is not None and provider_id is None:
-            raise ProviderUnsupportedError(
+            raise self._unsup(
                 "Replaying encrypted_content requires an explicit provider_id on "
                 "the provider connection",
-                provider_id=None,
-                protocol=self.protocol,
+                None,
             )
-
         if item.signature is not None:
-            raise ProviderUnsupportedError(
+            raise self._unsup(
                 "OpenAI Responses reasoning does not support cross-provider signature replay",
-                provider_id=provider_id,
-                protocol=self.protocol,
+                provider_id,
             )
-
-        summary = [{"type": "summary_text", "text": text} for text in item.summary]
+        summary = [{"type": "summary_text", "text": t} for t in item.summary]
         if not summary and item.text is not None:
             summary = [{"type": "summary_text", "text": item.text}]
-
         obj: dict[str, Any] = {"type": "reasoning", "summary": summary}
         if item.id is not None:
             obj["id"] = item.id
@@ -695,11 +545,7 @@ class OpenAIResponsesAdapter:
         return obj
 
     def _encode_output_options(
-        self,
-        body: dict[str, Any],
-        request: LLMRequest,
-        *,
-        provider_id: str | None,
+        self, body: dict[str, Any], request: LLMRequest, provider_id: str | None
     ) -> None:
         opts = request.output_options
         if (
@@ -707,40 +553,28 @@ class OpenAIResponsesAdapter:
             or opts.audio is not None
             or opts.image is not None
         ):
-            raise ProviderUnsupportedError(
+            raise self._unsup(
                 "OpenAI Responses adapter only supports text output_options directly",
-                provider_id=provider_id,
-                protocol=self.protocol,
+                provider_id,
             )
-
         fmt = opts.text_format
-        if isinstance(fmt, LLMTextFormat):
-            return
         if isinstance(fmt, LLMJsonFormat):
             body["text"] = {"format": {"type": "json_object"}}
-            return
-        if isinstance(fmt, LLMJsonSchemaFormat):
-            fmt_obj: dict[str, Any] = {
-                "type": "json_schema",
-                "name": fmt.name,
-                "schema": (
-                    prepare_strict_json_schema(fmt.json_schema)
-                    if fmt.strict is True
-                    else fmt.json_schema
-                ),
-                "strict": fmt.strict,
+        elif isinstance(fmt, LLMJsonSchemaFormat):
+            body["text"] = {
+                "format": {"type": "json_schema", **encode_json_schema_format(fmt)}
             }
-            if fmt.description is not None:
-                fmt_obj["description"] = fmt.description
-            body["text"] = {"format": fmt_obj}
+        elif not isinstance(fmt, LLMTextFormat):
+            raise self._unsup(
+                f"Unsupported text_format: {type(fmt).__name__}", provider_id
+            )
 
-    def _decode_output_item(
+    def _decode_item(
         self,
         raw: dict[str, Any],
-        *,
         provider_id: str | None,
         request_id: str | None,
-    ) -> tuple[list[LLMOutputItem], list[str]]:
+    ) -> tuple[LLMOutputItem | None, list[str]]:
         native_pid = provider_id if provider_id is not None else ""
         item_type = raw.get("type")
         item_id = raw["id"] if isinstance(raw.get("id"), str) else None
@@ -748,22 +582,20 @@ class OpenAIResponsesAdapter:
         if item_type == "message":
             raw_content = raw.get("content", [])
             if not isinstance(raw_content, list):
-                raise ProviderProtocolError(
+                raise self._proto(
                     "Responses message item 'content' must be a list",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
+                    provider_id,
+                    request_id,
                 )
             parts: list[LLMContent] = []
             refusals: list[str] = []
-            unknown_items: list[LLMOutputItem] = []
+            has_unknown = False
             for part in raw_content:
                 if not isinstance(part, dict):
-                    raise ProviderProtocolError(
+                    raise self._proto(
                         "Responses message content entry must be an object",
-                        provider_id=provider_id,
-                        protocol=self.protocol,
-                        request_id=request_id,
+                        provider_id,
+                        request_id,
                     )
                 part_type = part.get("type")
                 if part_type == "output_text":
@@ -777,72 +609,66 @@ class OpenAIResponsesAdapter:
                     if isinstance(text, str):
                         parts.append(TextContent(text=text, annotations=annotations))
                 elif part_type == "refusal":
-                    refusal_text = part.get("refusal")
-                    if isinstance(refusal_text, str) and refusal_text:
-                        refusals.append(refusal_text)
+                    if isinstance(part.get("refusal"), str) and part["refusal"]:
+                        refusals.append(part["refusal"])
                 else:
-                    block_type = (
-                        part_type
-                        if isinstance(part_type, str) and part_type
-                        else "unknown"
-                    )
-                    unknown_items.append(
-                        LLMProviderItem(
-                            provider_type=f"message.content.{block_type}",
-                            id=item_id,
-                            native=LLMNativeData(
-                                provider_id=native_pid,
-                                protocol=self.protocol,
-                                payload=dict(part),
-                            ),
-                        )
-                    )
+                    has_unknown = True
 
-            decoded_items: list[LLMOutputItem] = []
-            if parts:
-                decoded_items.append(
-                    LLMMessage(role="assistant", content=tuple(parts), id=item_id)
+            if has_unknown:
+                return (
+                    LLMProviderItem(
+                        provider_type="message",
+                        id=item_id,
+                        native=LLMNativeData(
+                            provider_id=native_pid,
+                            protocol=self.protocol,
+                            payload=dict(raw),
+                        ),
+                    ),
+                    refusals,
                 )
-            decoded_items.extend(unknown_items)
-            return decoded_items, refusals
+            if not parts:
+                return None, refusals
+            return (
+                LLMMessage(role="assistant", content=tuple(parts), id=item_id),
+                refusals,
+            )
 
         if item_type == "function_call":
-            call_id = raw.get("call_id")
-            name = raw.get("name")
-            arguments = raw.get("arguments", "")
+            call_id, name, args = (
+                raw.get("call_id"),
+                raw.get("name"),
+                raw.get("arguments", ""),
+            )
             if (
                 not isinstance(call_id, str)
                 or not call_id
                 or not isinstance(name, str)
                 or not name
-                or not isinstance(arguments, str)
+                or not isinstance(args, str)
             ):
-                raise ProviderProtocolError(
+                raise self._proto(
                     "Responses function_call missing valid call_id, name, or arguments",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                    request_id=request_id,
+                    provider_id,
+                    request_id,
                 )
-            has_extra = any(k not in _STANDARD_FUNCTION_CALL_KEYS for k in raw)
-            tc_native = (
-                LLMNativeData(
-                    provider_id=native_pid,
-                    protocol=self.protocol,
-                    payload=dict(raw),
-                )
-                if has_extra
-                else None
-            )
+            has_extra = any(k not in _STD_FC_KEYS for k in raw)
             return (
-                [
-                    LLMToolCall(
-                        call_id=call_id,
-                        name=name,
-                        arguments=arguments,
-                        id=item_id,
-                        native=tc_native,
-                    )
-                ],
+                LLMToolCall(
+                    call_id=call_id,
+                    name=name,
+                    arguments=args,
+                    id=item_id,
+                    native=(
+                        LLMNativeData(
+                            provider_id=native_pid,
+                            protocol=self.protocol,
+                            payload=dict(raw),
+                        )
+                        if has_extra
+                        else None
+                    ),
+                ),
                 [],
             )
 
@@ -850,75 +676,62 @@ class OpenAIResponsesAdapter:
             raw_summary = raw.get("summary", [])
             summary = (
                 tuple(
-                    entry["text"]
-                    for entry in raw_summary
-                    if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+                    e["text"]
+                    for e in raw_summary
+                    if isinstance(e, dict) and isinstance(e.get("text"), str)
                 )
                 if isinstance(raw_summary, list)
                 else ()
             )
             raw_content = raw.get("content")
-            reasoning_text: str | None = None
-            if isinstance(raw_content, list):
-                chunks = [
-                    entry["text"]
-                    for entry in raw_content
-                    if isinstance(entry, dict) and isinstance(entry.get("text"), str)
+            chunks = (
+                [
+                    e["text"]
+                    for e in raw_content
+                    if isinstance(e, dict) and isinstance(e.get("text"), str)
                 ]
-                if chunks:
-                    reasoning_text = "".join(chunks)
-
-            encrypted = (
-                raw["encrypted_content"]
-                if isinstance(raw.get("encrypted_content"), str)
-                else None
+                if isinstance(raw_content, list)
+                else []
             )
             return (
-                [
-                    LLMReasoning(
-                        text=reasoning_text,
-                        summary=summary,
-                        encrypted_content=encrypted,
-                        id=item_id,
-                        native=LLMNativeData(
-                            provider_id=native_pid,
-                            protocol=self.protocol,
-                            payload=dict(raw),
-                        ),
-                    )
-                ],
-                [],
-            )
-
-        if not isinstance(item_type, str) or not item_type:
-            raise ProviderProtocolError(
-                "Responses output item missing string 'type'",
-                provider_id=provider_id,
-                protocol=self.protocol,
-                request_id=request_id,
-            )
-
-        return (
-            [
-                LLMProviderItem(
-                    provider_type=item_type,
+                LLMReasoning(
+                    text="".join(chunks) if chunks else None,
+                    summary=summary,
+                    encrypted_content=(
+                        raw["encrypted_content"]
+                        if isinstance(raw.get("encrypted_content"), str)
+                        else None
+                    ),
                     id=item_id,
                     native=LLMNativeData(
                         provider_id=native_pid,
                         protocol=self.protocol,
                         payload=dict(raw),
                     ),
-                )
-            ],
+                ),
+                [],
+            )
+
+        if not isinstance(item_type, str) or not item_type:
+            raise self._proto(
+                "Responses output item missing string 'type'", provider_id, request_id
+            )
+        return (
+            LLMProviderItem(
+                provider_type=item_type,
+                id=item_id,
+                native=LLMNativeData(
+                    provider_id=native_pid,
+                    protocol=self.protocol,
+                    payload=dict(raw),
+                ),
+            ),
             [],
         )
 
     @staticmethod
-    def _resolve_finish_reason(
-        *,
-        status: str,
-        incomplete_details: Any,
-        output: list[LLMOutputItem],
+    def _finish_reason(
+        status: str, incomplete_details: Any, output: list[LLMOutputItem]
     ) -> LLMFinishReason:
         if status == "incomplete":
             reason = (
@@ -931,38 +744,17 @@ class OpenAIResponsesAdapter:
             if reason == "content_filter":
                 return "content_filter"
             return "other"
-        if any(isinstance(item, LLMToolCall) for item in output):
-            return "tool_calls"
-        return "stop"
-
-    @staticmethod
-    def _parse_usage(raw: Any) -> LLMUsage | None:
-        if not isinstance(raw, dict):
-            return None
-        output_details = raw.get("output_tokens_details")
-        input_details = raw.get("input_tokens_details")
-        reasoning_tokens = (
-            output_details.get("reasoning_tokens")
-            if isinstance(output_details, dict)
-            else None
-        )
-        cache_read_tokens = (
-            input_details.get("cached_tokens")
-            if isinstance(input_details, dict)
-            else None
-        )
-        return LLMUsage(
-            input_tokens=raw.get("input_tokens"),
-            output_tokens=raw.get("output_tokens"),
-            total_tokens=raw.get("total_tokens"),
-            reasoning_tokens=reasoning_tokens,
-            cache_read_tokens=cache_read_tokens,
-            native=dict(raw),
+        return (
+            "tool_calls"
+            if any(isinstance(item, LLMToolCall) for item in output)
+            else "stop"
         )
 
     @staticmethod
     def _event_item_key(payload: dict[str, Any]) -> str:
         item_id = payload.get("item_id")
-        if isinstance(item_id, str) and item_id:
-            return item_id
-        return f"item_{payload.get('output_index', 0)}"
+        return (
+            item_id
+            if isinstance(item_id, str) and item_id
+            else f"item_{payload.get('output_index', 0)}"
+        )

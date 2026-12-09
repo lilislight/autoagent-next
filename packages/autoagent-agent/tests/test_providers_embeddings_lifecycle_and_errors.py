@@ -385,7 +385,7 @@ async def test_error_classification_no_retries_credential_redaction_and_bug_prop
         input=(LLMMessage(role="user", content=(TextContent(text="hi"),)),),
     )
 
-    # 1. Timeout -> ProviderTimeoutError, retryable=True, no implicit retry, no secret leak
+    # 1. Timeout containing secret -> redacted and __cause__ suppressed to prevent traceback leak (R14)
     def timeout_handler(r: httpx.Request) -> httpx.Response:
         nonlocal call_count
         call_count += 1
@@ -399,7 +399,7 @@ async def test_error_classification_no_retries_credential_redaction_and_bug_prop
     assert t_err.value.retryable is True
     assert t_err.value.provider_id == "conn-sec"
     assert t_err.value.protocol == "openai.chat_completions"
-    assert isinstance(t_err.value.__cause__, httpx.ReadTimeout)
+    assert t_err.value.__cause__ is None
     assert secret_key not in str(t_err.value)
     await p1._client.aclose()
 

@@ -1,8 +1,11 @@
 """Protocol-agnostic Server-Sent Events (SSE) parser."""
 
 import codecs
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+
+_LINE_ENDING_RE = re.compile(r"\r\n|\r|\n")
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,8 +35,7 @@ class SSEParser:
         """Feed raw bytes from the HTTP stream and return any completed SSE events."""
         if not chunk:
             return []
-        text = self._decoder.decode(chunk, final=False)
-        return self._feed_text(text)
+        return self._feed_text(self._decoder.decode(chunk, final=False))
 
     def finish(self) -> list[SSEEvent]:
         """Flush decoder state at EOF; incomplete trailing events are not dispatched."""
@@ -49,58 +51,26 @@ class SSEParser:
             return []
         if not self._started:
             self._started = True
-            if text.startswith("\ufeff"):
-                text = text[1:]
-                if not text:
-                    return []
-
-        events: list[SSEEvent] = []
-        idx = 0
-        length = len(text)
+            text = text.removeprefix("\ufeff")
+            if not text:
+                return []
 
         if self._pending_cr:
             self._pending_cr = False
-            if text[0] == "\n":
-                idx = 1
+            text = text.removeprefix("\n")
+            if not text:
+                return []
 
-        while idx < length:
-            ch = text[idx]
-            if ch == "\r":
-                line = self._line_buf
-                self._line_buf = ""
-                dispatched = self._process_line(line)
-                if dispatched is not None:
-                    events.append(dispatched)
-                if idx + 1 < length:
-                    if text[idx + 1] == "\n":
-                        idx += 2
-                    else:
-                        idx += 1
-                else:
-                    self._pending_cr = True
-                    idx += 1
-            elif ch == "\n":
-                line = self._line_buf
-                self._line_buf = ""
-                dispatched = self._process_line(line)
-                if dispatched is not None:
-                    events.append(dispatched)
-                idx += 1
-            else:
-                next_cr = text.find("\r", idx)
-                next_lf = text.find("\n", idx)
-                if next_cr == -1 and next_lf == -1:
-                    self._line_buf += text[idx:]
-                    break
-                if next_cr == -1:
-                    end = next_lf
-                elif next_lf == -1:
-                    end = next_cr
-                else:
-                    end = min(next_cr, next_lf)
-                self._line_buf += text[idx:end]
-                idx = end
+        events: list[SSEEvent] = []
+        if text.endswith("\r"):
+            self._pending_cr = True
+        parts = _LINE_ENDING_RE.split(self._line_buf + text)
+        self._line_buf = parts.pop()
 
+        for line in parts:
+            dispatched = self._process_line(line)
+            if dispatched is not None:
+                events.append(dispatched)
         return events
 
     def _process_line(self, line: str) -> SSEEvent | None:
@@ -109,11 +79,8 @@ class SSEParser:
         if line.startswith(":"):
             return None
 
-        if ":" in line:
-            field_name, value = line.split(":", 1)
-            value = value.removeprefix(" ")
-        else:
-            field_name, value = line, ""
+        field_name, sep, value = line.partition(":")
+        value = value.removeprefix(" ") if sep else ""
 
         if field_name == "data":
             self._data_lines.append(value)
@@ -131,7 +98,6 @@ class SSEParser:
             self._event_type = None
             self._retry = None
             return None
-
         event = SSEEvent(
             data="\n".join(self._data_lines),
             event=self._event_type,

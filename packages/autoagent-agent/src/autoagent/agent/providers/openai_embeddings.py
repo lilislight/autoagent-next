@@ -11,7 +11,10 @@ from autoagent.agent.models import (
     EmbeddingVector,
     TextContent,
 )
-from autoagent.agent.providers._openai_common import parse_openai_error
+from autoagent.agent.providers._openai_common import (
+    parse_openai_error,
+    resolve_response_model,
+)
 from autoagent.agent.providers.base import (
     HTTPRequestSpec,
     extract_request_id,
@@ -41,10 +44,7 @@ class OpenAIEmbeddingsAdapter:
         self._query = dict(query) if query is not None else {}
 
     def build_request(
-        self,
-        request: EmbeddingRequest,
-        *,
-        provider_id: str | None = None,
+        self, request: EmbeddingRequest, *, provider_id: str | None = None
     ) -> HTTPRequestSpec:
         if request.task_type is not None:
             raise ProviderUnsupportedError(
@@ -53,18 +53,14 @@ class OpenAIEmbeddingsAdapter:
                 protocol=self.protocol,
             )
 
-        encoded_input = self._encode_input(request.input, provider_id=provider_id)
         body: dict[str, Any] = {
             "model": request.model,
-            "input": encoded_input,
+            "input": self._encode_input(request.input, provider_id),
         }
-
-        if request.dimensions is not None:
-            body["dimensions"] = request.dimensions
-        if request.encoding_format is not None:
-            body["encoding_format"] = request.encoding_format
-        if request.user is not None:
-            body["user"] = request.user
+        for attr in ("dimensions", "encoding_format", "user"):
+            val = getattr(request, attr)
+            if val is not None:
+                body[attr] = val
 
         body = merge_provider_options(
             body,
@@ -72,7 +68,6 @@ class OpenAIEmbeddingsAdapter:
             protocol=self.protocol,
             provider_id=provider_id,
         )
-
         return HTTPRequestSpec(
             method="POST",
             path=self._path,
@@ -108,8 +103,7 @@ class OpenAIEmbeddingsAdapter:
                     protocol=self.protocol,
                     request_id=request_id,
                 )
-            index = entry.get("index")
-            raw_embedding = entry.get("embedding")
+            index, raw_emb = entry.get("index"), entry.get("embedding")
             if not isinstance(index, int) or isinstance(index, bool):
                 raise ProviderProtocolError(
                     "Embeddings data entry missing integer 'index'",
@@ -117,13 +111,12 @@ class OpenAIEmbeddingsAdapter:
                     protocol=self.protocol,
                     request_id=request_id,
                 )
-            if isinstance(raw_embedding, str):
-                values: tuple[float, ...] | str = raw_embedding
-            elif isinstance(raw_embedding, list) and all(
-                isinstance(x, (int, float)) and not isinstance(x, bool)
-                for x in raw_embedding
+            if isinstance(raw_emb, str):
+                values: tuple[float, ...] | str = raw_emb
+            elif isinstance(raw_emb, list) and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in raw_emb
             ):
-                values = tuple(float(x) for x in raw_embedding)
+                values = tuple(float(x) for x in raw_emb)
             else:
                 raise ProviderProtocolError(
                     "Embeddings data entry 'embedding' must be a list of numbers or string",
@@ -143,20 +136,17 @@ class OpenAIEmbeddingsAdapter:
             if isinstance(raw_usage, dict)
             else None
         )
-
-        metadata: dict[str, Any] = {}
-        if request_id is not None:
-            metadata["request_id"] = request_id
-
         return EmbeddingResponse(
-            model=(
-                payload["model"]
-                if isinstance(payload.get("model"), str) and payload["model"]
-                else request.model
+            model=resolve_response_model(
+                payload.get("model"),
+                request_model=request.model,
+                provider_options=request.provider_options,
+                protocol=self.protocol,
+                provider_id=provider_id,
             ),
             vectors=tuple(vectors),
             usage=usage,
-            provider_metadata=metadata,
+            provider_metadata={"request_id": request_id} if request_id else {},
         )
 
     def parse_error(
@@ -175,45 +165,21 @@ class OpenAIEmbeddingsAdapter:
             response_headers=response_headers,
         )
 
-    def _encode_input(
-        self,
-        value: Any,
-        *,
-        provider_id: str | None,
-    ) -> str | list[str]:
+    def _encode_input(self, value: Any, provider_id: str | None) -> str | list[str]:
         if isinstance(value, str):
             return value
         if isinstance(value, EmbeddingItem):
-            return self._encode_embedding_item(value, provider_id=provider_id)
-        if isinstance(value, tuple):
-            return [
-                (
-                    entry
-                    if isinstance(entry, str)
-                    else self._encode_embedding_item(entry, provider_id=provider_id)
-                )
-                for entry in value
-            ]
-        raise ProviderUnsupportedError(
-            f"Unsupported embedding input type: {type(value).__name__}",
-            provider_id=provider_id,
-            protocol=self.protocol,
-        )
+            return self._encode_item(value, provider_id)
+        return [
+            entry if isinstance(entry, str) else self._encode_item(entry, provider_id)
+            for entry in value
+        ]
 
-    def _encode_embedding_item(
-        self,
-        item: EmbeddingItem,
-        *,
-        provider_id: str | None,
-    ) -> str:
-        text_parts: list[str] = []
-        for part in item.content:
-            if not isinstance(part, TextContent):
-                raise ProviderUnsupportedError(
-                    "OpenAI-compatible Embeddings adapter does not support "
-                    f"multimodal {type(part).__name__} input",
-                    provider_id=provider_id,
-                    protocol=self.protocol,
-                )
-            text_parts.append(part.text)
-        return "".join(text_parts)
+    def _encode_item(self, item: EmbeddingItem, provider_id: str | None) -> str:
+        if not all(isinstance(part, TextContent) for part in item.content):
+            raise ProviderUnsupportedError(
+                "OpenAI-compatible Embeddings adapter does not support multimodal input",
+                provider_id=provider_id,
+                protocol=self.protocol,
+            )
+        return "".join(p.text for p in item.content if isinstance(p, TextContent))
