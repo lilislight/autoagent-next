@@ -35,3 +35,29 @@
 - 取舍：调用者需提前准备有效来源；实际协议兼容缺口通过首批实现和 fixture 发现，Phase 1 不提前修改。
 
 相关记录：[设计评审](reviews/PHASE2-DESIGN-REVIEW.md)、[正式需求](requirements/PHASE2.md)。
+
+## AD-005 — Tool 是能力，函数输出与 LLM 交互结果分离
+
+- 日期：2026-12-09
+- 状态：已确认；对 Phase 1 ToolOutput、LLMToolResult 的定向变更，以及 Phase 2 对应编码逻辑的后续增量授权（历史验收仍有效）。
+- 决策：统一 Tool 契约、隐式 FunctionTool 和可选 @tool；原生 Python 依赖绑定、同步直接执行/异步 await。删除 ToolOutput、LLMToolResult.structured_content 和 metadata；直接复用 LLMContent，保留 is_error 及原有交互身份/native 字段。参数错误与执行错误转为模型可读结果，不引入自定义业务异常体系。
+- 原因：普通方法返回值就是输出，MCP 协议结果包装不应强加给所有本地 Tool。错误标志有真实厂商协议价值，工具开发者无需维护它。
+- 取舍：不保留通用结构化/应用侧 artifact 双通道；MCP 扩展由未来适配层处理，原生结构化数据转换为内容。已验收 Provider 仅修改工具结果相关部分。
+
+## AD-006 — ToolSet 是纯集合，Policy 绑定在 Tool 实例
+
+- 日期：2026-12-09
+- 状态：已确认
+- 决策：名称唯一、动态增删替换的 ToolSet 不负责执行与权限；一个 Tool 至多一个 Policy，多个实例可共享。实例支持运行中更换或解除引用；声明式配置按不可变值使用，替换而非原地编辑共享对象。装饰器可提供默认绑定。保留声明式及普通同步/异步函数式决策。
+- 原因：Agent App 需实时修改权限及工具绑定；按实例持有引用避免为不同 Agent 重复定义业务函数、避免共享配置被意外编辑。
+- 取舍：共享实例的绑定变化对该实例的所有持有者可见；独立权限的使用者创建独立 Tool 实例。外部编排决定等待调用的重新授权与已发布工具绑定。
+
+## AD-007 — 保留 V2 权限表达能力，移除 V2 运行环境耦合
+
+- 日期：2026-12-09
+- 状态：已确认
+- 决策：保留 allow/ask/deny、全匹配优先级、Condition/Rule、默认值、explain、函数式 Policy；消费有效参数、定义、可信外部 Context、可选 Tool 自定义 Operation/Schema。权限判断独立入口，不给 Tool 增加 check_permission，不由 ToolSet 执行。参考 V2 同一准备结果生成执行参数与 JSON 权限事实；不得因重复解析改变被授权的实际参数。
+- 原因：保留资源级及参数级权限、共享策略和 UI 配置能力，而不引入 ToolContext、ApprovalMode、宿主及 Runtime 耦合。
+- 取舍：不实现审批或跨恢复边界授权协议；具体参数准备接口需要通过可执行示例验证。缺失 Operation 不表示安全；具体工具负责真实副作用和资源一致性。
+
+相关记录：[Phase 3 正式需求](requirements/PHASE3.md)、[Phase 3 设计评审](reviews/PHASE3-DESIGN-REVIEW.md)。

@@ -20,7 +20,7 @@
 
 1. **模型与多模态契约（`models`）**：与具体 SDK 解耦、厂商中立、精简可扩展的统一 LLM / Embedding / 多模态 / 流式 / 结构化输出数据模型。
 2. **Provider 适配层（`providers`）**：统一调用与流式接口、错误分类与具体模型协议适配。
-3. **工具与权限策略（`tools`）**：工具定义、参数校验、执行边界、声明式权限策略与运行时上下文注入。
+3. **工具与权限策略（`tools`）**：工具定义、参数校验、执行、纯工具集合与独立权限策略。
 4. **Core 集成与 Agent 编排**：基于 `autoagent-core` 的能力组合与编排（具体范围待定义）。
 5. **长对话历史与上下文工程**：长对话表示、视图管理、估算与压缩（具体范围待定义）。
 
@@ -85,7 +85,7 @@
 
 - `LLMMessage(type="message", role, content, id=None, native=None)`：`role` 为 `"system" | "developer" | "user" | "assistant"`，`content` 为非空 `tuple[LLMContent, ...]`。
 - `LLMToolCall(type="tool_call", call_id, name, arguments, id=None, native=None)`：`arguments: str` 保持原始未解析 JSON 字符串。
-- `LLMToolResult(type="tool_result", call_id, name=None, content=(), structured_content=None, is_error=False, metadata={}, id=None, native=None)`：支持可选 `name`（兼容 Gemini 等要求携带函数名的协议）、多模态 `content` 与直接的 `structured_content: Any = None`。
+- `LLMToolResult(type="tool_result", call_id, name=None, content, is_error=False, id=None, native=None)`：支持可选 `name`（兼容要求函数名的协议）、多模态 `content: tuple[LLMContent, ...]` 与错误状态。Phase 3 经负责人确认移除 structured_content、metadata；普通结构化返回值转换为 JSON 文本内容，is_error 保留用于协议语义。
 - `LLMReasoning(type="reasoning", text=None, summary=(), signature=None, encrypted_content=None, redacted=False, id=None, native=None)`：兼容明文思考、摘要、签名（Anthropic / Gemini）、密文回放（OpenAI）及脱敏/隐藏思考块。
 - `LLMProviderItem(type="provider_item", provider_type, native, id=None)`：厂商专属扩展项（如 hosted tool 活动），不伪装为本地 `LLMToolCall`。
 - `LLMItem`（以上 5 类的 `type` 判别联合）与 `LLMOutputItem`（除 `LLMToolResult` 外的 4 类判别联合）。
@@ -115,14 +115,13 @@
 - `LLMStreamCompleted(type="completed", response: LLMResponse)`：终态权威响应。
 - `LLMStreamChunk`：以上 3 类的 `type` 判别联合。增量与单项事件仅用于过程观测，`LLMStreamCompleted.response` 为唯一权威结果。
 
-### 4.6 Embedding 与工具输出（`embedding.py`、`tool.py`）
+### 4.6 Embedding（`embedding.py`）
 
 - **`embedding.py`**：
   - `EmbeddingItem(content: tuple[LLMContent, ...])`（多模态单条输入）
   - `EmbeddingRequest(model, input, dimensions=None, encoding_format=None, task_type=None, user=None, provider_options=())`：`input` 支持单条或批量 `str` / `EmbeddingItem`，直接复用 `LLMProviderOptions`。
   - `EmbeddingVector(index: int, values: tuple[float, ...] | str)`、`EmbeddingUsage`、`EmbeddingResponse(model, vectors, usage=None, provider_metadata={})`。
-- **`tool.py`**：
-  - `ToolOutput(content=(), structured_content=None, is_error=False, metadata={})`：承载尚未绑定 `call_id` 的工具执行结果。
+- Phase 3 移除独立 ToolOutput 模型及其导出；工具函数直接返回普通 Python 数据或已有 LLMContent。
 
 ## 5. Provider 适配层（`providers`）
 
@@ -161,18 +160,43 @@ Provider 是独立于 Core Runtime 和宿主应用的模型调用基础设施，
 - Native Data 与 ProviderSource 应结合原连接和协议身份处理；支持的同协议回放不得静默丢失信息，不兼容数据明确报告，跨 Provider 历史投影留待后续。原生载荷采用 JSON-compatible 数据，不保存 HTTPX Client 等运行时对象。
 - 首批实现 OpenAI-compatible Chat Completions、OpenAI Responses、OpenAI-compatible Embeddings。其他厂商或协议的实际能力差异后续以 Adapter 扩展处理；兼容协议不代表所有厂商扩展均已支持。
 
-Phase 1 Models 保持现有契约；通过真实协议 fixture 验证表达能力。如果确实存在缺失，提供具体用例和最小修改提议，待负责人确认后再调整，不因实现便利预先修改。
+Phase 1/2 的历史验收保留。Phase 3 已批准的唯一相关契约调整见 §4.3、§4.6 和 §6：Chat/Responses ToolResult 编码只消费 content，移除 structured_content fallback；其他协议行为不变。is_error 对无专用字段的协议不新增虚构 wire 字段，错误正文仍可见。其他变化仍需负责人确认。
 
 ## 6. 工具与权限策略（`tools`）
 
-*状态：待设计（Phase 3）。*
+*状态：2026-12-09 负责人确认设计，待实现。实施与验收见 [PHASE3.md](requirements/PHASE3.md)。*
 
-待细化内容：
-- 工具定义模型（`ToolDefinition`）与声明式注册（`@tool`）
-- 参数解析、JSON Schema 校验与错误归一化
-- `ToolSet` 集合边界、子集选择与执行钩子
-- 声明式权限策略（`ToolPolicy`：`allow` / `ask` / `deny`）与审批模式
-- 运行时上下文（`ToolContext`）与外部权限事实注入方式
+### 6.1 职责与组成
+
+Tool 是可被 LLM 调用的能力，不等同于 Python 函数。统一 Tool 契约提供 `definition: LLMToolDefinition` 和异步 `ainvoke` 执行入口，并允许实例绑定一个可替换的 Policy、可选 Operation Resolver/Schema。FunctionTool 是本地函数实现；未来 MCPTool 等独立实现同一契约，不强制继承 FunctionTool 或使用 Pydantic 函数签名推导。ToolSet 只管理集合，Policy 只求值；独立权限评估入口组合 Tool、调用和外部事实。无 Tool.check_permission 方法、无 ToolSet 执行代理。
+
+### 6.2 函数工具
+
+- 普通函数/绑定方法被作为工具使用时隐式转换；可选 `@tool` 用于名称、描述、strict、默认 Policy、可选 Operation 元数据，保留原函数普通调用行为。无需公开 from_callable 工厂或手写 schema+handler 定义方式；允许构建 FunctionTool 实例以指定实例配置。
+- 从签名、注解、默认值和 docstring 推导 LLMToolDefinition 与 Pydantic 参数模型；同一模型生成 Schema 并校验 JSON 参数。遵循 Pydantic 常规转换，缺失注解可用 Any；支持 Annotated、嵌套模型、默认值。未知具名参数报错；支持实际可表达的签名，不因便利增加 V2 的递归类型限制。strict 是 Provider 声明选项，不是本地全局严格校验。
+- 同步 handler 在当前线程直接执行，异步结果正常 await；不默认转线程、不管理调度、超时、重试或并发。资源通过构造函数、类成员、绑定方法、闭包持有；无 ToolContext/ContextVar/依赖注入体系。
+- 普通返回值直接转换成 LLMContent：字符串为 TextContent，JSON 兼容数据（含 Pydantic Model、列表、数值、布尔、None）序列化为 JSON 文本；已有 LLMContent 或其序列直接保留。区分普通列表与内容块序列。不强制返回注解或返回类型校验，不提供自定义 Mapper，不引入 ToolOutput 中间模型。
+- 参数解析错误在 handler 前返回可供模型修正的统一错误结果；handler 异常和无法转换的返回值转换为统一执行错误结果。框架设置 is_error、原 call_id 和可读 TextContent；不要求工具开发者构造错误对象，不引入业务异常类型树。不得吞掉取消/进程控制信号或将权限引擎/框架缺陷伪装为 handler 异常。错误文本不默认包含堆栈、原始敏感输入或凭证。
+- 工具调用结果复用 §4.3 的 LLMToolResult。实际 Provider 支持的媒体类型由其 Adapter 决定；不静默丢弃不可表达的内容。
+
+### 6.3 ToolSet
+
+纯可变字典集合，以 definition.name 为集合内唯一且在注册期间稳定的标识，不增加独立 ID。普通函数隐式转换，Tool 实例直接注册。支持构造、增加、删除、显式同名替换、名称查找、遍历及 definitions；重复注册报错，不同集合可同名。无执行、权限、审批、版本、生命周期、并发、复杂分组或嵌套作用域职责。
+
+### 6.4 权限规则
+
+- Tool 实例至多绑定一个 Policy，多个 Tool 可共享；无 Policy 默认 allow。装饰器默认绑定可以在构建实例时覆盖；运行时可替换、解除绑定（例如 tool.policy = new_policy/None），无需重新创建 Tool 或 ToolSet。声明式规则配置按不可变对象使用，更新用新引用；单独替换不修改其他共享者。应用可批量重新绑定。已开始的执行不因策略更新自动中断，后续权限判断读新引用。
+- ToolDecision 仅 action: allow/ask/deny 与可选 reason。ToolPolicyRule 持有 Condition、decision、可选 id/reason；ToolPolicy 持有 default 和 rules，支持 evaluate/explain 与 callable 形式。支持直接绑定普通同步/异步决策函数（facts -> ToolDecision 或 awaitable），不新增函数式策略类。
+- Condition 沿用 V2 的字段路径、比较、集合、存在、字符串/数组、glob/regex、数值、all/any/not 与数组元素条件。匹配全部规则，deny > ask > allow；default 只在无规则匹配时使用；combine_decisions 可独立使用。explain 使用同一求值逻辑。支持 Python、dict、JSON 配置；YAML 可按实际依赖需要采用安全解析或由调用者转换，不作为强制新增依赖。
+- Policy 消费普通 JSON 兼容 Facts，建议根字段 tool（Definition）、args（有效参数）、context（外部可信事实）、operation（可选）；不固定 Context 结构，不限制通用条件只能访问这几个根字段。不得从 LLM 参数伪造可信事实。Policy 不执行 Tool，不等待审批，不接触 Host/Session/Core。
+
+### 6.5 Operation 与权限/执行组合
+
+ToolOperation(action: str, resource: str | None, attributes: dict[str, JsonValue]) 表达具体工具可预先解析的实际操作。动作名称和资源语义由工具定义，不由框架枚举。Operation Resolver 可从有效参数及工具自身资源生成零或多个 Operation；可选 Operation Schema 描述其权限事实形状（供未来权限编辑器，非 LLM 参数 Schema）。绝大多数工具（包括普通 MCP）不需要二者；缺少 Operation 不代表无副作用。多 Operation 分别评估并合并，避免把不同操作的 action 与 resource 混为一谈；无 Operation 仍执行一次正常评估。
+
+独立入口（如 evaluate_tool_policy）负责组合已准备的工具事实与当前 Policy。逻辑顺序为参数准备 → 权限判断 → 外部按 allow/ask/deny 路由 → 合法执行。参考 V2 _prepare：同一准备过程产生实际 Python 参数与对应 JSON 事实，连续权限判断与执行复用该准备结果，不重新执行 validator/default factory 或偷偷从原始 JSON 再解析出不同参数。具体最小数据结构和方法签名由 Coding Agent 结合可执行示例确定；不可用按 call_id 的隐式共享缓存解决。ainvoke 是底层直接执行能力而非自动审批入口；不可信 LLM 调用必须通过外部权限路由，不得把 deny/ask 当作 allow。权限异常不得回退为 allow。跨审批/挂起时重新确认有效参数、工具绑定、权限及相关资源事实的编排契约留 Phase 4；本阶段不实现审批等待/持久化或声称解决通用沙箱及 TOCTOU。实际资源与声明 Operation 一致由具体工具负责。
+
+不引入 ApprovalMode、ToolContext、ToolHooks、ToolGroup、PolicyManager、OperationManager、注册中心、MCP/Skill 实现、实际文件/命令工具、Core Operator 适配或 Agent Workflow。详见阶段需求与验收。
 
 ## 7. Core 集成与 Agent 编排
 
