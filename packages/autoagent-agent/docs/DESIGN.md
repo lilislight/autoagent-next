@@ -126,13 +126,42 @@
 
 ## 5. Provider 适配层（`providers`）
 
-*状态：待设计（Phase 2）。*
+Provider 是独立于 Core Runtime 和宿主应用的模型调用基础设施，使用 Phase 1 的统一数据模型。Phase 2 采用原生 `httpx`，不依赖厂商 SDK 或 LiteLLM。实施范围及验收见 [PHASE2.md](requirements/PHASE2.md)。
 
-待细化内容：
-- `LLMProvider` 与 `EmbeddingProvider` 抽象协议（`ainvoke` / `astream` / `aclose`）
-- 统一错误体系与可重试语义分类
-- 具体协议适配器（首批覆盖核心测试所需 1–2 个协议）与懒加载边界
-- 生命周期归属原则（调用方拥有客户端生命周期，适配器不擅自持有全局状态）
+### 5.1 职责与组合关系
+
+- **Provider Interface**：分别提供 `LLMProvider`（`ainvoke`、`astream`、`aclose`）和 `EmbeddingProvider`（`ainvoke`、`aclose`）。Provider 实例表示配置完成的模型访问连接及协议语义，可调用该连接支持的多个 Model；不承担模型选择或路由策略。允许用户独立实现接口，不强制继承 HTTP 实现。
+- **HTTP Provider**：组合 Protocol Adapter 与 `httpx.AsyncClient`，管理连接配置、认证、HTTP 执行、超时、资源释放及调用错误。复用必要公共逻辑，但不新增通用 Transport 抽象或复杂继承体系。
+- **Protocol Adapter**：负责统一 Request 到协议 HTTP 请求描述的转换（path、method、headers、query、JSON body），以及响应、流式事件、协议错误与 Native Data 的映射。Adapter 不拥有 Client、凭证或网络 IO，不持有单次调用的可变状态。协议专属的非秘密 header 由 Adapter 表达，连接地址与认证归 HTTP Provider/外部 Client 管理。
+- **SSE Parser**：独立处理 SSE 格式，至少向 Adapter 提供 event 与 data；不解释厂商事件。流式状态仅属于一次调用，具体使用独立 Decoder、生成器或等价方案由实现决定。
+- **调用者**：负责模型选择、资产准备、重试/Fallback、业务结果判断、历史投影及观测/记账。Provider 不承担这些职责。
+
+### 5.2 调用与请求扩展语义
+
+- `ainvoke(request)` 始终进行非流式调用并返回统一 Response；LLM 的 `astream(request)` 始终进行流式调用并产生 `LLMStreamChunk`。方法决定模式；`LLMRequest.streaming` 仅是上层编排提示，不因其与方法不一致而报错或隐式切换。
+- `routing` 不发送至模型 API。Provider 不修改调用者的 Request 或其嵌套数据。
+- `provider_options` 是显式的协议原生 JSON body 覆盖机制。只消费 protocol 匹配、且 provider_id 为 None 或匹配当前连接的选项。先编码公共字段，再合并通用协议 Options，再合并连接专属 Options；同一优先级按声明顺序合并，后者优先。采用浅层字典合并，嵌套值整体替换，不递归合并。
+- 原生 Options 可以覆盖 model、input/messages、tools 等 JSON body 字段，也可以传入统一模型尚未表达的字段。实际发出的请求允许不同于统一 Request 中的字段，这是有意提供的原生协议逃生口，不是自动模型选择。由调用者承担显式覆盖的语义。
+- 最后由实际调用方法决定协议的流式开关，覆盖 Options 中冲突的 stream 值（对不使用 stream 字段的协议由相应请求方式决定）。Options 只进入 JSON body，不控制 HTTP URL、method、headers、query、认证、timeout 或 Client 配置。不以参数名黑名单限制 JSON body 扩展。
+- 不维护模型名能力白名单或全局参数过滤；可表达的请求由服务端判断支持性，当前 Adapter 确实无法表达的统一请求应明确报错，而非静默删除或篡改。
+
+### 5.3 响应与流式终态
+
+- 保留有序输出、原始工具参数字符串、推理、Usage、finish_reason 和可映射的 Native Data。拒答、截断及工具调用是模型结果，不自动转为 ProviderError；Provider 不执行 `LLMResponse.parse()` 或上层业务 Schema 校验。
+- 流式调用成功时仅产生一个 `LLMStreamCompleted`，之后不产生其他 Chunk。其 Response 是唯一权威结果。Delta/Item 为过程观测，不要求所有协议中间事件粒度一致。
+- 增量协议由 Adapter 累积必要内容；提供完整服务端终态的协议优先解码终态。保留可能晚于文本结束到达的 Usage。缺失必要终态、网络中断或远端失败时不得伪造成功 Completed。
+- 流式拒答片段由 Adapter 在单次调用内累积，最终写入 `LLMStreamCompleted.response.refusal`，不新增 RefusalContent 或 refusal Delta kind；本阶段不保证拒答文本实时观测。
+
+### 5.4 资源、错误与协议边界
+
+- Client 复用连接池，支持自建与外部注入，提供异步关闭及上下文管理。Provider 仅关闭自有 Client；单次 HTTP Response/Stream 在正常完成、失败、取消或显式关闭时释放，与 Client 所有权无关。
+- HTTPX timeout 用于网络读写等阶段，不等同于上层任务总时限。取消正常传播。默认不自动重试、重连、Fallback 或切换模型。
+- 提供轻量统一错误契约，区分网络/超时、HTTP/远端、协议失败及不支持的请求；保留适用的原始异常链、provider_id、protocol、HTTP status、request_id、retryable 提示。不得将所有程序异常伪装为网络失败或泄漏凭证。
+- Provider 只消费已准备的媒体来源。未解析 AssetSource 由当前 Adapter 明确报告不支持，调用者负责预先解析为可接受的 URLSource、DataSource 或 ProviderSource；Phase 2 不提供 Asset Resolver 注入钩子，不自行访问本地文件或资源存储。
+- Native Data 与 ProviderSource 应结合原连接和协议身份处理；支持的同协议回放不得静默丢失信息，不兼容数据明确报告，跨 Provider 历史投影留待后续。原生载荷采用 JSON-compatible 数据，不保存 HTTPX Client 等运行时对象。
+- 首批实现 OpenAI-compatible Chat Completions、OpenAI Responses、OpenAI-compatible Embeddings。其他厂商或协议的实际能力差异后续以 Adapter 扩展处理；兼容协议不代表所有厂商扩展均已支持。
+
+Phase 1 Models 保持现有契约；通过真实协议 fixture 验证表达能力。如果确实存在缺失，提供具体用例和最小修改提议，待负责人确认后再调整，不因实现便利预先修改。
 
 ## 6. 工具与权限策略（`tools`）
 

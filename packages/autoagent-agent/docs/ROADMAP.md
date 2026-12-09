@@ -21,7 +21,7 @@
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收 |
-| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 设计讨论中 |
+| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 设计已确认，待实现 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
@@ -37,9 +37,10 @@
 
 ### Phase 2 — Provider 适配层（`providers`）
 
-- **目标**：定义统一的 `LLMProvider` / `EmbeddingProvider` 抽象接口与错误分类，提供懒加载的 Provider 适配实现（首批实现 1–2 个核心测试所需协议）。
-- **约束**：不依赖 `autoagent-core` 未完工能力；Provider SDK 走可选依赖与懒加载；不内置全局配置中心或密钥存储。先输出设计文档评审，确认后再实现。
-- **状态**：设计讨论中。
+- **目标**：实现独立的 LLMProvider / EmbeddingProvider 接口、原生 HTTPX 调用、可组合 Protocol Adapter、轻量 SSE 解析、错误与资源管理；首批覆盖 OpenAI-compatible Chat Completions、OpenAI Responses 和 OpenAI-compatible Embeddings。
+- **约束**：不依赖未完工 Core 能力，不引入厂商 SDK/LiteLLM、独立 Transport 抽象、模型能力数据库、资产解析、路由、自动重试、持久化 Recording 或宿主功能。Phase 1 Models 暂不修改。
+- **状态**：设计经评审及负责人确认，待 Coding Agent 实现。
+- **资料**：[正式需求](requirements/PHASE2.md) · [原始草案](requirements/PHASE2-PROVIDER-DRAFT.md) · [设计评审](reviews/PHASE2-DESIGN-REVIEW.md) · [设计决策](DECISIONS.md)。
 
 ### Phase 3 — 工具与权限策略（`tools`）
 
@@ -57,5 +58,5 @@
 
 ## 5. 下一步
 
-1. 完成 Phase 2（`providers`）架构讨论，定稿 `DESIGN.md` §5 与 `docs/requirements/PHASE2.md`。
-2. 由 Coding Agent 依据定稿文档实现 Phase 2，随后进行评审与验收。
+1. 由 Coding Agent 依据 [PHASE2.md](requirements/PHASE2.md) 与 [DESIGN.md](DESIGN.md) §5 实现 Phase 2，并提交验证报告。
+2. 由 Review Agent 对照已确认的行为契约评审实现及测试，负责人确认验收后进入 Phase 3 设计。
