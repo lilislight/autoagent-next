@@ -326,6 +326,7 @@ class OpenAIChatCompletionsAdapter:
         usage: LLMUsage | None = None
 
         reasoning_parts: list[str] = []
+        reasoning_field: str | None = None
         text_parts: list[str] = []
         annotations: list[dict[str, Any]] = []
         refusal_parts: list[str] = []
@@ -402,12 +403,15 @@ class OpenAIChatCompletionsAdapter:
                     request_id,
                 )
 
-            r_delta = delta.get("reasoning_content") or delta.get("reasoning")
-            if isinstance(r_delta, str) and r_delta:
-                reasoning_parts.append(r_delta)
-                yield LLMStreamDelta(
-                    item_key="reasoning_0", kind="reasoning", delta=r_delta
-                )
+            for field_name in ("reasoning_content", "reasoning"):
+                r_delta = delta.get(field_name)
+                if isinstance(r_delta, str) and r_delta:
+                    reasoning_field = reasoning_field or field_name
+                    reasoning_parts.append(r_delta)
+                    yield LLMStreamDelta(
+                        item_key="reasoning_0", kind="reasoning", delta=r_delta
+                    )
+                    break
 
             c_delta = delta.get("content")
             if isinstance(c_delta, str) and c_delta:
@@ -460,7 +464,7 @@ class OpenAIChatCompletionsAdapter:
 
         message: dict[str, Any] = {"role": "assistant"}
         if reasoning_parts:
-            message["reasoning_content"] = "".join(reasoning_parts)
+            message[reasoning_field or "reasoning_content"] = "".join(reasoning_parts)
         if text_parts:
             message["content"] = "".join(text_parts)
         if annotations:
@@ -715,9 +719,22 @@ class OpenAIChatCompletionsAdapter:
         native_pid = provider_id if provider_id is not None else ""
         keyed_items: list[tuple[str, LLMOutputItem]] = []
 
-        raw_reasoning = message.get("reasoning_content") or message.get("reasoning")
-        if isinstance(raw_reasoning, str) and raw_reasoning:
-            keyed_items.append(("reasoning_0", LLMReasoning(text=raw_reasoning)))
+        for field_name in ("reasoning_content", "reasoning"):
+            raw_reasoning = message.get(field_name)
+            if isinstance(raw_reasoning, str) and raw_reasoning:
+                native = (
+                    LLMNativeData(
+                        provider_id=provider_id,
+                        protocol=self.protocol,
+                        payload={field_name: raw_reasoning},
+                    )
+                    if provider_id is not None
+                    else None
+                )
+                keyed_items.append(
+                    ("reasoning_0", LLMReasoning(text=raw_reasoning, native=native))
+                )
+                break
 
         content_parts: list[LLMContent] = []
         raw_content = message.get("content")

@@ -1,27 +1,28 @@
 # Phase 2 实现与验证报告 — Provider 适配层（`providers`）
 
-> 本报告记录按 [DESIGN.md](../DESIGN.md) §5、[PHASE2.md](../requirements/PHASE2.md)、[DECISIONS.md](../DECISIONS.md)、[第一轮实现审查及确认口径](../reviews/PHASE2-IMPLEMENTATION-REVIEW.md)（R1–R9）、[第二轮实现审查与精简要求](../reviews/PHASE2-IMPLEMENTATION-REVIEW-2.md)（R10–R14 与 §3/§4）以及本轮补充修复与针对性精简要求（R15–R17 与 2.1–2.6）完成 `autoagent.agent.providers` 交付与验证的实际结果。
+> 本报告记录按 [DESIGN.md](../DESIGN.md) §5、[PHASE2.md](../requirements/PHASE2.md)、[DECISIONS.md](../DECISIONS.md)、[第一轮实现审查及确认口径](../reviews/PHASE2-IMPLEMENTATION-REVIEW.md)（R1–R9）、[第二轮实现审查与精简要求](../reviews/PHASE2-IMPLEMENTATION-REVIEW-2.md)（R10–R14 与 §3/§4）以及最终收尾要求（R15–R18 修复、2.1–2.6 针对性精简与 R19–R20 边界记录）完成 `autoagent.agent.providers` 交付与验证的实际结果。
 
 ## 1. 交付摘要
 
-在 `packages/autoagent-agent/src/autoagent/agent/providers/` 下完成了基于原生 `httpx` 的 Provider 适配层、全部审查修复（R1–R17 与 §3）以及针对性代码精简。全程未修改 Phase 1 Models、`src/autoagent/agent/__init__.py`、`packages/autoagent-core/` 或任何设计/决策/需求/评审/路线图文档：
+在 `packages/autoagent-agent/src/autoagent/agent/providers/` 下完成了基于原生 `httpx` 的 Provider 适配层、全部审查修复（R1–R18 与 §3）以及针对性代码精简。全程未修改 Phase 1 Models、`src/autoagent/agent/__init__.py`、`packages/autoagent-core/` 或任何设计/决策/需求/评审/路线图文档：
 
 - **依赖状态**：`packages/autoagent-agent/pyproject.toml` 仅新增运行时依赖 `httpx>=0.28,<1`（锁定 `httpx==0.29.0`），未引入任何厂商 SDK 或 `jsonschema`。
-- **源码模块（9 个文件，共 3274 行）**：`__init__.py`、`base.py`、`errors.py`、`sse.py`、`http.py`、`_openai_common.py`、`openai_chat.py`、`openai_responses.py`、`openai_embeddings.py`。
-- **离线测试（5 个 Provider 测试文件，57 项 Provider 用例；本包共 71 项用例）**：
+- **源码模块（9 个文件，共 3291 行）**：`__init__.py`、`base.py`、`errors.py`、`sse.py`、`http.py`、`_openai_common.py`、`openai_chat.py`、`openai_responses.py`、`openai_embeddings.py`。
+- **离线测试（5 个 Provider 测试文件，59 项 Provider 用例；本包共 73 项用例）**：
   - `tests/test_providers_sse.py`（2 项）
   - `tests/test_providers_openai_chat.py`（15 项）
   - `tests/test_providers_openai_responses.py`（13 项）
   - `tests/test_providers_embeddings_lifecycle_and_errors.py`（6 项）
-  - `tests/test_providers_review_regressions.py`（21 项，完整覆盖 R1–R17 与 §3 全部回归场景）
+  - `tests/test_providers_review_regressions.py`（23 项，完整覆盖 R1–R18 与 §3 全部回归场景）
 
-## 2. 本轮修复记录（R15–R17）
+## 2. 本轮修复记录（R15–R18）
 
 | 审查项 | 修复内容 | 回归测试 |
 | --- | --- | --- |
 | **R15**（显式 `native` 推理字段映射） | `openai_chat.py` 保留匿名 Provider 普通明文 `LLMReasoning(text=...)`（`native=None`）自动编码为 `reasoning_content` 的多轮回放能力；同时在编码含显式 `LLMNativeData` 的 `LLMReasoning` 时恢复 `reasoning` 与 `reasoning_content` 字段名识别与校验 | `test_r10_r15_reasoning_anonymous_replay_and_explicit_native_field` |
 | **R16**（重复 `finish_reason` 后的生成拦截） | `openai_chat.py` 在处理当前 SSE 事件前先记录 `already_finished = finish_reason_raw is not None`，随后对任何在终态之后携带生成增量（`content`/`reasoning`/`tool_calls` 等）的事件均抛 `ProviderProtocolError`（即使该事件重复携带相同的 `finish_reason`）；合法晚到 Usage（`choices=[]`）与空 delta `{}` 继续允许 | `test_r16_chat_rejects_generation_after_finish_reason`（参数化覆盖 `None` 与 `"stop"`）、`test_r16_and_section3_valid_post_finish_model_fallback_audio_and_bad_status` |
 | **R17**（移除未知字段递归拼接） | 删除 `_merge_delta_mapping`，不再对任意未知字符串字段做递归拼接；流式 `tool_calls` 仅对有明确增量语义的 `function.name`、`function.arguments` 与 `custom.input` 进行累积，其他未知字段按最新值覆写 | `test_r11_r12_r17_streaming_tool_calls_keys_custom_and_unknown_fields` |
+| **R18**（具名连接解码保留 `reasoning` / `reasoning_content` 原生字段） | `openai_chat.py` 在 `parse_stream` 跟踪实际流式推理字段名（`reasoning_content` 或 `reasoning`），并在 `_decode_message_items` 中对已配置 `provider_id` 的连接生成 `LLMNativeData(provider_id=provider_id, protocol="openai.chat_completions", payload={field_name: raw_reasoning})`，确保普通与流式响应在下一轮同连接回放时使用正确原字段；匿名连接（`provider_id=None`）继续保持 `native=None` 的明文回放行为 | `test_r18_named_connection_preserves_reasoning_field_on_sync_and_stream_replay`（参数化覆盖 `reasoning` 与 `reasoning_content` 的普通/流式解码→同连接回放及匿名流式回放） |
 
 > 前序 R1–R14 与 §3 修复（Chat 多候选拒绝、非终态拒绝、`reasoning.enabled`、动态音频 MIME 与含 padding Base64 拼接、匿名连接保护、`strict=True` 补 `additionalProperties: false`、Responses 未知消息整条保留与回放、Chat 连续独立 assistant 分组、Header 大小写合并与凭证脱敏/条件截断 `__cause__`、Chat 流式/非流式一致性、非连续 `tool_call` `item_key`、非 `function` 工具调用保留、有效 `model` 回退、未知音频格式回退 `application/octet-stream`、Responses 非字符串 `status` 归一化及默认 `timeout=None`）全部保留并持续由回归测试覆盖。
 
@@ -34,12 +35,12 @@
 | `base.py` | 155 | 155 | 155 | **169** | +14（新增单一 `collect_provider_options`） |
 | `_openai_common.py` | 109 | 162 | 325 | **295** | -30（移除重复 `resolve_effective_option`） |
 | `http.py` | 502 | 606 | 498 | **532** | +34（补泛型 `_JSONAdapter[ReqT, RespT]` 与统一 `raise_for_status`，见下说明） |
-| `openai_chat.py` | 957 | 1291 | 1145 | **1107** | -38（较 `33e29a4` 累计 -184） |
+| `openai_chat.py` | 957 | 1291 | 1145 | **1124** | -21（含 R18 修复；较 `33e29a4` 累计 -167） |
 | `openai_responses.py` | 837 | 968 | 760 | **751** | -9（较 `33e29a4` 累计 -217） |
 | `openai_embeddings.py` | 219 | 219 | 185 | **190** | +5 |
 | `sse.py` | 154 | 154 | 120 | **120** | 0 |
 | `errors.py` / `__init__.py` | 110 | 110 | 110 | **110** | 0 |
-| **Provider 源码合计** | **3043** | **3665** | **3298** | **3274** | **-24（较 `33e29a4` 累计 -391）** |
+| **Provider 源码合计** | **3043** | **3665** | **3298** | **3291** | **-7（较 `33e29a4` 累计 -374）** |
 
 ### 3.2 实际清理的逻辑（对照 2.1–2.6）
 
@@ -63,17 +64,20 @@
 | 检查项 | 命令 | 结果 |
 | --- | --- | --- |
 | 依赖同步 | `uv sync --all-packages` | 通过（20 个包已同步，无锁文件变动） |
-| Agent 单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（**71 passed**：14 models + 57 providers） |
-| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（**71 passed**） |
-| 全量工作区测试 | `uv run pytest` | 通过（**400 passed**：71 agent + 329 core） |
+| Agent 单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（**73 passed**：14 models + 59 providers） |
+| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（**73 passed**） |
+| 全量工作区测试 | `uv run pytest` | 通过（**402 passed**：73 agent + 329 core） |
 | 代码 Lint | `uv run ruff check .` | 通过（All checks passed） |
 | 代码格式检查（Agent 源码、测试与报告） | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/docs/reports` | 通过（28 files already formatted） |
 | 代码格式检查（Agent 整包目录） | `uv run ruff format --check packages/autoagent-agent` | 未通过：仅报既有只读评审文档 `packages/autoagent-agent/docs/reviews/PHASE1-REVIEW.md:153`（其余 39 个文件全部通过） |
 | 包构建 | `uv build --package autoagent-agent` | 通过（生成 `dist/autoagent_agent-0.1.0.tar.gz` 与 `dist/autoagent_agent-0.1.0-py3-none-any.whl`） |
 
-## 5. 未验证风险与验收状态
+## 5. 已知边界、未验证风险与验收状态
 
+- **已知边界（经确认本阶段不处理）**：
+  - **R19（未知流式协议扩展字段聚合）**：Chat 流式 `tool_calls` 仅对有明确协议语义的 `function.name`、`function.arguments` 与 `custom.input` 做增量累积；其他未知流式协议扩展字段采用最新值覆盖，不保证任意未知协议的无损聚合。
+  - **R20（普通与流式空文本响应 Item 结构差异）**：Chat 非流式响应显式返回 `"content": ""` 且无工具调用/拒答/音频时会产出含 `TextContent(text="")` 的 `LLMMessage`；流式 SSE 若未收到非空文本增量则不会构造空文本 `LLMMessage`，两者在纯空文本场景下可能存在 Item 结构差异。
 - **离线验证边界**：全部测试均基于 `httpx.MockTransport` 与离线 JSON/SSE fixtures，未对真实 OpenAI 或第三方兼容服务端发起在线联调。
 - **静态类型检查**：当前仓库 `dev` 依赖未安装 `mypy` / `pyright`，未运行独立静态类型检查器（`send_json[ReqT, RespT]` 泛型注解仅经人工核对与 Python 3.12 运行时验证）。
 - **凭证脱敏边界**：覆盖框架可识别的 `api_key`、连接/注入 Client/Adapter 常见认证 Header 与 `base_url` 内嵌密码；不对任意自定义 `httpx.Auth` 内部状态作保证。
-- **验收状态**：本报告仅记录 R15–R17 修复、针对性精简与验证事实，不构成 Phase 2 正式验收结论；提交供 Review Agent 复审及项目负责人确认。
+- **验收状态**：本报告仅记录 R15–R18 修复、已知边界（R19–R20）与实际验证结果，不构成 Phase 2 正式验收结论；提交供 Review Agent 复审及项目负责人确认。

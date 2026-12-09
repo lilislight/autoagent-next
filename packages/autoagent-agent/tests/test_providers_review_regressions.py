@@ -1,4 +1,4 @@
-"""Offline regression tests covering Phase 2 review items R1-R17 and §3 checks."""
+"""Offline regression tests covering Phase 2 review items R1-R18 and §3 checks."""
 
 import base64
 import copy
@@ -1118,6 +1118,112 @@ async def test_r10_r15_reasoning_anonymous_replay_and_explicit_native_field() ->
     assert spec_rc.json_body["messages"] == [
         {"role": "assistant", "content": None, "reasoning_content": "rc thought"}
     ]
+
+
+@pytest.mark.parametrize("field_name", ["reasoning", "reasoning_content"])
+async def test_r18_named_connection_preserves_reasoning_field_on_sync_and_stream_replay(
+    field_name: str,
+) -> None:
+    sent_bodies: list[dict[str, Any]] = []
+    outcomes = [
+        # 1. Named connection non-streaming turn 1
+        _chat_resp("ans 1", id="r18-sync", **{field_name: "step 1"}),
+        # 2. Named connection non-streaming turn 2 (replay of turn 1)
+        _chat_resp("ans 2", id="r18-sync-2"),
+        # 3. Named connection streaming turn 1
+        _sse(
+            [
+                _chat_chunk({field_name: "step "}, id="r18-stream"),
+                _chat_chunk({field_name: "1"}, id="r18-stream"),
+                _chat_chunk({"content": "ans 1"}, id="r18-stream"),
+                _chat_chunk({}, id="r18-stream", finish_reason="stop"),
+                "[DONE]",
+            ]
+        ),
+        # 4. Named connection turn 2 (replay of streaming turn 1)
+        _chat_resp("ans 3", id="r18-stream-2"),
+        # 5. Anonymous connection streaming turn 1 (must still drop native & replay cleanly)
+        _sse(
+            [
+                _chat_chunk({field_name: "anon step"}, id="r18-anon"),
+                _chat_chunk({"content": "anon ans"}, id="r18-anon"),
+                _chat_chunk({}, id="r18-anon", finish_reason="stop"),
+                "[DONE]",
+            ]
+        ),
+        # 6. Anonymous connection turn 2
+        _chat_resp("anon ok", id="r18-anon-2"),
+    ]
+
+    async with _mock_client(outcomes, captured_bodies=sent_bodies) as client:
+        adapter = OpenAIChatCompletionsAdapter()
+        named = HTTPLLMProvider(
+            adapter,
+            base_url="https://api.example.com/v1",
+            provider_id="conn-r18",
+            client=client,
+        )
+        anon = HTTPLLMProvider(
+            adapter,
+            base_url="https://api.example.com/v1",
+            provider_id=None,
+            client=client,
+        )
+
+        turn1 = _req("q1")
+        r_sync = await named.ainvoke(turn1)
+        assert r_sync.reasoning[0].text == "step 1"
+        assert r_sync.reasoning[0].native == LLMNativeData(
+            provider_id="conn-r18",
+            protocol="openai.chat_completions",
+            payload={field_name: "step 1"},
+        )
+        await named.ainvoke(
+            LLMRequest(
+                model="gpt-5",
+                input=(
+                    *turn1.input,
+                    *r_sync.output,
+                    LLMMessage(role="user", content=(TextContent(text="q2"),)),
+                ),
+            )
+        )
+
+        _, r_stream = await _collect_stream(named, turn1)
+        assert r_stream.reasoning == r_sync.reasoning
+        await named.ainvoke(
+            LLMRequest(
+                model="gpt-5",
+                input=(
+                    *turn1.input,
+                    *r_stream.output,
+                    LLMMessage(role="user", content=(TextContent(text="q3"),)),
+                ),
+            )
+        )
+
+        _, r_anon = await _collect_stream(anon, turn1)
+        assert r_anon.reasoning == (LLMReasoning(text="anon step"),)
+        assert r_anon.reasoning[0].native is None
+        await anon.ainvoke(
+            LLMRequest(
+                model="gpt-5",
+                input=(
+                    *turn1.input,
+                    *r_anon.output,
+                    LLMMessage(role="user", content=(TextContent(text="q4"),)),
+                ),
+            )
+        )
+
+    expected_replayed = {"role": "assistant", "content": "ans 1", field_name: "step 1"}
+    assert sent_bodies[1]["messages"][1] == expected_replayed
+    assert sent_bodies[3]["messages"][1] == expected_replayed
+    assert sent_bodies[5]["messages"][1] == {
+        "role": "assistant",
+        "content": "anon ans",
+        "reasoning_content": "anon step",
+    }
 
 
 # ---------------------------------------------------------------------------
