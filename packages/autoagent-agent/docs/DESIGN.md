@@ -18,7 +18,7 @@
 
 ### 2.2 当前纳入的功能范围（5 个部分）
 
-1. **模型与多模态契约（`models`）**：与具体 SDK 解耦、厂商中立的统一 LLM / Embedding / 多模态 / 流式 / 结构化输出数据模型。
+1. **模型与多模态契约（`models`）**：与具体 SDK 解耦、厂商中立、精简可扩展的统一 LLM / Embedding / 多模态 / 流式 / 结构化输出数据模型。
 2. **Provider 适配层（`providers`）**：统一调用与流式接口、错误分类与具体模型协议适配。
 3. **工具与权限策略（`tools`）**：工具定义、参数校验、执行边界、声明式权限策略与运行时上下文注入。
 4. **Core 集成与 Agent 编排**：基于 `autoagent-core` 的能力组合与编排（具体范围待定义）。
@@ -49,81 +49,80 @@
 
 ## 4. 模型与多模态契约（`models`）
 
-`autoagent.agent.models` 定义一套**厂商中立、可序列化、面向多模态与多协议适配**的统一数据契约。该模块只表达数据与本地校验，不执行网络请求、SDK 调用、媒体下载/上传或工具执行；后续接入新 Provider（如 OpenAI、Anthropic、Google Gemini、DeepSeek 等）只需新增适配器，无需修改本层原型。
+`autoagent.agent.models` 定义一套**精简、厂商中立、可扩展**的底层数据契约。核心原则：
 
-### 4.1 基础模型与序列化约定（`_base.py`）
+- **少而精，不做过度防御**：数据层只用标准 Pydantic v2 表达结构与基本类型，不引入重型防御性校验、跨厂商参数黑名单、URL/MIME/Base64 深度解析器或额外校验依赖（除 `pydantic` 外不引入 `jsonschema` 等库）。协议专属的合法性检查与参数过滤留给 Phase 2 各自的 Provider 适配器处理。
+- **厂商中立与可扩展**：不写死单一厂商的协议枚举；通过开放字符串 `protocol`、`LLMNativeData`、`LLMProviderItem`、`LLMProviderOptions` 与 `provider_metadata` 保留扩展点，后续接入新 Provider 只需新增适配器，无需修改本层原型。
+- **纯数据契约**：不执行网络请求、SDK 调用、媒体下载/上传或工具执行。
 
-- **`Model` 基类**：`frozen=True`、`extra="forbid"`、`validate_default=True`、`allow_inf_nan=False`。
-- **类型安全与 JSON 互操作平衡**：
-  - 不开启全局 `revalidate_instances="always"`，避免已构造的不可变实例（尤其是包含大体积 base64 的 `DataSource`）在组合进上层模型时被重复校验和重复解码。
-  - 对标量字段使用显式严格类型（`StrictStr`、`NonEmpty`、`StrictInt`、`StrictBool`、`FiniteFloat`），拒绝 `bool` 隐式转 `int`/`float` 或 `int` 隐式转 `str`，同时保留 JSON `list` 到 `tuple`、有限 `int` 到 `float` 的自然反序列化能力，确保 `model_validate(obj.model_dump(mode="json"))` 与 `model_validate_json(...)` 均可直接无损往返。
-  - 递归拒绝所有 `JsonValue` 容器中的 `NaN` / `Infinity`。
-- **开放协议标识**：不写死单一厂商的协议枚举；协议字段统一为非空字符串 `protocol: NonEmpty`（例如 `"openai.responses"`、`"openai.chat_completions"`、`"anthropic.messages"`、`"google.genai"`）。
-- **`StructuredContentModel`**：通过 `structured_content: JsonValue | None` 与 `structured_content_present: StrictBool` 显式保留“未提供结构化内容”与“显式返回 JSON `null`”的区别，保证经默认全量序列化后不丢失语义。
+### 4.1 基础模型（`_base.py`）
 
-### 4.2 多模态来源与内容（`sources.py`、`content.py`）
+- **`Model(BaseModel)`**：仅设置 `ConfigDict(frozen=True, extra="forbid")`。
+- 浅不可变约定：`frozen=True` 防止字段被重新赋值；嵌套 `dict`（如 `metadata`、`parameters`、`values`、`routing`）按约定视为只读，不做深拷贝或递归冻结。
+- 直接使用标准 Python / Pydantic 类型与 JSON 序列化能力（`model_dump(mode="json")` / `model_validate` / `model_validate_json`），不引入自定义 `FiniteFloat`、`Strict*` 包装或 `pydantic_core` 底层调用。
 
+### 4.2 多模态来源与内容（`content.py`）
+
+- **`LLMNativeData(provider_id, protocol, payload)`**：保留特定协议无损回放所需的原生载荷（`protocol: str` 为开放标识，如 `"openai.responses"`、`"anthropic.messages"`、`"google.genai"`；`payload: Any`）。
 - **来源抽象（`LLMSource`，按 `type` 判别）**：
-  - `URLSource(url, mime_type=None)`：绝对 `http`/`https` URL（拒绝空白字符及非法主机/端口）。
-  - `DataSource(data, mime_type)`：纯 Base64 数据与 `type/subtype` MIME 类型（构造时校验合法 Base64，不含 `data:` 前缀）。
-  - `AssetSource(uri, mime_type=None)`：应用自管资源引用，由调用方负责生命周期与解析。
-  - `ProviderSource(provider_id, file_id, mime_type=None)`：绑定到具体 Provider 连接的已上传文件引用。
-- **`LLMNativeData(provider_id, protocol, payload)`**：保留特定协议无损解释或回放所需的原生载荷，解释与兼容性校验归属对应适配器。
-- **内容块（`LLMContent`，按 `type` 判别，由消息与工具结果共享）**：
-  - `TextContent(text, annotations=(), native=None)`
-  - `ImageContent(source, detail=None, native=None)`
-  - `AudioContent(source, transcript=None, native=None)`
-  - `VideoContent(source, start_seconds=None, end_seconds=None, native=None)`（校验 `end_seconds > (start_seconds or 0)`）
-  - `FileContent(source, filename=None, detail=None, native=None)`
-  - `RefusalContent(text, native=None)`（仅允许出现在 `assistant` 消息中）
-  - `LLMMediaContent`：`ImageContent | AudioContent | VideoContent | FileContent`。
+  - `URLSource(type="url", url: str, mime_type: str | None = None)`
+  - `DataSource(type="data", data: str, mime_type: str)`（Base64 字符串，构造时不解码）
+  - `AssetSource(type="asset", uri: str, mime_type: str | None = None)`
+  - `ProviderSource(type="provider", provider_id: str, file_id: str, mime_type: str | None = None)`
+- **内容块（`LLMContent`，按 `type` 判别，由消息、工具结果与多模态 Embedding 共享）**：
+  - `TextContent(type="text", text: str, annotations: tuple[dict[str, Any], ...] = (), native: LLMNativeData | None = None)`
+  - `ImageContent(type="image", source: LLMSource, detail: str | None = None, native: LLMNativeData | None = None)`
+  - `AudioContent(type="audio", source: LLMSource, transcript: str | None = None, native: LLMNativeData | None = None)`
+  - `VideoContent(type="video", source: LLMSource, start_seconds: float | None = None, end_seconds: float | None = None, native: LLMNativeData | None = None)`
+  - `FileContent(type="file", source: LLMSource, filename: str | None = None, detail: str | None = None, native: LLMNativeData | None = None)`
+  - `LLMMediaContent = ImageContent | AudioContent | VideoContent | FileContent`
+
+> 说明：不引入独立的 `RefusalContent` 内容块；模型安全拒答直接由 `LLMResponse.refusal: str | None` 表达。
 
 ### 4.3 平铺有序交互项（`items.py`）
 
-单次请求的输入与单次响应的输出均为平铺有序项序列，以保留思考、文本、工具调用与厂商扩展项的精确顺序：
+单次请求的输入与单次响应的输出均为平铺有序项序列，以保留文本、思考、工具调用与厂商扩展项的精确顺序：
 
-- `LLMMessage(role, content, id=None, native=None)`：`role` 为 `system` / `developer` / `user` / `assistant`，`content` 非空；`system`/`developer` 仅允许 `TextContent`，`RefusalContent` 仅允许在 `assistant` 中。
-- `LLMToolCall(call_id, name, arguments, id=None, native=None)`：`arguments` 保持原始未解析字符串，不强迫适配器提前 `json.loads`。
-- `LLMToolResult(call_id, name=None, content=(), structured_content=None, structured_content_present=False, is_error=False, tool_metadata={}, id=None, native=None)`：支持可选 `name`（满足 Gemini 等要求工具结果携带函数名的协议）以及多模态内容和结构化载荷。
-- `LLMReasoning(text=None, summary=(), signature=None, encrypted_content=None, redacted=False, id=None, native=None)`：同时兼容明文思考、摘要、加密签名（Anthropic / Gemini）、不透明密文回放（OpenAI）及脱敏/隐藏思考块。
-- `LLMProviderItem(provider_type, native, id=None)`：厂商专属项（如 hosted tool 活动），不自动伪装为本地 `LLMToolCall`。
-- `LLMItem` 包含以上全部 5 类；`LLMOutputItem` 包含除 `LLMToolResult` 外的 4 类。
+- `LLMMessage(type="message", role, content, id=None, native=None)`：`role` 为 `"system" | "developer" | "user" | "assistant"`，`content` 为非空 `tuple[LLMContent, ...]`。
+- `LLMToolCall(type="tool_call", call_id, name, arguments, id=None, native=None)`：`arguments: str` 保持原始未解析 JSON 字符串。
+- `LLMToolResult(type="tool_result", call_id, name=None, content=(), structured_content=None, is_error=False, metadata={}, id=None, native=None)`：支持可选 `name`（兼容 Gemini 等要求携带函数名的协议）、多模态 `content` 与直接的 `structured_content: Any = None`。
+- `LLMReasoning(type="reasoning", text=None, summary=(), signature=None, encrypted_content=None, redacted=False, id=None, native=None)`：兼容明文思考、摘要、签名（Anthropic / Gemini）、密文回放（OpenAI）及脱敏/隐藏思考块。
+- `LLMProviderItem(type="provider_item", provider_type, native, id=None)`：厂商专属扩展项（如 hosted tool 活动），不伪装为本地 `LLMToolCall`。
+- `LLMItem`（以上 5 类的 `type` 判别联合）与 `LLMOutputItem`（除 `LLMToolResult` 外的 4 类判别联合）。
 
-### 4.4 请求、响应与计量（`llm.py`）
+### 4.4 请求、响应与结构化输出（`llm.py`）
 
 - **工具声明与选择**：
-  - `LLMToolDefinition(name, parameters, description=None, strict=None)`：`name` 为 `NonEmpty`（各厂商字符集/长度限制由对应适配器校验），`parameters` 必须为 `type == "object"` 的 JSON Schema。
-  - `LLMToolChoice`：`"auto" | "none" | "required" | LLMNamedToolChoice(name=...)`。
+  - `LLMToolDefinition(name: str, parameters: dict[str, Any], description: str | None = None, strict: bool | None = None)`
+  - `LLMToolChoice = Literal["auto", "none", "required"] | LLMNamedToolChoice`（`LLMNamedToolChoice(type="tool", name: str)`）
 - **推理与输出选项**：
-  - `LLMReasoningOptions(enabled=None, effort=None, budget_tokens=None)`：统一表达开关、档位（如 OpenAI）与预算（如 Anthropic / Gemini）；禁止 `enabled=False` 与 `effort`/`budget_tokens` 矛盾组合。
-  - `LLMOutputOptions(modalities=("text",), text_format=LLMTextFormat(), audio=None, image=None)`：输出模态支持 `"text" | "image" | "audio"`，去重且非空；提供 `audio` 或 `image` 选项时要求对应模态已声明。
-  - `LLMTextOutputFormat`：`LLMTextFormat` | `LLMJsonFormat` | `LLMJsonSchemaFormat`（支持 `from_type(annotation)` 静态编译 Python 类型为对象 JSON Schema）。
-  - `LLMProviderOptions(protocol, provider_id=None, values={})`：透传协议专属 JSON 选项，禁止覆盖规范化公共字段及客户端/凭证控制参数。
-- **`LLMRequest`**：包含 `model`、`instructions`（顶层系统指令，支持 `str` 或非空 `tuple[TextContent, ...]`）、`input`（非空 `tuple[LLMItem, ...]`）、`streaming`、`routing`（纯应用层提示，绝不发往模型 API）、`reasoning`、`tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`stop_sequences`、`output_options`、`provider_options`。校验工具名唯一以及 `tool_choice` 与 `tools` 的一致性。
+  - `LLMReasoningOptions(enabled: bool | None = None, effort: str | None = None, budget_tokens: int | None = None)`
+  - `LLMTextOutputFormat`：`LLMTextFormat(type="text")` | `LLMJsonFormat(type="json_object")` | `LLMJsonSchemaFormat(type="json_schema", name: str, json_schema: dict[str, Any], description: str | None = None, strict: bool = True)`（提供 `from_type(annotation, name=...)` 便捷方法，基于 `pydantic.TypeAdapter` 生成 JSON Schema）。
+  - `LLMOutputOptions(modalities=("text",), text_format=LLMTextFormat(), audio=None, image=None)`：`modalities` 支持 `"text" | "image" | "audio"`；`audio` 与 `image` 为可选 `dict[str, Any]`，保持轻量可扩展。
+  - `LLMProviderOptions(protocol: str, provider_id: str | None = None, values: dict[str, Any] = {})`：透传协议专属选项，不做跨厂商键名黑名单过滤。
+- **`LLMRequest`**：`model`、`instructions`（`str | tuple[TextContent, ...] | None = None`）、`input`（非空 `tuple[LLMItem, ...]`）、`streaming`、`routing`（纯应用层路由提示，不发往模型 API）、`reasoning`、`tools`、`tool_choice`、`parallel_tool_calls`、`max_output_tokens`、`temperature`、`top_p`、`stop_sequences`、`output_options`、`provider_options`。仅做最基本检查（`input` 非空、工具名不重复）。
 - **`LLMUsage`**：`input_tokens`、`output_tokens`、`total_tokens`、`reasoning_tokens`、`cache_read_tokens`、`cache_write_tokens`、`native`。
-- **`LLMResponse`**：`model`、`output`、`finish_reason`（`"stop" | "tool_calls" | "length" | "content_filter" | "other"`）、`usage`、`provider_response_id`、`provider_metadata`。校验输出消息均为 `assistant`；提供 `.text`、`.tool_calls`、`.reasoning`、`.media` 属性以及 `.parse()` / `.validate_output()` 快捷方法。
+- **`LLMResponse`**：`model`、`output`、`finish_reason`（`"stop" | "tool_calls" | "length" | "content_filter" | "other"`）、`refusal: str | None = None`、`usage`、`provider_response_id`、`provider_metadata`。
+  - 便捷属性：`.text`、`.tool_calls`、`.reasoning`、`.media`。
+  - 轻量结构化解析：`LLMStructuredOutputError` 与 `LLMResponse.parse(target_type: type[T]) -> T`，在无 `refusal` 且 `.text` 非空时直接调用 `pydantic.TypeAdapter(target_type).validate_json(self.text)`。
 
 ### 4.5 流式观测契约（`streaming.py`）
 
-采用按 `type` 判别的联合类型（Discriminated Union），保证静态类型收窄与清晰的消费语义：
+采用按 `type` 判别的联合类型（Discriminated Union）：
 
-- `LLMStreamDelta(type="delta", item_key, kind, delta, content_index=None)`：`kind` 支持 `"text" | "refusal" | "reasoning" | "reasoning_summary" | "tool_arguments" | "audio" | "audio_transcript"`。
-- `LLMStreamItem(type="item", item_key, item)`：单个完整输出项就绪事件（适用于文本、工具调用、推理块、图像/音频等任意 `LLMOutputItem`）。
-- `LLMStreamCompleted(type="completed", response)`：终态权威响应。
-- `LLMStreamChunk = Annotated[LLMStreamDelta | LLMStreamItem | LLMStreamCompleted, Field(discriminator="type")]`。
+- `LLMStreamDelta(type="delta", item_key: str, kind, delta: str, content_index: int | None = None)`：`kind` 支持 `"text" | "reasoning" | "reasoning_summary" | "tool_arguments" | "audio" | "audio_transcript"`。
+- `LLMStreamItem(type="item", item_key: str, item: LLMOutputItem)`：单个完整输出项就绪事件（若为 `LLMMessage` 应为 `assistant` 角色）。
+- `LLMStreamCompleted(type="completed", response: LLMResponse)`：终态权威响应。
+- `LLMStreamChunk`：以上 3 类的 `type` 判别联合。增量与单项事件仅用于过程观测，`LLMStreamCompleted.response` 为唯一权威结果。
 
-增量与单项事件仅用于过程观测，**`LLMStreamCompleted.response` 是唯一权威结果**。
+### 4.6 Embedding 与工具输出（`embedding.py`、`tool.py`）
 
-### 4.6 结构化输出与工具输出（`structured.py`、`tool.py`）
-
-- `structured.py`：提供 `LLMStructuredOutputError`、`response_json`、`parse_response`、`validate_response`。仅在无拒绝内容、终态为 `stop` 且存在非空文本时解析；拒绝重复 JSON 键、非有限数及远程 JSON Schema `$ref` 解析，不做隐式自动修复。
-- `tool.py`：提供 `ToolOutput(StructuredContentModel)`，承载工具返回的 `content`、`structured_content`、`is_error` 与 `tool_metadata`（尚未绑定 `call_id`）。
-
-### 4.7 Embedding 契约（`embedding.py`）
-
-- `EmbeddingItem(content: tuple[LLMContent, ...])`：显式封装单个多模态待向量化输入，避免与批量序列产生类型歧义。
-- `EmbeddingRequest`：`model`、`input`（单条或批量文本、Token 序列、多模态 `EmbeddingItem`）、`dimensions`、`encoding_format`、`task_type`、`user`、`provider_options`（开放 `protocol`）。
-- `EmbeddingVector`、`EmbeddingUsage`、`EmbeddingResponse`（校验向量索引从 `0` 连续递增且所有向量维度一致）。
+- **`embedding.py`**：
+  - `EmbeddingItem(content: tuple[LLMContent, ...])`（多模态单条输入）
+  - `EmbeddingRequest(model, input, dimensions=None, encoding_format=None, task_type=None, user=None, provider_options=())`：`input` 支持单条或批量 `str` / `EmbeddingItem`，直接复用 `LLMProviderOptions`。
+  - `EmbeddingVector(index: int, values: tuple[float, ...] | str)`、`EmbeddingUsage`、`EmbeddingResponse(model, vectors, usage=None, provider_metadata={})`。
+- **`tool.py`**：
+  - `ToolOutput(content=(), structured_content=None, is_error=False, metadata={})`：承载尚未绑定 `call_id` 的工具执行结果。
 
 ## 5. Provider 适配层（`providers`）
 
