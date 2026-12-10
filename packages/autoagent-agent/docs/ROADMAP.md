@@ -21,7 +21,7 @@
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收（2026-12-10） |
-| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 2.1 设计已确认，待实现 |
+| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 2.1 已验收（2026-12-10）；2.2 待设计 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
@@ -39,7 +39,7 @@
 
 - **目标**：统一 LLMProvider 接口，组合 HTTPX AsyncClient 与 Adapter，支持多模型、多协议连接复用；逐步实现实际协议。
 - **约束**：使用当前已验收 Models 与 Core，不引入厂商 SDK、模型路由、Registry 或自动 Retry；Embedding Provider 暂缓。
-- **Phase 2.1 — 基础设施**：设计已确认，待实现；[需求与验收](requirements/PHASE2.1.md)。
+- **Phase 2.1 — 基础设施**：已验收（2026-12-10），代码基线 `7c4f9ae`；[需求](requirements/PHASE2.1.md) · [实现报告](reports/REPORT-PHASE2.1-PROVIDERS.md) · [最终验收](reviews/PHASE2.1-ACCEPTANCE.md)。
 - **Phase 2.2 — Chat Completions Adapter**：待设计，2.1 验收后推进。
 - **Phase 2.3 — Responses Adapter**：待设计，按实际需求推进。
 - **Embedding / SDK / 其他协议**：暂缓，按需另行确定，不预建实现。
@@ -61,5 +61,5 @@
 ## 5. 下一步
 
 1. Phase 1 已验收，保持已确认的精简 Models 契约。
-2. 按 [PHASE2.1.md](requirements/PHASE2.1.md) 实现 Provider 基础设施，并用测试 Adapter 验证 HTTP 执行与真实 Core 集成。
-3. 2.1 验收后再确定具体协议契约；不开展无实际需求的重复修复。
+2. Phase 2.1 已验收，保持组合式 Provider、共享 Client 与最小 Adapter 契约。
+3. 进入具体协议 Adapter 设计讨论；以实际协议需求为依据，不开展无实际需求的重复修复。
