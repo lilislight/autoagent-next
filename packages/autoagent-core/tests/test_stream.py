@@ -4,10 +4,10 @@ import asyncio
 import time
 import weakref
 from collections.abc import AsyncIterator, Iterable, Iterator
+from dataclasses import dataclass
 from typing import Any, cast
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
@@ -28,7 +28,6 @@ from autoagent.core import (
     UserEventContext,
     UserEvents,
     UserEventSpec,
-    ValueContract,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -77,7 +76,6 @@ def stream_message(ctx: UserEventContext) -> UserEventSpec:
         ("exhausted", None),
         ("wrong_stop", "operator"),
         ("retry", None),
-        ("invalid_chunk", "chunk_contract"),
         ("reducer", "stream_reducer"),
         ("timeout", "timeout"),
         ("close", "operator"),
@@ -293,21 +291,15 @@ async def test_empty_stream_does_not_finish_after_attempt_deadline(mode: str) ->
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("failure_phase", ["chunk_contract", "stream_reducer"])
-async def test_stream_chunk_or_reducer_failure_closes_without_retry(
-    asynchronous: bool, failure_phase: str
+async def test_stream_reducer_failure_closes_without_retry(
+    asynchronous: bool,
 ) -> None:
     events = []
-
-    def chunk(value: int) -> int:
-        return (
-            cast(int, "invalid chunk") if failure_phase == "chunk_contract" else value
-        )
 
     def sync_stream(value: int) -> Iterator[int]:
         events.append("opened")
         try:
-            yield chunk(value)
+            yield value
             events.append("overread")
         finally:
             events.append("closed")
@@ -315,7 +307,7 @@ async def test_stream_chunk_or_reducer_failure_closes_without_retry(
     async def async_stream(value: int) -> AsyncIterator[int]:
         events.append("opened")
         try:
-            yield chunk(value)
+            yield value
             events.append("overread")
         finally:
             await asyncio.sleep(0)
@@ -339,13 +331,9 @@ async def test_stream_chunk_or_reducer_failure_closes_without_retry(
         input=1,
     ).run()
     assert result.state.status == "failed"
-    assert result.errors[0].phase == failure_phase
-    if failure_phase == "chunk_contract":
-        assert result.errors[0].type == "ContractError"
-        assert events == ["opened", "closed"]
-    else:
-        assert result.errors[0].type == "ValueError"
-        assert events == ["opened", "add", "closed"]
+    assert result.errors[0].phase == "stream_reducer"
+    assert result.errors[0].type == "ValueError"
+    assert events == ["opened", "add", "closed"]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
@@ -431,8 +419,8 @@ async def test_stream_iterable_factory_and_final_aggregation_contract() -> None:
     ir = WorkflowCompiler().compile(
         single(node, stream=Stream(Last()), map=Map(2, aggregate))
     )
-    assert ir.nodes[0].unit_output_contract.annotation is int
-    assert ir.nodes[0].output_contract.annotation is str
+    assert ir.nodes[0].unit_output_type is int
+    assert ir.nodes[0].output_type is str
     assert (await Invocation(ir, input=[1, 2]).run()).outputs["work"] == "5"
 
 
@@ -471,47 +459,53 @@ async def test_repeated_external_cancellation_waits_for_stream_cleanup() -> None
     assert closed.is_set()
 
 
-class Chunk(BaseModel):
+@dataclass
+class Chunk:
     number: int
 
 
-async def test_map_of_streams_restores_contract_typed_chunks_and_outputs() -> None:
-    chunk_contract = ValueContract(Chunk)
-    output_contract = ValueContract(list[list[Chunk]])
+async def test_map_of_streams_preserves_native_chunk_instances_and_outputs() -> None:
+    emitted: list[Chunk] = []
 
     async def send(value: int) -> AsyncIterator[Chunk]:
-        yield Chunk(number=value)
+        first = Chunk(number=value)
+        emitted.append(first)
+        yield first
         await asyncio.sleep(0)
-        yield Chunk(number=value + 1)
+        second = Chunk(number=value + 1)
+        emitted.append(second)
+        yield second
 
     class Collect:
-        def initial(self, ctx: StreamContext) -> list[dict[str, int]]:
+        def initial(self, ctx: StreamContext) -> list[Chunk]:
             return []
 
         def add(
-            self, ctx: StreamContext, state: list[dict[str, int]], chunk: Chunk
-        ) -> list[dict[str, int]]:
-            state.append(chunk_contract.serialize(chunk))
+            self, ctx: StreamContext, state: list[Chunk], chunk: Chunk
+        ) -> list[Chunk]:
+            state.append(chunk)
             return state
 
-        def finish(
-            self, ctx: StreamContext, state: list[dict[str, int]]
-        ) -> list[Chunk]:
-            return [chunk_contract.deserialize(item) for item in state]
+        def finish(self, ctx: StreamContext, state: list[Chunk]) -> list[Chunk]:
+            return state
 
     result = await Invocation(
         single(Operator("send", send), map=Map(2), stream=Stream(Collect())),
         input=[4, 9],
     ).run()
     assert result.state.status == "completed", result.errors
-    saved = output_contract.serialize(result.outputs["work"])
-    assert saved == [[{"number": 4}, {"number": 5}], [{"number": 9}, {"number": 10}]]
-    assert output_contract.deserialize(saved) == result.outputs["work"]
-    assert type(result.outputs["work"][1][0]) is Chunk
+    assert result.outputs["work"] == [
+        [Chunk(number=4), Chunk(number=5)],
+        [Chunk(number=9), Chunk(number=10)],
+    ]
+    assert {id(c) for group in result.outputs["work"] for c in group} == {
+        id(c) for c in emitted
+    }
 
 
-async def test_reducer_result_still_rejects_runtime_objects() -> None:
+async def test_reducer_can_return_arbitrary_python_objects_and_closes_stream() -> None:
     finished = []
+    marker = asyncio.Event()
 
     def produce(value: int) -> Iterable[int]:
         try:
@@ -519,39 +513,39 @@ async def test_reducer_result_still_rejects_runtime_objects() -> None:
         finally:
             finished.append(True)
 
-    class InvalidState(Last):
+    class ReturnEvent(Last):
         def add(self, ctx: StreamContext, state: int, chunk: int) -> Any:
-            return asyncio.Event()
+            return marker
 
         def finish(self, ctx: StreamContext, state: Any) -> Any:
             return state
 
     result = await Invocation(
-        single(Operator("produce", produce), stream=Stream(InvalidState())), input=1
+        single(Operator("produce", produce), stream=Stream(ReturnEvent())), input=1
     ).run()
-    assert result.state.status == "failed"
-    assert result.errors[0].phase == "output_contract"
+    assert result.state.status == "completed", result.errors
+    assert result.outputs["work"] is marker
     assert finished == [True]
 
 
-class Accumulator(BaseModel):
+@dataclass
+class Accumulator:
     items: list[int]
 
 
-async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
+async def test_retry_gets_fresh_state_and_fixed_semantic_readonly_input() -> None:
     attempts = []
     states = []
     chunk_views = []
 
     async def produce(value: list[int]) -> AsyncIterator[list[int]]:
-        attempts.append(list(value))
-        value.append(99)
-        chunk = [value[0]]
-        yield chunk
-        chunk[0] += 1
+        attempts.append((id(value), list(value)))
+        first = [value[0]]
+        yield first
         if len(attempts) == 1:
             raise ValueError("retry")
-        yield chunk
+        second = [value[0] + 1]
+        yield second
 
     class Collect:
         def initial(self, ctx: StreamContext) -> Accumulator:
@@ -563,8 +557,7 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
             self, ctx: StreamContext, state: Accumulator, chunk: list[int]
         ) -> Accumulator:
             assert state is states[-1]
-            with pytest.raises(TypeError):
-                chunk[0] = -1
+            assert type(chunk) is list
             chunk_views.append(chunk)
             state.items.append(chunk[0])
             return state
@@ -581,10 +574,10 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
         input=original,
     ).run()
     assert result.state.status == "completed", result.errors
-    assert attempts == [[3], [3]]
+    assert attempts == [(id(original), [3]), (id(original), [3])]
     assert states[0] is not states[1]
     assert [state.items for state in states] == [[3], [3, 4]]
-    assert [list(chunk) for chunk in chunk_views] == [[3], [3], [4]]
+    assert chunk_views == [[3], [3], [4]]
     assert result.outputs["work"] == [3, 4]
     assert original == [3]
 
@@ -686,9 +679,7 @@ async def test_stream_accepts_indeterminate_intermediate_returns_with_explicit_c
     continuations = {"finish": finish}
     if phase == "unannotated-continuation":
         continuations["middle"] = middle
-    contract = OperatorContract(
-        ValueContract(int), ValueContract(int), ValueContract(int)
-    )
+    contract = OperatorContract(int, int, int)
     invocation = Invocation(
         single(
             Operator("stream", handler, contract, continuations), stream=Stream(Sum())
@@ -723,9 +714,7 @@ def test_streaming_continuation_rejects_an_incompatible_terminal_declaration() -
     def finish(output: int, response: int) -> Iterator[int]:
         yield output + response
 
-    contract = OperatorContract(
-        ValueContract(int), ValueContract(int), ValueContract(int)
-    )
+    contract = OperatorContract(int, int, int)
     with pytest.raises(
         WorkflowCompileError, match="must finish with a streaming handler"
     ):
@@ -773,9 +762,7 @@ async def test_stream_cannot_complete_from_an_ordinary_return(phase: str) -> Non
         "continuation": entry,
         "inconsistent-annotation": inaccurate,
     }[phase]
-    contract = OperatorContract(
-        ValueContract(int), ValueContract(int), ValueContract(int)
-    )
+    contract = OperatorContract(int, int, int)
     invocation = Invocation(
         single(
             Operator("stream", handler, contract, continuations),

@@ -7,11 +7,11 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any, cast
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     Invocation,
@@ -25,13 +25,8 @@ from autoagent.core import (
     TimeoutPolicy,
     UnitTimeoutError,
     Workflow,
-    WorkflowCompileError,
     WorkflowCompiler,
 )
-
-
-class Payload(BaseModel):
-    parts: list[dict[str, int]]
 
 
 def single(node: Node) -> Workflow:
@@ -39,7 +34,7 @@ def single(node: Node) -> Workflow:
 
 
 @pytest.mark.parametrize(
-    "failure_phase", ["operator", "output_contract", "output_binding"]
+    "failure_phase", ["operator", "operator_contract", "output_binding"]
 )
 async def test_final_node_failure_blocks_routing_and_preserves_retry_rules(
     failure_phase: str,
@@ -47,12 +42,17 @@ async def test_final_node_failure_blocks_routing_and_preserves_retry_rules(
     calls = []
     bound = []
 
+    async def unexpected_coro() -> int:
+        return 1
+
     def work(value: int) -> int:
         calls.append(value)
         if failure_phase == "operator":
             raise ValueError("operator failed")
         return (
-            cast(int, "invalid output") if failure_phase == "output_contract" else value
+            cast(int, unexpected_coro())
+            if failure_phase == "operator_contract"
+            else value
         )
 
     def bind(ctx: OutputBindingContext) -> None:
@@ -76,7 +76,7 @@ async def test_final_node_failure_blocks_routing_and_preserves_retry_rules(
     [error] = result.errors
     assert error.phase == failure_phase and error.edge_id is None
     assert calls == ([1, 1, 1] if failure_phase == "operator" else [1])
-    if failure_phase == "output_contract":
+    if failure_phase == "operator_contract":
         assert result.errors[0].type == "ContractError"
         assert bound == []
     elif failure_phase == "output_binding":
@@ -86,15 +86,22 @@ async def test_final_node_failure_blocks_routing_and_preserves_retry_rules(
         assert error.type == "ValueError" and bound == []
 
 
-async def test_retry_attempts_are_isolated_for_pydantic_inputs() -> None:
+async def test_retry_reuses_fixed_semantic_readonly_pydantic_input() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Payload(pydantic.BaseModel):
+        parts: list[dict[str, int]]
+
     observations = []
+    identities = []
 
     def update(value: Payload) -> Payload:
         observations.append(value.parts[0]["n"])
-        value.parts[0]["n"] += 10
+        identities.append(id(value))
+        updated = Payload(parts=[{"n": value.parts[0]["n"] + 10}])
         if len(observations) == 1:
             raise ValueError("retry")
-        return value
+        return updated
 
     node = Node(
         "work", Operator("update", update), retry=RetryPolicy(2, retry_on=(ValueError,))
@@ -104,6 +111,7 @@ async def test_retry_attempts_are_isolated_for_pydantic_inputs() -> None:
     assert result.state.status == "completed"
     assert result.outputs["work"].parts == [{"n": 12}]
     assert observations == [2, 2]
+    assert identities == [id(original), id(original)]
     assert original.parts == [{"n": 2}]
 
 
@@ -353,8 +361,7 @@ async def test_map_reports_non_list_from_any_source_as_invalid_input() -> None:
     assert result.errors[0].message == "Map input must be a list."
 
 
-@pytest.mark.parametrize("failure_phase", ["aggregation", "output_contract"])
-async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -> None:
+async def test_map_aggregation_failure_does_not_retry_units() -> None:
     calls = []
     aggregations = []
 
@@ -364,9 +371,7 @@ async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -
 
     def aggregate(ctx: AggregationContext) -> int:
         aggregations.append(ctx.outputs)
-        if failure_phase == "aggregation":
-            raise ValueError("aggregation failed")
-        return cast(int, "invalid aggregate")
+        raise ValueError("aggregation failed")
 
     node = Node(
         "map", Operator("work", work), map=Map(1, aggregate), retry=RetryPolicy(3)
@@ -385,8 +390,8 @@ async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -
     ).run()
     assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
-        failure_phase,
-        "ValueError" if failure_phase == "aggregation" else "ContractError",
+        "aggregation",
+        "ValueError",
     )
     assert calls == [1, 2]
     assert aggregations == [(2, 4)]
@@ -407,9 +412,9 @@ async def test_map_settles_its_final_aggregate_before_condition(
         steps.append(("aggregate", ctx.outputs))
         return sum(ctx.outputs)
 
-    def bind(ctx: OutputBindingContext) -> None:
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         steps.append(("binding", ctx.output))
-        ctx.context["sum"] = ctx.output
+        return ContextPatch(set={"sum": ctx.output})
 
     def condition(ctx: ConditionContext) -> bool:
         occurrence = state.occurrences["map", ()]
@@ -699,12 +704,15 @@ async def test_stream_final_contract_connects_to_downstream() -> None:
     assert (await Invocation(workflow, input=8).run()).outputs["sink"] == "8"
 
 
-def test_unresolved_operator_types_fail_during_compilation() -> None:
-    def work(value: "UnknownPayload") -> int:  # noqa: F821 - exercise forward-ref resolution
-        return 0
+async def test_unresolved_operator_types_compile_and_preserve_raw_metadata() -> None:
+    def work(value: "UnknownPayload") -> int:  # noqa: F821 - exercise forward-ref metadata
+        return len(value)
 
-    with pytest.raises(WorkflowCompileError, match="Cannot resolve callable signature"):
-        WorkflowCompiler().compile(single(Node("work", Operator("work", work))))
+    ir = WorkflowCompiler().compile(single(Node("work", Operator("work", work))))
+    assert ir.node("work").contract.input == "UnknownPayload"
+    assert ir.node("work").contract.output is int
+    result = await Invocation(ir, input="hello").run()
+    assert result.outputs == {"work": 5}
 
 
 @pytest.mark.parametrize("change_error", [False, True])
@@ -737,27 +745,39 @@ async def test_swallowed_timeout_is_retried_as_timeout(change_error: bool) -> No
     assert (result.outputs["work"], attempts) == (7, 2)
 
 
-async def test_parallel_maps_with_matching_contracts_have_independent_units() -> None:
+async def test_parallel_maps_share_readonly_inputs_without_slot_interference() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class Payload(pydantic.BaseModel):
+        parts: list[dict[str, int]]
+
+    created: list[Payload] = []
+
     def provide(value: int) -> list[Payload]:
-        return [
+        items = [
             Payload(parts=[{"value": value}]),
             Payload(parts=[{"value": value + 1}]),
         ]
+        created.extend(items)
+        return items
 
-    async def update(value: Payload) -> int:
+    seen: list[int] = []
+
+    async def read(value: Payload) -> int:
+        seen.append(id(value))
         await asyncio.sleep(0)
-        value.parts[0]["value"] += 10
-        return value.parts[0]["value"]
+        return value.parts[0]["value"] + 10
 
     workflow = Workflow(
         "parallel_maps",
         (
             Node("source", Operator("provide", provide)),
-            Node("left", Operator("update", update), map=Map(2)),
-            Node("right", Operator("update", update), map=Map(2)),
+            Node("left", Operator("read", read), map=Map(2)),
+            Node("right", Operator("read", read), map=Map(2)),
         ),
         (Edge("to_left", "source", "left"), Edge("to_right", "source", "right")),
     )
     result = await Invocation(workflow, input=5).run()
     assert result.state.status == "completed", result.errors
     assert result.outputs == {"left": [15, 16], "right": [15, 16]}
+    assert set(seen) == {id(created[0]), id(created[1])}

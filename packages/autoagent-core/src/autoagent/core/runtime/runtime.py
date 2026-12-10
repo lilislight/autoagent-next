@@ -19,8 +19,6 @@ from .._event_recording import (
     NodeTrace,
     RoutingTrace,
     call_identity,
-    event_data,
-    event_error,
     event_exception,
     seconds_ns,
 )
@@ -35,6 +33,7 @@ from ..errors import (
     LoopControlError,
     WorkflowNoOutput,
     WorkflowStalled,
+    error_code,
 )
 from ..events import (
     _NO_DATA,
@@ -44,7 +43,7 @@ from ..events import (
     _sink_configuration,
 )
 from ..executor.hooks import call_hook
-from ..executor.node import finish_map, prepare_input, prepare_map
+from ..executor.node import finish_map, prepare_input
 from ..executor.unit import (
     ExecutionFailure,
     SegmentSuspension,
@@ -57,15 +56,16 @@ from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
 from ..values import (
-    EMPTY_CONTEXT,
-    _FrozenList,
-    commit_context,
-    context_changes,
-    edit_context,
-    freeze,
     prepare_context,
+    prepare_context_patch,
 )
-from ..workflow import ConditionContext, OutputBinding, OutputBindingContext, Workflow
+from ..workflow import (
+    ConditionContext,
+    ContextPatch,
+    OutputBinding,
+    OutputBindingContext,
+    Workflow,
+)
 from .result import (
     InvocationResult,
     InvocationState,
@@ -175,14 +175,10 @@ class Invocation:
             started = monotonic_ns()
             data = _NO_DATA
             if events.full:
-                values = {"context": captured_context}
+                values = {"context": captured_context.copy()}
                 if captured_input is not UNSET:
-                    values["input"] = (
-                        _FrozenList(captured_input, typed=True)
-                        if type(captured_input) is list
-                        else captured_input
-                    )
-                data = event_data(values)
+                    values["input"] = captured_input
+                data = values
             events.emit(
                 "InvocationCreated",
                 {"workflow_id": ir.workflow_id, "entry_node_id": entry_id},
@@ -296,26 +292,19 @@ class Invocation:
                 raise InvocationControlError(
                     f"{operation.capitalize()} requires distinct suspension IDs."
                 )
-            waiting = state.suspensions.get(suspension_id)
-            if waiting is None:
+            if suspension_id not in state.suspensions:
                 raise InvocationControlError(
                     f"Unknown suspension ID {suspension_id!r}."
                 )
-            handler = ir.node(waiting.occurrence[0]).continuations[waiting.continuation]
-            try:
-                batch[suspension_id] = handler.inputs[1].capture(response)
-            except ContractError as exc:
-                raise InvocationControlError(
-                    f"Invalid response to suspension {suspension_id!r}: {exc}"
-                ) from exc
+            batch[suspension_id] = response
 
         if not batch:
             raise InvocationControlError(
                 f"{operation.capitalize()} requires a non-empty response mapping."
             )
 
-        # Mapping iteration and contract validation can call user code.
-        # Check that targets and admission still hold before committing anything.
+        # Mapping iteration can call user code. Check that targets and admission
+        # still hold before committing anything.
         self._admit(operation, allowed)
         for suspension_id in batch:
             if suspension_id not in state.suspensions:
@@ -358,7 +347,7 @@ class Invocation:
             events.emit(
                 "SuspensionResponded",
                 {"suspension_ids": tuple(batch)},
-                data=event_data(batch) if events.full else _NO_DATA,
+                data=batch if events.full else _NO_DATA,
                 started=started,
             )
         if user_responses is not None:
@@ -506,7 +495,7 @@ def _publish_boundary(
     payload = None
     if status == "failed":
         reason = "invocation_failed" if error is None else "runtime_error"
-        payload = {"errors": tuple(event_error(error) for error in result.errors)}
+        payload = {"errors": result.errors}
         if error is not None:
             payload["terminal_error"] = event_exception(error)
     elif status == "cancelled":
@@ -520,7 +509,7 @@ def _publish_boundary(
         event_overhead_ns=events.overhead_ns,
     )
     data = (
-        event_data({key: state.observation.outputs[key] for key in result.outputs})
+        {key: state.observation.outputs[key] for key in result.outputs}
         if events.full
         else _NO_DATA
     )
@@ -536,7 +525,7 @@ async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
 
     try:
         state.discard_execution()
-        state.context = EMPTY_CONTEXT
+        state.clear_context()
         if (events := state.events) is not None:
             reason = (
                 "invocation_cancelled"
@@ -644,7 +633,7 @@ async def _drive_segments(
                 {
                     "node_id": info.node_id,
                     "scope": key[1] if info.node_id is not None else None,
-                    "error": event_error(info),
+                    "error": info,
                 },
             )
         state.observation.publish()
@@ -662,21 +651,20 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
         if events.standard:
             trace = events.nodes[key]
     try:
-        prepared, context = _prepare_node(ir, node, occurrence, state, trace)
+        prepared = _prepare_node(node, occurrence, state, trace)
     except ExecutionFailure as exc:
         _node_failed(ir, state, key, exc)
         return
 
     if node.definition.map is None:
-        execution = NodeExecution(prepared, context, 1)
+        execution = NodeExecution(prepared, 1)
     elif prepared:
-        execution = NodeExecution(
-            prepared, context, len(prepared), [None] * len(prepared)
-        )
+        # Without aggregation, Map clears finished input slots in place.
+        # Copy the top-level list so Core never mutates shared or published lists.
+        slots = list(prepared) if node.definition.map.aggregate is None else prepared
+        execution = NodeExecution(slots, len(prepared), [None] * len(prepared))
     else:
-        _complete_node(
-            ir, state, key, node, None, NodeExecution(prepared, context, 0, [])
-        )
+        _complete_node(ir, state, key, node, None, NodeExecution(prepared, 0, []))
         return
     state.executions[key] = execution
     state.runnable[key] = None
@@ -799,7 +787,7 @@ async def _run_slot(
             segment = execute_segment(
                 node,
                 execution.inputs[index] if options is not None else execution.inputs,
-                execution.context,
+                state.context,
                 budget,
                 continuation,
                 access,
@@ -936,7 +924,6 @@ async def _run_slot(
                     if options is None:
                         execution.output = output
                         execution.inputs = UNSET
-                        execution.context = EMPTY_CONTEXT
                     else:
                         execution.outputs[index] = output
                         if options.aggregate is None:
@@ -1077,7 +1064,7 @@ def _record_suspension(
         "continuation_name": suspended.continuation,
     }
     data = (
-        event_data({"request": suspended.request, "output": suspended.output})
+        {"request": suspended.request, "output": suspended.output}
         if trace.full
         else _NO_DATA
     )
@@ -1110,7 +1097,7 @@ def _complete_node(
     try:
         if node.definition.map is not None:
             output = finish_map(
-                node, execution.inputs, execution.outputs, execution.context, trace
+                node, execution.inputs, execution.outputs, state.context, trace
             )
         if (binding := node.definition.output_binding) is not None:
             _commit_binding(binding, output, state, trace)
@@ -1161,13 +1148,13 @@ def _node_failed(
     if fail_fast:
         _fail_route(workflow, state, occurrence, info)
     if state.events is not None:
-        state.events.end_node(key, "NodeFailed", {"error": event_error(info)})
+        state.events.end_node(key, "NodeFailed", {"error": info})
     if not fail_fast:
         _fail_route(workflow, state, occurrence, info)
     if state.user_events is not None:
         mappers = workflow.node(key[0]).user_events
         if mappers is not None and (mapper := mappers.error) is not None:
-            state.user_events.map(mapper, "error", key, event_error(info))
+            state.user_events.map(mapper, "error", key, info)
 
 
 def _fail_route(
@@ -1205,8 +1192,7 @@ def _entry(workflow: WorkflowIR, entry: str | None) -> str:
 
 
 def _entry_input(node: NodeIR, value: Any) -> Any:
-    contract = node.contract.input
-    if contract is None:
+    if not node.accepts_input:
         if value is not UNSET:
             raise ContractError(
                 "A zero-argument entry operator does not accept invocation input."
@@ -1214,44 +1200,41 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
         return UNSET
     if value is UNSET:
         value = None
-    if node.definition.input_mapping is not None:
-        return freeze(value)
-    if node.definition.map is not None:
-        return prepare_map(contract, value)
-    return contract.capture(value)
+    if (
+        node.definition.input_mapping is None
+        and node.definition.map is not None
+        and not isinstance(value, list)
+    ):
+        raise ContractError("Map input must be a list.")
+    return value
 
 
 def _prepare_node(
-    workflow: WorkflowIR,
     node: NodeIR,
     occurrence: Occurrence,
     state: RuntimeState,
     trace: NodeTrace | None = None,
-) -> tuple[Any, Mapping[str, Any]]:
-    context = state.context
-    if node.contract.input is None:
+) -> Any:
+    if not node.accepts_input:
         prepared = UNSET
-    elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
-        occurrence.activations[0].edge_id
-    ):
-        snapshot = state.outputs[occurrence.activations[0].source_occurrence_id]
-        # A Map owns its input slots and releases them as each unit finishes.
-        prepared = snapshot if node.definition.map is None else list(snapshot)
-    else:
+    elif node.definition.input_mapping is not None:
         prepared = prepare_input(
             node,
-            context,
+            state.context,
             state.incoming(occurrence),
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
         )
+    elif occurrence.activations:
+        prepared = state.outputs[occurrence.activations[0].source_occurrence_id]
+        if node.definition.map is not None and not isinstance(prepared, list):
+            raise ExecutionFailure(
+                "input_contract", ContractError("Map input must be a list.")
+            )
+    else:
+        prepared = state.input
     state.consume_inputs(occurrence)
-    definition = node.definition
-    needs_snapshot = definition.stream is not None or (
-        definition.map is not None and definition.map.aggregate is not None
-    )
-    execution_context = context if needs_snapshot else EMPTY_CONTEXT
-    return prepared, execution_context
+    return prepared
 
 
 def _commit_binding(
@@ -1260,13 +1243,16 @@ def _commit_binding(
     state: RuntimeState,
     trace: NodeTrace | None = None,
 ) -> None:
-    edit = edit_context(state.context)
     started = monotonic_ns() if trace is not None else None
     try:
-        result = call_hook(binding, OutputBindingContext(edit, output))
-        if result is not None:
-            raise ContractError("OutputBinding must return None.")
-        state.context = commit_context(edit)
+        result = call_hook(binding, OutputBindingContext(state.context, output))
+        if result is None:
+            sets: dict[str, Any] = {}
+            deletes: tuple[str, ...] = ()
+        elif issubclass(type(result), ContextPatch):
+            sets, deletes = prepare_context_patch(result.set, result.delete)
+        else:
+            raise ContractError("OutputBinding must return ContextPatch or None.")
     except Exception as exc:
         failure = ExecutionFailure("output_binding", exc)
         if trace is not None:
@@ -1274,9 +1260,10 @@ def _commit_binding(
                 "OutputBound", monotonic_ns() - started, error=failure.info(trace.key)
             )
         raise failure from exc
+    deleted = state.apply_context_patch(sets, deletes)
     if trace is not None:
         stopped = monotonic_ns()
-        data = context_changes(edit, state.context) if trace.full else _NO_DATA
+        data = {"set": sets, "deleted": deleted} if trace.full else _NO_DATA
         trace.hook("OutputBound", stopped - started, data=data, started=stopped)
 
 
@@ -1368,6 +1355,6 @@ def _failure_info(exc: Exception, key: OccurrenceKey | None) -> ErrorInfo:
         str(exc),
         node_id,
         phase,
-        code=getattr(exc, "code", None),
+        code=error_code(exc),
         scope=location,
     )

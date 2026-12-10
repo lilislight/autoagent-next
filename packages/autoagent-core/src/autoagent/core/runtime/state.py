@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict, deque
-from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
 from time import monotonic_ns
+from types import MappingProxyType
 from typing import Any, Literal
 
 from .._event_recording import EventRecorder
@@ -58,7 +58,6 @@ class Unit:
 @dataclass(slots=True)
 class NodeExecution:
     inputs: Any
-    context: Mapping[str, Any]
     remaining: int
     outputs: list[Any] | None = None
     next_index: int = 0
@@ -78,7 +77,6 @@ class NodeExecution:
     def abandon(self) -> None:
         self.abandoned = True
         self.inputs = UNSET
-        self.context = EMPTY_CONTEXT
         self.outputs = None
         self.output = UNSET
         self.pending = None
@@ -100,14 +98,15 @@ class RuntimeState:
         workflow: WorkflowIR,
         entry: str,
         input_value: Any,
-        context: Mapping[str, Any],
+        context: dict[str, Any],
     ) -> None:
         self.events: EventRecorder | None = None
         self.user_events: UserEventRecorder | None = None
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
-        self.context = context
+        self._context_data = context
+        self.context: MappingProxyType[str, Any] = MappingProxyType(context)
         self.ready: deque[OccurrenceKey] = deque()
         self.executions: dict[OccurrenceKey, NodeExecution] = {}
         self.runnable: OrderedDict[OccurrenceKey, None] = OrderedDict()
@@ -135,6 +134,22 @@ class RuntimeState:
         self.exit_ids = frozenset(workflow.exit_node_ids)
         self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
+
+    def apply_context_patch(
+        self, sets: dict[str, Any], deletes: tuple[str, ...]
+    ) -> list[str]:
+        deleted: list[str] = []
+        for key in deletes:
+            if key in self._context_data:
+                del self._context_data[key]
+                deleted.append(key)
+        if sets:
+            self._context_data.update(sets)
+        return deleted
+
+    def clear_context(self) -> None:
+        self._context_data = {}
+        self.context = EMPTY_CONTEXT
 
     def activate_due_retries(self, now: float) -> None:
         while self.retries and self.retries[0][0] <= now:

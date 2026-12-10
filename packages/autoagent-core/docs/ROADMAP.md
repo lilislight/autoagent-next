@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 4.2 最终复审未独立执行测试套件。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1–4.3.6）已验收。负责人确认以 `core-simplification` 为后续 Core 开发分支，验收提交 `e7389ed9f047ca730efd3c7694a3014c485d4062`，生产源码树 `cd63a6eae8f82cf5bead0d1ee100e2b08111a280`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
 
 ## 2. 里程碑总览
 
@@ -17,14 +17,19 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 3 | Runtime API & Interaction | 已验收：4892ff6 |
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
-| 4 | Event & State Recovery | Event 已验收；Recovery 原型待实现 |
+| 4 | Event & State Recovery | Event 与 Core Simplification 已验收；Recovery 待正式设计 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
 | 4.3 | User Event | 已验收：1c573ae |
 | 4.3.1 | EventSink 统一、配置与审查修复 | 已验收：1c573ae |
-| 4.4.0 | Recovery Prototype & Benchmark | 需求已确认，待独立分支实验 |
-| 4.4 | State & Recovery | 原型审查后确定正式实现 |
+| 4.3.2 | Live Context & Context Patch | 已验收：54b8926 |
+| 4.3.3 | Native Data Model | 随综合最终版验收：e7389ed（原 4.3.3 缺陷已消除） |
+| 4.3.4 | Data Ownership & Zero Defensive Copy | 已验收：e7389ed |
+| 4.3.5 | Contract & Type System Simplification | 已验收：e7389ed |
+| 4.3.6 | Defensive Logic Audit & Cleanup | 已验收：e7389ed |
+| 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验；正式选型待简化后复测 |
+| 4.4 | State & Recovery | 下一阶段：基于 core-simplification 讨论及复核设计，尚未启动实现 |
 | 4.5 | Replay & Fork | 规划中 |
 | 4.6 | Lifecycle & Stabilization | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
@@ -141,6 +146,24 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 资料：[Phase 4.3.1 需求](requirements/PHASE4.3.1.md) · [实现及 R1–R5 修复报告](reports/REPORT-PHASE4.3.1.md) · DEC-025。
 
+### Core Simplification — Phase 4.3.2–4.3.6
+
+负责人已确认新数据模型原则，目标契约见 DESIGN §2.1/§11、DEC-027–029。此前 Native Value 原型 C 方向获认可，但实验分支仅供参考，不直接合并。从历史 core 基线重新实现；4.3.2、4.3.3 独立审查后，负责人授权剩余阶段连续实施、统一验收。具体需求、清理清单、迁移边界与验证见 [分阶段需求](requirements/PHASE4.3.2-4.3.6.md)。
+
+- **4.3.2 — Live Context & Context Patch**：消除历史版本及递归 COW；OutputBinding 只返回原子 Set/Delete Patch；保留现阶段其他业务数据校验与隔离。
+- **4.3.3 — Native Data Model**：删除三种业务 Frozen 包装；正常 Python/Pydantic 行为；暂保留旧验证与所有权隔离，独立比较表示成本。
+- **4.3.4 — Data Ownership & Zero Defensive Copy**：全链路语义只读、所有权转移；保留必要框架结构复制，稳定 Result/Event 与数据释放。
+- **4.3.5 — Contract & Type System Simplification**：去除 ValueContract、业务校验/类型白名单/兼容性判断及执行层 Codec，保留调用协议、类型元数据；不建设 Recovery Codec。
+- **4.3.6 — Defensive Logic Audit & Cleanup**：全 Core 防御性逻辑、公开导出/依赖、测试和遗留路径清理；最终功能、性能和集成验证。
+
+**状态：已验收（负责人确认，2026-12-10），Core Simplification 结束。** 4.3.2 修复基线 `54b8926`；4.3.3 初版 `f80908b` 中 Pydantic 捕获隔离问题随旧捕获机制彻底删除而消除，不独立宣称旧版本无缺陷。综合实现 `f46ae4f`，最终功能修复 `f4d47bf`，最终交付 `e7389ed`（含 Examples 修复）；生产源码树 `cd63a6eae8f82cf5bead0d1ee100e2b08111a280`。保留当前 OperatorContract 公开 API；普通函数的 Stream 返回注解内部若含未解析类型，仍可能无法识别流式身份，记录为非阻塞限制，不为此引入复杂类型解析系统。
+
+验收依据：实现方报告最终功能版 Core/workspace 各 669 tests、隔离包无 Pydantic 664 passed / 5 skipped、含 Pydantic 669 passed；lint、变更范围格式检查及构建通过。最后 Examples 提交不修改生产源码，实际运行两个示例输出 8、42，lint/format 通过（实现方报告）；未重复运行完整测试/Benchmark。Review Agent 核对源码、测试与原始测量，未独立执行测试套件或示例。全仓 format 的历史文档代码块提示仍为非阻塞事项。
+
+性能：v2 四版本统一 Benchmark，33/33 项耗时中位数下降，验证摘要及 Runtime/User Event 计数一致。Review Agent 重算相对 4.3.1 降幅中位数 74.26%，相对 4.3.3 为 66.43%；峰值 RSS 204.16→142.34 MiB，2,000 轮驻存检查无历史对象残留。源码 7,180→6,285 行（-895 / -12.47%），运行时第三方依赖 2→0。性能来自所有权与业务数据契约简化，不等价于所有 Agent 端到端提速；测量基线为功能提交 `f4d47bf`，最终 Examples 与验收文档不改变生产源码。
+
+资料：[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md) · [最终修复需求](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md) · [v2 Benchmark 原始数据](../benchmarks/core-simplification/) · DEC-027–030。
+
 ### Phase 4.4 — State & Recovery
 
 合并原先拟分别讨论的 Recoverable State / Checkpoint 与 State Recording / Recovery。目标：定义最小可恢复状态、统一 Commit Point、运行中一致记录与跨进程恢复。先实验，后决定正式方案。
@@ -149,7 +172,7 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 状态：**需求已确认，待实现（独立实验分支）**。从包含本需求的最新 `core` 创建 `core-recovery-prototype`，实现共享真实 Runtime 与相同恢复边界的 Full Snapshot、State Operation、Hybrid，验证恢复正确性、Off 开销、写入及恢复成本。提交原始测量与报告并 push 实验分支，不直接修改或合并 core；由负责人审查后决定正式方案和合并范围。详见 [原型需求](requirements/PHASE4.4.0.md) · DEC-026。
 
-正式 Phase 4.4 的生产接口、记录方式与可靠性策略在原型验收后确认，不把三套实验模式都默认为正式功能。
+旧基线原型按原需求继续独立完成，不中途变更其基线或混合实验变量。正式 Phase 4.4 已满足 4.3.6 验收前提，从 `core-simplification` 基于新数据模型复核最小状态、Patch、类型元数据和编码失败语义，进行可比复测后确定生产接口、记录方式与可靠性策略；不把三套实验模式都默认为正式功能。旧原型的远端交付状态尚未核实。
 
 ### Phase 4.5 — Replay & Fork（规划中）
 
@@ -167,6 +190,6 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。下一步仅启动 [Phase 4.4.0 原型与对照测试](requirements/PHASE4.4.0.md)，在独立分支完成并交审查；不直接开始生产 Recovery 或 Phase 5。
+Phase 4.2、Phase 4.3 及 Core Simplification 已验收结束。下一步在 `core-simplification` 分支讨论 Phase 4.4 State & Recovery，复核旧基线独立实验及新数据模型下的记录设计，明确正式需求后再实施。旧 `core` 分支及历史分支原样保留，未授权合并、删除或启动正式 Recovery 编码。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

@@ -3,10 +3,10 @@
 import asyncio
 import weakref
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
@@ -26,6 +26,11 @@ from autoagent.core import (
     UserEvent,
     Workflow,
 )
+
+
+@dataclass
+class Payload:
+    content: str
 
 
 class DiscardEvents:
@@ -54,8 +59,8 @@ async def test_output_is_retained_through_join_and_released_after_mapping(
     def identity(value: int) -> int:
         return value
 
-    def produce(value: int) -> dict[str, str]:
-        return {"payload": "x" * 2_000_000}
+    def produce(value: int) -> Payload:
+        return Payload(content="x" * 2_000_000)
 
     def remember(ctx: InputMappingContext) -> int:
         references.append(weakref.ref(ctx.incoming["produce-watch"]))
@@ -69,7 +74,7 @@ async def test_output_is_retained_through_join_and_released_after_mapping(
 
     def reduce_payload(ctx: InputMappingContext) -> int:
         assert ctx.incoming["produce-join"] is references[0]()
-        return len(ctx.incoming["produce-join"]["payload"])
+        return len(ctx.incoming["produce-join"].content)
 
     async def slow(value: int) -> int:
         mapped.set()
@@ -120,18 +125,18 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     def identity(value: int) -> int:
         return value
 
-    def produce(value: int) -> dict[str, str]:
-        return {"payload": "x" * 1_000_000}
+    def produce(value: int) -> Payload:
+        return Payload(content="x" * 1_000_000)
 
     def remember(ctx: OutputBindingContext) -> None:
         refs.append(weakref.ref(ctx.output))
         published.set()
 
-    async def fail(value: int) -> dict[str, str]:
+    async def fail(value: int) -> Payload:
         await published.wait()
         assert refs[0]() is not None
         if edge_failure:
-            return {"payload": "y" * 2_000_000}
+            return Payload(content="y" * 2_000_000)
         raise ValueError("dependency failed")
 
     def fail_route(ctx: ConditionContext) -> bool:
@@ -150,7 +155,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
     def project(ctx: InputMappingContext) -> int:
         payload = ctx.incoming["survives"]
         assert payload is failed_source_refs[0]()
-        return len(payload["payload"])
+        return len(payload.content)
 
     def mapping(ctx: InputMappingContext) -> int:
         visited.append("join")
@@ -203,8 +208,8 @@ async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() ->
     def identity(value: int) -> int:
         return value
 
-    def produce(value: int) -> dict[str, str]:
-        return {"payload": "x" * 4_000_000}
+    def produce(value: int) -> Payload:
+        return Payload(content="x" * 4_000_000)
 
     def buffer(ctx: OutputBindingContext) -> None:
         intermediate.append(weakref.ref(ctx.output))
@@ -276,12 +281,8 @@ async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() ->
     assert drive.result() is result
     assert result.state.status == "cancelled"
     assert tuple(result.outputs) == ("exit",)
-    assert len(result.outputs["exit"]["payload"]) == 4_000_000
+    assert len(result.outputs["exit"].content) == 4_000_000
     assert [error.message for error in result.errors] == ["confirmed branch failure"]
-
-
-class Payload(BaseModel):
-    content: str
 
 
 async def test_failure_diagnostics_do_not_retain_attempt_input() -> None:
@@ -385,17 +386,17 @@ async def test_map_releases_each_input_at_its_last_consumer(
 ) -> None:
     refs = []
 
-    def map_input(ctx: InputMappingContext) -> list[dict[str, str]]:
-        return [{"large": "x" * 1_000_000}, {"last": "small"}]
+    def map_input(ctx: InputMappingContext) -> list[Payload]:
+        return [Payload(content="x" * 1_000_000), Payload(content="small")]
 
-    def generate(data: dict[str, str]) -> Iterator[int]:
-        if "last" in data:
+    def generate(data: Payload) -> Iterator[int]:
+        if data.content == "small":
             assert (refs[0]() is not None) is aggregate_inputs
-        yield len(data)
+        yield 1
 
     class Remember(Last):
         def initial(self, ctx: StreamContext) -> int:
-            if "large" in ctx.input:
+            if len(ctx.input.content) > 10:
                 refs.append(weakref.ref(ctx.input))
             return 0
 

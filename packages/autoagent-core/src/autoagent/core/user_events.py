@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from .scheduler.models import ExecutionScope
-from .values import JsonValue
 
 UserEventPhase = Literal[
     "chunk", "call_output", "node_output", "suspended", "responded", "error"
@@ -35,7 +34,7 @@ class UserEventContext:
     handler_name: str | None = None
     suspension_id: str | None = None
     continuation_name: str | None = None
-    request: JsonValue = None
+    request: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +42,7 @@ class UserEventSpec:
     """A mapper's requested message. A None payload is valid."""
 
     kind: str
-    payload: JsonValue
+    payload: Any
 
 
 UserEventMapper = Callable[[UserEventContext], UserEventSpec | None]
@@ -69,7 +68,7 @@ class UserEvent:
     sequence: int
     timestamp: int
     kind: str
-    payload: JsonValue
+    payload: Any
     phase: UserEventPhase
     node_id: str
     scope: ExecutionScope

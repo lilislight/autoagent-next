@@ -87,14 +87,15 @@ async def test_cancelling_a_drive_before_admission_leaves_it_created() -> None:
     assert (await invocation.run()).outputs == {"exit": 7}
 
 
-async def test_invocation_owns_input_before_first_drive() -> None:
-    def copy(value: list[int]) -> list[int]:
+async def test_invocation_transfers_input_ownership_without_copy() -> None:
+    def passthrough(value: list[int]) -> list[int]:
         return value
 
     supplied = [1]
-    invocation = Invocation(single(copy), input=supplied)
-    supplied.append(2)
-    assert (await invocation.run()).outputs == {"exit": [1]}
+    invocation = Invocation(single(passthrough), input=supplied)
+    result = await invocation.run()
+    assert result.outputs["exit"] is supplied
+    assert result.outputs == {"exit": [1]}
 
 
 @pytest.mark.parametrize("wait_at_boundary", [False, True], ids=["complete", "pause"])

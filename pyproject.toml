@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 
 [dependency-groups]
 dev = [
+    "pydantic>=2.11,<3",
     "pytest>=8",
     "pytest-asyncio>=0.25",
     "ruff>=0.9",

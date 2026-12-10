@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, MutableMapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal, Protocol
 
 from .operator import Operator
@@ -12,6 +13,15 @@ from .user_events import UserEvents
 
 InvocationContext = Mapping[str, Any]
 FailurePolicy = Literal["fail_fast", "continue_running_node", "continue_running_branch"]
+_EMPTY_PATCH_SET: Mapping[str, Any] = MappingProxyType({})
+
+
+@dataclass(frozen=True, slots=True)
+class ContextPatch:
+    """Top-level context replacements and deletions returned by OutputBinding."""
+
+    set: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_PATCH_SET)
+    delete: Iterable[str] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,9 +33,9 @@ class InputMappingContext:
 
 @dataclass(frozen=True, slots=True)
 class OutputBindingContext:
-    """Edit this invocation's context during synchronous, serialized finalization."""
+    """Read live context and final output to produce an optional top-level patch."""
 
-    context: MutableMapping[str, Any]
+    context: InvocationContext
     output: Any
 
 
@@ -50,7 +60,7 @@ class StreamContext:
 
 
 InputMapping = Callable[[InputMappingContext], Any]
-OutputBinding = Callable[[OutputBindingContext], None]
+OutputBinding = Callable[[OutputBindingContext], ContextPatch | None]
 Condition = Callable[[ConditionContext], bool]
 Aggregation = Callable[[AggregationContext], Any]
 

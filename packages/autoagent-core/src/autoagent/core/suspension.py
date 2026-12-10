@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from .errors import ContractError
-from .values import JsonValue
 
 
 class _RuntimeAPIError(ContractError):
@@ -21,7 +20,7 @@ class Suspension:
 
     _origin: RuntimeAPI
     _target: str | None
-    _request: JsonValue
+    _request: Any
     _output: Any
 
 
@@ -64,7 +63,7 @@ class RuntimeAPI:
         return access.api
 
     def suspend(
-        self, *, request: JsonValue, output: Any, continuation: str | None = None
+        self, *, request: Any, output: Any, continuation: str | None = None
     ) -> Suspension:
         """Return a suspension for the current handler to propagate to Core."""
         access = _current.get()
