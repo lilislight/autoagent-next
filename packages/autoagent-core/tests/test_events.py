@@ -262,7 +262,9 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
     with pytest.raises(InvocationControlError):
         await invocation.pause()
     assert [event.event_type for event in sink.events] == ["InvocationCreated"]
-    context["nested"]["value"] = 99
+    # Top-level caller dict edits after creation do not affect live Context or InvocationCreated.
+    context["remove"] = 99
+    context["late"] = True
     result = await invocation.run()
     assert result.outputs == {"end": None}
     assert all(event.invocation_id == invocation.id for event in sink.events)
@@ -412,27 +414,31 @@ async def test_routing_tracks_only_actual_evaluations_and_commits(policy: str) -
 
 
 @pytest.mark.parametrize(
-    "hooks", ["mapping", "input_contract", "aggregation", "output_contract", "binding"]
+    "hooks", ["mapping", "input_contract", "aggregation", "binding"]
 )
 async def test_hook_and_contract_failure_have_distinct_facts(hooks: str) -> None:
     sink = Sink("full")
 
-    def mapping(ctx: InputMappingContext) -> int:
+    def mapping(ctx: InputMappingContext):
         if hooks == "mapping":
             raise ValueError("mapping failed")
-        return "wrong"
+        return "not-a-list"
 
     def aggregate(ctx: AggregationContext) -> int:
-        if hooks == "aggregation":
-            raise ValueError("aggregation failed")
-        return "wrong"
+        raise ValueError("aggregation failed")
 
     def binding(ctx: OutputBindingContext) -> ContextPatch:
         raise ValueError("binding failed")
 
-    if hooks in ("mapping", "input_contract"):
+    if hooks == "mapping":
         options, input_value, kind = {"input_mapping": mapping}, 1, "InputMapped"
-    elif hooks in ("aggregation", "output_contract"):
+    elif hooks == "input_contract":
+        options, input_value, kind = (
+            {"input_mapping": mapping, "map": Map(1)},
+            1,
+            "InputMapped",
+        )
+    elif hooks == "aggregation":
         options, input_value, kind = {"map": Map(1, aggregate)}, [], "Aggregated"
     else:
         options, input_value, kind = {"output_binding": binding}, 1, "OutputBound"
@@ -1377,17 +1383,17 @@ async def test_event_diagnostics_do_not_keep_untrusted_error_codes() -> None:
 async def test_custom_aggregation_publishes_its_owned_result_before_node_completion() -> (
     None
 ):
-    def aggregate(ctx: AggregationContext) -> dict[str, int]:
-        result["total"] = sum(ctx.outputs)
-        return result
+    produced: dict[str, int] = {}
 
-    result = {}
+    def aggregate(ctx: AggregationContext) -> dict[str, int]:
+        produced["total"] = sum(ctx.outputs)
+        return produced
+
     sink = Sink("full")
     graph = single(Operator("identity", identity), map=Map(2, aggregate))
     settled = await Invocation(graph, input=[1, 2], event_sink=sink).run()
-    result["total"] = 9
     [event] = sink.of("Aggregated")
     [completed] = sink.of("NodeCompleted")
     assert event.sequence < completed.sequence
-    assert event.data == completed.data == {"total": 3}
+    assert event.data is completed.data is settled.outputs["exit"] is produced
     assert settled.outputs == {"exit": {"total": 3}}

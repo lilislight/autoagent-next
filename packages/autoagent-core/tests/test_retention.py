@@ -3,10 +3,10 @@
 import asyncio
 import weakref
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
@@ -28,7 +28,8 @@ from autoagent.core import (
 )
 
 
-class Payload(BaseModel):
+@dataclass
+class Payload:
     content: str
 
 

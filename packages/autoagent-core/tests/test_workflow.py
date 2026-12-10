@@ -767,7 +767,9 @@ async def test_zero_argument_entry_is_distinct_from_explicit_none() -> None:
         await Invocation(workflow, input=None).run()
 
 
-def test_compile_rejects_incompatible_connection_and_async_hooks() -> None:
+def test_compile_allows_different_business_annotations_and_rejects_async_hooks() -> (
+    None
+):
     def string_input(value: str) -> str:
         return value
 
@@ -779,8 +781,9 @@ def test_compile_rejects_incompatible_connection_and_async_hooks() -> None:
         Node("end", Operator("str", string_input)),
     )
     compiler = WorkflowCompiler()
-    with pytest.raises(WorkflowCompileError, match="incompatible"):
-        compiler.compile(Workflow("mismatch", nodes, (Edge("go", "entry", "end"),)))
+    ir = compiler.compile(Workflow("direct", nodes, (Edge("go", "entry", "end"),)))
+    assert ir.node("entry").output_type is int
+    assert ir.node("end").contract.input is str
     with pytest.raises(WorkflowCompileError, match="synchronous"):
         compiler.compile(
             Workflow(

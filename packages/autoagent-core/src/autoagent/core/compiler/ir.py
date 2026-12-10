@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
-from ..contract import OperatorContract, ValueContract
+from ..contract import OperatorContract
 from ..user_events import UserEvents
 from ..workflow import Edge, FailurePolicy, Node
 
@@ -21,15 +21,15 @@ class HandlerIR:
     handler: Callable[..., Any]
     is_async: bool
     stream_kind: StreamKind | None
-    inputs: tuple[ValueContract, ...] = ()
+    inputs: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class NodeIR:
     definition: Node
     contract: OperatorContract
-    unit_output_contract: ValueContract
-    output_contract: ValueContract
+    unit_output_type: Any
+    output_type: Any
     entry: HandlerIR
     continuations: Mapping[str, HandlerIR]
     user_events: UserEvents | None = None
@@ -82,7 +82,6 @@ class WorkflowIR:
     _exiting: Mapping[str, tuple[LoopRegionIR, ...]] = field(
         init=False, repr=False, compare=False
     )
-    _shared_input_edges: frozenset[str] = field(init=False, repr=False, compare=False)
     control_edges: frozenset[str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -92,21 +91,12 @@ class WorkflowIR:
         containing: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
         headers: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
         exiting: defaultdict[str, list[LoopRegionIR]] = defaultdict(list)
-        shared_input_edges = set()
         control_edges = set()
         for edge in self.edges:
             incoming[edge.target].append(edge)
             outgoing[edge.source].append(edge)
-            target = nodes[edge.target]
-            if not target.contract.accepts_input:
+            if not nodes[edge.target].contract.accepts_input:
                 control_edges.add(edge.id)
-            elif target.definition.input_mapping is None:
-                expected = target.contract.input.annotation
-                if target.definition.map is not None:
-                    expected = list[expected]
-                if expected == nodes[edge.source].output_contract.annotation:
-                    shared_input_edges.add(edge.id)
-        object.__setattr__(self, "_shared_input_edges", frozenset(shared_input_edges))
         object.__setattr__(self, "control_edges", frozenset(control_edges))
         for region in sorted(
             self.loop_regions, key=lambda region: (-len(region.node_ids), region.id)
@@ -148,10 +138,6 @@ class WorkflowIR:
 
     def edge(self, edge_id: str) -> EdgeIR:
         return self._edges[edge_id]
-
-    def shares_validated_input(self, edge_id: str) -> bool:
-        """Whether the source snapshot has the exact destination contract."""
-        return edge_id in self._shared_input_edges
 
     def incoming(self, node_id: str) -> tuple[EdgeIR, ...]:
         return self._incoming.get(node_id, ())

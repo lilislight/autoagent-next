@@ -11,7 +11,6 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 
 from .user_events import UserEvent
-from .values import typed_record
 
 RuntimeEventLevel = Literal["basic", "standard", "full"]
 RuntimeEventType = Literal[
@@ -129,7 +128,7 @@ def _check_sink_method(sink: EventSink, name: str) -> None:
             raise TypeError(f"EventSink.{name} must be synchronous and non-generator.")
 
     try:
-        signature = inspect.signature(method)
+        signature = inspect.signature(method, follow_wrapped=False)
     except (TypeError, ValueError):
         # Some valid callables do not expose a Python signature.
         return
@@ -179,7 +178,7 @@ class LoggingEventSink:
         )
         if event.has_data:
             message += " data=%r"
-            args += (typed_record(event.data),)
+            args += (event.data,)
         self._logger.log(
             self._log_level, message, *args, extra={"runtime_event": event}
         )
@@ -207,6 +206,6 @@ class LoggingEventSink:
             event.suspension_id,
             event.continuation_name,
             event.kind,
-            typed_record(event.payload),
+            event.payload,
             extra={"user_event": event},
         )

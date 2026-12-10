@@ -2,12 +2,9 @@
 
 from collections.abc import AsyncIterator, Iterator
 from itertools import pairwise
-from typing import Annotated, Any, NotRequired
+from typing import Annotated, Any, NotRequired, TypedDict
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic import JsonValue as PydanticJsonValue
-from typing_extensions import TypedDict
 
 from autoagent.core import (
     ConditionContext,
@@ -15,7 +12,6 @@ from autoagent.core import (
     Edge,
     InputMappingContext,
     Invocation,
-    JsonValue,
     Map,
     Node,
     Operator,
@@ -26,7 +22,6 @@ from autoagent.core import (
     Stream,
     StreamContext,
     Suspension,
-    ValueContract,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -121,7 +116,7 @@ def test_duplicate_edge_ids_are_rejected_even_with_different_endpoints() -> None
     assert caught.value.code == "EDGE_ID_DUPLICATE"
 
 
-def test_missing_annotations_require_explicit_contracts() -> None:
+async def test_unannotated_operators_and_explicit_contract_metadata() -> None:
     def unspecified(value):
         return value
 
@@ -129,22 +124,20 @@ def test_missing_annotations_require_explicit_contracts() -> None:
         return value
 
     compiler = WorkflowCompiler()
-    with pytest.raises(WorkflowCompileError, match="input requires"):
-        compiler.compile(single(Operator("untyped", unspecified)))
-    with pytest.raises(WorkflowCompileError, match="output requires"):
-        compiler.compile(single(Operator("untyped", unspecified_return)))
-    contract = OperatorContract(ValueContract(int), ValueContract(int))
-    compiler.compile(single(Operator("explicit", unspecified, contract)))
+    ir_untyped = compiler.compile(single(Operator("untyped", unspecified)))
+    assert ir_untyped.node("work").contract == OperatorContract(Any, Any)
+    assert (await Invocation(ir_untyped, input=42).run()).outputs == {"work": 42}
 
-    with pytest.raises(WorkflowCompileError, match="disagrees"):
+    ir_partial = compiler.compile(single(Operator("partial", unspecified_return)))
+    assert ir_partial.node("work").contract == OperatorContract(int, Any)
+
+    contract = OperatorContract(int, int)
+    ir_explicit = compiler.compile(single(Operator("explicit", unspecified, contract)))
+    assert ir_explicit.node("work").contract == contract
+
+    with pytest.raises(WorkflowCompileError, match="does not match operator arity"):
         compiler.compile(
-            single(
-                Operator(
-                    "wrong",
-                    identity,
-                    OperatorContract(ValueContract(float), ValueContract(int)),
-                )
-            )
+            single(Operator("wrong", identity, OperatorContract(None, int)))
         )
 
 
@@ -327,13 +320,12 @@ def test_reducer_requires_all_callbacks(method: str) -> None:
         )
 
 
-def test_aggregation_requires_a_return_annotation() -> None:
-    with pytest.raises(
-        WorkflowCompileError, match="Aggregation requires a return annotation"
-    ):
-        WorkflowCompiler().compile(
-            single(Operator("identity", identity), map=Map(1, aggregate=lambda ctx: 0))
-        )
+async def test_unannotated_aggregation_compiles_with_any_metadata() -> None:
+    ir = WorkflowCompiler().compile(
+        single(Operator("identity", identity), map=Map(1, aggregate=lambda ctx: 0))
+    )
+    assert ir.node("work").output_type is Any
+    assert (await Invocation(ir, input=[1, 2]).run()).outputs == {"work": 0}
 
 
 class NumberFields(TypedDict):
@@ -345,29 +337,15 @@ class MixedFields(TypedDict):
     text: str
 
 
-class OpenNumberFields(TypedDict):
-    __pydantic_config__ = ConfigDict(extra="allow")
-    number: int
-
-
-class NumberModel(BaseModel):
-    number: int
-
-
-class ModelFields(TypedDict):
-    model: NumberModel
-
-
 def direct_connection(source: Any, target: Any) -> Workflow:
     def transfer(value: Any) -> Any:
         return value
 
     def operator(name: str, annotation: Any) -> Operator:
-        contract = ValueContract(annotation)
-        return Operator(name, transfer, OperatorContract(contract, contract))
+        return Operator(name, transfer, OperatorContract(annotation, annotation))
 
     return Workflow(
-        "compatible",
+        "direct",
         (
             Node("s", operator("produce", source)),
             Node("end", operator("consume", target)),
@@ -379,47 +357,27 @@ def direct_connection(source: Any, target: Any) -> Workflow:
 @pytest.mark.parametrize(
     ("source", "target", "value"),
     [
-        (int, JsonValue, 4),
-        (int, PydanticJsonValue, 4),
+        (int, Any, 4),
         (list[int], list, [4]),
         (dict[str, int], dict, {"number": 4}),
         (NumberFields, dict[str, int], {"number": 4, "other": 5}),
-        (OpenNumberFields, dict, {"number": 4, "extra": "text"}),
-        (dict[str, list[NumberFields]], JsonValue, {"nested": [{"number": 4}]}),
+        (float, int, 4.5),
+        (bool, int, True),
+        (list[int], list[str], [1, "a"]),
+        (MixedFields, dict[str, int], {"text": "ok"}),
+        (dict[str, int], NumberFields, {"number": 7}),
+        (tuple[int, ...], set[int], (1, 2)),
     ],
 )
-async def test_direct_edge_accepts_compatible_contracts(
+async def test_direct_edge_passes_native_values_regardless_of_annotations(
     source: Any, target: Any, value: Any
 ) -> None:
     ir = WorkflowCompiler().compile(direct_connection(source, target))
+    assert ir.node("s").output_type == source
+    assert ir.node("end").contract.input == target
     result = await Invocation(ir, input=value).run()
     assert result.state.status == "completed", result.errors
-    assert result.outputs["end"] == value
-
-
-@pytest.mark.parametrize(
-    ("source", "target"),
-    [
-        (float, int),
-        (bool, int),
-        (list[int], list[str]),
-        (dict[str, int], dict[str, str]),
-        (MixedFields, dict[str, int]),
-        (OpenNumberFields, dict[str, int]),
-        (NumberModel, JsonValue),
-        (NumberModel, Any),
-        (ModelFields, dict[str, Any]),
-        (list[NumberModel], list),
-        (dict[str, NumberModel], dict),
-        (dict[str, int], NumberFields),
-    ],
-)
-def test_direct_edge_rejects_incompatible_contracts(source: Any, target: Any) -> None:
-    with pytest.raises(
-        WorkflowCompileError, match="Edge 'direct'.*incompatible"
-    ) as caught:
-        WorkflowCompiler().compile(direct_connection(source, target))
-    assert caught.value.code == "EDGE_CONTRACT_INVALID"
+    assert result.outputs["end"] is value
 
 
 @pytest.mark.parametrize(
@@ -561,31 +519,28 @@ def test_deep_workflow_compiles_iteratively(looped: bool) -> None:
         assert ir.loop_regions[0].node_ids == set(ids[1:-1])
 
 
-async def test_explicit_contract_defers_invalid_suspension_target_to_runtime() -> None:
+async def test_suspend_only_operator_defers_invalid_suspension_target_to_runtime() -> (
+    None
+):
     calls = []
 
     def entry(value: int) -> Suspension:
         calls.append(value)
         return RuntimeAPI.current().suspend(request=value, output=value)
 
-    compiled = WorkflowCompiler().compile(
-        single(
-            Operator(
-                "wait", entry, OperatorContract(ValueContract(int), ValueContract(int))
-            ),
-            retry=RetryPolicy(3),
+    for contract in (None, OperatorContract(int, int)):
+        calls.clear()
+        compiled = WorkflowCompiler().compile(
+            single(Operator("wait", entry, contract), retry=RetryPolicy(3))
         )
-    )
-    result = await Invocation(compiled, input=4).run()
-    assert result.state.status == "failed" and result.state.suspensions == {}
-    assert [error.phase for error in result.errors] == ["suspension_contract"]
-    assert calls == [4]
+        result = await Invocation(compiled, input=4).run()
+        assert result.state.status == "failed" and result.state.suspensions == {}
+        assert [error.phase for error in result.errors] == ["suspension_contract"]
+        assert calls == [4]
 
 
-def test_shared_annotated_alias_or_explicit_contract_resolves_terminal_annotations() -> (
-    None
-):
-    positive = Annotated[int, Field(gt=0)]
+def test_multiple_terminal_annotations_combine_or_use_explicit_metadata() -> None:
+    positive = Annotated[int, "gt0"]
 
     def entry(value: int) -> positive | Suspension:
         return value
@@ -593,29 +548,29 @@ def test_shared_annotated_alias_or_explicit_contract_resolves_terminal_annotatio
     def shared(value: int, response: int) -> positive:
         return value + response
 
-    def separate(value: int, response: int) -> Annotated[int, Field(gt=0)]:
-        return value + response
+    def different(value: int, response: int) -> str:
+        return str(value + response)
 
     compiler = WorkflowCompiler()
-    declarations = {"finish": separate}
-    with pytest.raises(WorkflowCompileError, match="Reuse a shared type alias"):
-        compiler.compile(
-            single(Operator("separate", entry, continuations=declarations))
-        )
-    inferred = compiler.compile(
+    inferred_shared = compiler.compile(
         single(Operator("shared", entry, continuations={"finish": shared}))
     )
+    assert inferred_shared.node("work").output_type == positive
+
+    inferred_diff = compiler.compile(
+        single(Operator("diff", entry, continuations={"finish": different}))
+    )
+    assert inferred_diff.node("work").output_type == (positive | str)
+
     explicit = compiler.compile(
         single(
             Operator(
                 "explicit",
                 entry,
-                OperatorContract(ValueContract(int), ValueContract(positive)),
-                declarations,
+                OperatorContract(int, positive),
+                {"finish": different},
             )
         )
     )
-    for ir in (inferred, explicit):
-        assert ir.node("work").output_contract.validate(1) == 1
-        with pytest.raises(ValueError):
-            ir.node("work").output_contract.validate(0)
+    assert explicit.node("work").output_type == positive
+    assert explicit.node("work").continuations["finish"].inputs == (int, int)

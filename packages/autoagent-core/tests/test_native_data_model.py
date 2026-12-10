@@ -1,25 +1,24 @@
-"""Phase 4.3.3 Native Data Model behavior, R1/R2 regressions, and preserved isolation."""
+"""End-to-end verification of Native Data Model, Zero Defensive Copy, and Ownership."""
 
 from __future__ import annotations
 
-import json
-from collections.abc import Iterator, Mapping
-from types import MappingProxyType
+import asyncio
+import gc
+import weakref
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
-from typing_extensions import TypedDict
 
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
     ContextPatch,
-    ContractError,
     Edge,
     InputMappingContext,
     Invocation,
-    JsonValue,
+    LoggingEventSink,
     Map,
     Node,
     Operator,
@@ -35,42 +34,21 @@ from autoagent.core import (
     UserEventContext,
     UserEvents,
     UserEventSpec,
-    ValueContract,
     Workflow,
-    serialize_value,
 )
 
 
-class ItemModel(BaseModel):
-    name: str
-    tags: list[str]
-    scores: dict[str, int]
-
-    def headline(self) -> str:
-        return f"{self.name}:{len(self.tags)}:{sum(self.scores.values())}"
-
-
-class AliasPacket(BaseModel):
-    model_config = ConfigDict(extra="allow", validate_default=True)
-    name: str = Field(alias="wireName", serialization_alias="exportedName")
-    child: ItemModel | None = None
-    metadata: JsonValue = None
-
-    def display(self) -> str:
-        return f"{self.name}({getattr(self, 'note', '')})"
-
-
-class SummaryRecord(TypedDict):
-    a: int
-    b: int
-
-
-class FullSink:
-    runtime_event_enabled = True
-    user_event_enabled = True
-    runtime_level: RuntimeEventLevel = "full"
-
-    def __init__(self) -> None:
+class CollectorSink:
+    def __init__(
+        self,
+        *,
+        runtime_level: RuntimeEventLevel = "full",
+        runtime_enabled: bool = True,
+        user_enabled: bool = True,
+    ) -> None:
+        self.runtime_event_enabled = runtime_enabled
+        self.user_event_enabled = user_enabled
+        self.runtime_level = runtime_level
         self.runtime_events: list[RuntimeEvent] = []
         self.user_events: list[UserEvent] = []
 
@@ -81,349 +59,338 @@ class FullSink:
         self.user_events.append(event)
 
 
-async def test_all_hooks_event_mappers_and_results_receive_native_python_and_pydantic_objects() -> (
+async def test_pydantic_default_factory_shared_model_is_never_rebuilt_or_mutated() -> (
     None
 ):
+    """Phase 4.3.3 residual regression: Core must never rebuild or mutate BaseModel.__dict__."""
+    pydantic = pytest.importorskip("pydantic")
+
+    class SharedConfig(pydantic.BaseModel):
+        tags: list[str]
+        nested: dict[str, int]
+
+    external_shared = SharedConfig(tags=["v1"], nested={"k": 1})
+
+    class RequestModel(pydantic.BaseModel):
+        model_config = pydantic.ConfigDict(extra="allow")
+
+        name: str
+        config: SharedConfig = pydantic.Field(default_factory=lambda: external_shared)
+        items: list[dict[str, int]] = pydantic.Field(default_factory=lambda: [{"n": 1}])
+
+        @pydantic.field_validator("name")
+        @classmethod
+        def non_empty(cls, value: str) -> str:
+            if not value:
+                raise ValueError("empty")
+            return value
+
+        @pydantic.computed_field
+        @property
+        def summary(self) -> str:
+            return f"{self.name}:{len(self.config.tags)}"
+
+        def tag_count(self) -> int:
+            return len(self.config.tags)
+
+    req = RequestModel(name="alpha", extra_model=external_shared)
+    orig_dict_snapshot = dict(req.__dict__)
+    orig_config_id = id(req.config)
+    orig_tags_id = id(req.config.tags)
+    orig_items_id = id(req.items)
+
     observed: dict[str, Any] = {}
 
-    def produce(value: ItemModel) -> ItemModel:
-        value.tags.append("op")
+    def step_a(value: RequestModel) -> RequestModel:
+        observed["op_a"] = value
+        assert isinstance(value, RequestModel)
+        assert value.summary == "alpha:1"
+        assert value.tag_count() == 1
         return value
 
-    def bind(ctx: OutputBindingContext) -> ContextPatch:
-        out = ctx.output
-        assert type(out) is ItemModel
-        assert isinstance(out, ItemModel)
-        assert type(out.tags) is list
-        assert type(out.scores) is dict
-        assert out.headline() == "alpha:2:5"
-        assert json.loads(out.model_dump_json()) == out.model_dump()
-        assert (out.scores | {"bonus": 1}) == {"a": 2, "b": 3, "bonus": 1}
-        assert type(out.tags[:1]) is list
-        observed["output_binding"] = out.headline()
-        return ContextPatch(
-            set={"snapshot": {"tags": list(out.tags), "scores": dict(out.scores)}}
-        )
+    def bind_a(ctx: OutputBindingContext) -> ContextPatch:
+        observed["bind_a"] = ctx.output
+        return ContextPatch(set={"req": ctx.output})
 
-    def route(ctx: ConditionContext) -> bool:
-        assert type(ctx.output) is ItemModel
-        assert type(ctx.context["snapshot"]) is dict
-        assert type(ctx.context["snapshot"]["tags"]) is list
-        assert json.dumps(ctx.context["snapshot"])
-        assert ctx.output.headline() == "alpha:2:5"
-        observed["condition"] = ctx.output.model_dump()["name"]
+    def cond_ab(ctx: ConditionContext) -> bool:
+        observed["cond_ab"] = ctx.output
+        observed["cond_ctx_req"] = ctx.context["req"]
         return True
 
-    def map_inputs(ctx: InputMappingContext) -> list[ItemModel]:
-        upstream = ctx.incoming["to_map"]
-        assert type(upstream) is ItemModel
-        assert upstream.headline() == "alpha:2:5"
-        observed["input_mapping"] = upstream.model_dump_json()
-        return [upstream, upstream]
+    def step_b(value: RequestModel) -> RequestModel:
+        observed["op_b"] = value
+        return value
 
-    def stream_op(item: ItemModel) -> Iterator[ItemModel]:
-        item.tags.append("mutated_in_op")
-        yield ItemModel(name=item.name, tags=list(item.tags), scores=dict(item.scores))
+    def to_user_event(ctx: UserEventContext) -> UserEventSpec:
+        observed["user_mapper"] = ctx.value
+        return UserEventSpec("req.done", ctx.value)
 
-    class ModelReducer:
-        def initial(self, ctx: StreamContext) -> list[str]:
-            assert type(ctx.input) is ItemModel
-            assert ctx.input.headline() == "alpha:2:5"
-            observed["stream_initial"] = ctx.input.headline()
-            return []
-
-        def add(
-            self, ctx: StreamContext, state: list[str], chunk: ItemModel
-        ) -> list[str]:
-            assert type(chunk) is ItemModel
-            assert type(chunk.tags) is list and type(chunk.scores) is dict
-            assert chunk.headline() == "alpha:3:5"
-            state.append(chunk.headline())
-            return state
-
-        def finish(self, ctx: StreamContext, state: list[str]) -> ItemModel:
-            return ItemModel(name="reduced", tags=state, scores={"count": len(state)})
-
-    def aggregate(ctx: AggregationContext) -> dict[str, Any]:
-        for inp in ctx.inputs:
-            assert type(inp) is ItemModel
-            assert inp.tags == ["init", "op"]
-        for out in ctx.outputs:
-            assert type(out) is ItemModel
-            assert out.headline() == "reduced:1:1"
-        return {
-            "inputs": [item.model_dump() for item in ctx.inputs],
-            "outputs": [item.model_dump() for item in ctx.outputs],
-        }
-
-    def map_user_event(ctx: UserEventContext) -> UserEventSpec:
-        assert type(ctx.value) is ItemModel and type(ctx.value.tags) is list
-        observed["user_event_mapper"] = ctx.value.headline()
-        return UserEventSpec("item_seen", ctx.value.model_dump())
-
-    sink = FullSink()
-    workflow = Workflow(
-        "native-hooks",
+    sink = CollectorSink()
+    wf = Workflow(
+        "pydantic-identity",
         (
             Node(
-                "start",
-                Operator("produce", produce),
-                output_binding=bind,
-                user_events=UserEvents(node_output=map_user_event),
+                "a",
+                Operator("a", step_a),
+                output_binding=bind_a,
+                user_events=UserEvents(node_output=to_user_event),
             ),
-            Node(
-                "mapped",
-                Operator("stream_op", stream_op),
-                input_mapping=map_inputs,
-                stream=Stream(ModelReducer()),
-                map=Map(2, aggregate=aggregate),
-            ),
+            Node("b", Operator("b", step_b)),
         ),
-        (Edge("to_map", "start", "mapped", condition=route),),
+        (Edge("ab", "a", "b", condition=cond_ab),),
     )
-    external = ItemModel(name="alpha", tags=["init"], scores={"a": 2, "b": 3})
-    result = await Invocation(workflow, input=external, event_sink=sink).run()
+
+    result = await Invocation(wf, input=req, event_sink=sink).run()
     assert result.state.status == "completed", result.errors
-    assert external.tags == ["init"]
-    assert observed["output_binding"] == "alpha:2:5"
-    assert observed["condition"] == "alpha"
-    assert observed["stream_initial"] == "alpha:2:5"
-    assert observed["user_event_mapper"] == "alpha:2:5"
-    assert type(sink.user_events[0].payload) is dict
-    # Result reads still return independent copies in Phase 4.3.3.
-    first_read = result.outputs["mapped"]
-    first_read["inputs"].clear()
-    assert len(result.outputs["mapped"]["inputs"]) == 2
+
+    # Exact identity preserved everywhere — zero reconstruction, zero mutation.
+    assert observed["op_a"] is req
+    assert observed["bind_a"] is req
+    assert observed["cond_ab"] is req
+    assert observed["cond_ctx_req"] is req
+    assert observed["op_b"] is req
+    assert observed["user_mapper"] is req
+    assert result.outputs["b"] is req
+    assert sink.user_events[0].payload is req
+    assert req.config is external_shared
+    assert id(req.config) == orig_config_id
+    assert id(req.config.tags) == orig_tags_id
+    assert id(req.items) == orig_items_id
+    assert req.__dict__ == orig_dict_snapshot
+    assert req.model_extra["extra_model"] is external_shared
 
 
-async def test_r1_hooks_normalize_mapping_views_for_typed_dict_and_dict_contracts() -> (
+async def test_parallel_branches_and_map_share_large_object_without_slot_pollution() -> (
     None
 ):
-    class ReadOnlyView(Mapping[str, int]):
-        def __init__(self, data: dict[str, int]) -> None:
-            self._data = data
+    """Map slot clearing must not mutate caller list, upstream list, or Event data."""
+    shared_items = [{"id": i, "blob": "x" * 64} for i in range(50)]
+    original_snapshot = list(shared_items)
+    left_seen: list[int] = []
+    right_seen: list[int] = []
 
-        def __getitem__(self, key: str) -> int:
-            return self._data[key]
+    def source(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return items
 
-        def __iter__(self) -> Iterator[str]:
-            return iter(self._data)
+    async def map_left(item: dict[str, Any]) -> int:
+        left_seen.append(id(item))
+        await asyncio.sleep(0)
+        return item["id"]
 
-        def __len__(self) -> int:
-            return len(self._data)
+    async def read_right(items: list[dict[str, Any]]) -> int:
+        await asyncio.sleep(0)
+        for item in items:
+            right_seen.append(id(item))
+        return len(items)
 
-    def return_context(ctx: InputMappingContext) -> dict[str, int]:
-        return ctx.context  # type: ignore[return-value]
-
-    def return_nested_context(ctx: InputMappingContext) -> dict[str, dict[str, int]]:
-        return {"snap": ctx.context, "custom": ReadOnlyView({"x": 5})}  # type: ignore[dict-item]
-
-    def return_typed_dict(ctx: InputMappingContext) -> SummaryRecord:
-        return MappingProxyType({"a": ctx.context["a"], "b": ctx.context["b"]})  # type: ignore[return-value]
-
-    def sum_dict(data: dict[str, int]) -> int:
-        assert type(data) is dict
-        return sum(data.values())
-
-    def sum_nested(data: dict[str, dict[str, int]]) -> int:
-        assert type(data) is dict
-        assert type(data["snap"]) is dict and type(data["custom"]) is dict
-        return sum(data["snap"].values()) + data["custom"]["x"]
-
-    def sum_record(data: SummaryRecord) -> int:
-        assert type(data) is dict
-        return data["a"] + data["b"]
-
+    sink = CollectorSink(user_enabled=False)
     wf = Workflow(
-        "r1-hook-mapping-norm",
+        "parallel-map-share",
         (
-            Node("n1", Operator("s1", sum_dict), input_mapping=return_context),
-            Node("n2", Operator("s2", sum_nested), input_mapping=return_nested_context),
-            Node("n3", Operator("s3", sum_record), input_mapping=return_typed_dict),
+            Node("src", Operator("src", source)),
+            Node("left", Operator("left", map_left), map=Map(8)),
+            Node("right", Operator("right", read_right)),
         ),
-        (Edge("e1", "n1", "n2"), Edge("e2", "n2", "n3")),
+        (Edge("e1", "src", "left"), Edge("e2", "src", "right")),
     )
-    result = await Invocation(wf, input=0, context={"a": 3, "b": 4}).run()
-    assert result.state.status == "completed", result.errors
-    assert result.outputs == {"n3": 7}
-
-    # Direct ValueContract.capture() still rejects non-dict MappingProxyType
-    # for strict dict[str, int], matching Phase 4.3.2 semantics.
-    with pytest.raises(ContractError):
-        ValueContract(dict[str, int]).capture(MappingProxyType({"a": 1}))
-    assert ValueContract(dict[str, int]).capture_hook_value(
-        MappingProxyType({"a": 1})
-    ) == {"a": 1}
-
-
-async def test_r2_dto_extras_preserved_and_field_or_alias_shadowing_rejected() -> None:
-    contract = ValueContract(AliasPacket)
-
-    # Legal extra is preserved natively with real Pydantic attributes & methods.
-    captured = contract.capture({"wireName": "pkt", "note": "hello"})
-    assert type(captured) is AliasPacket
-    assert captured.name == "pkt" and captured.note == "hello"
-    assert captured.display() == "pkt(hello)"
-
-    # Shadowing via existing model instance -> rejected.
-    shadowed_model = AliasPacket.model_validate(
-        {"name": "pkt", "wireName": "extra"}, by_alias=False, by_name=True
-    )
-    with pytest.raises(ContractError, match="shadow"):
-        contract.capture(shadowed_model)
-    with pytest.raises(ContractError, match="shadow"):
-        contract.serialize(shadowed_model)
-
-    # Shadowing via raw dict in capture() -> rejected (wireName matches alias, name lands in extra).
-    with pytest.raises(ContractError, match="shadow"):
-        contract.capture({"name": "pkt", "wireName": "other"})
-
-    # Shadowing via raw JSON record in deserialize() -> rejected (name matches field, wireName lands in extra).
-    with pytest.raises(ContractError, match="shadow"):
-        contract.deserialize({"name": "pkt", "wireName": "extra"})
-
-    # Model hidden inside extra (even when aliased to a typed field dict) -> rejected.
-    class Holder(BaseModel):
-        model_config = ConfigDict(extra="allow", validate_default=True)
-        typed_items: dict[str, ItemModel]
-
-    item = ItemModel(name="x", tags=["t"], scores={"a": 1})
-    shared_typed = {"k": item}
-    holder = Holder(typed_items=shared_typed, leaked=shared_typed)
-    with pytest.raises(ContractError, match="untyped"):
-        ValueContract(Holder).capture(holder)
-
-
-async def test_stream_chunk_reuse_and_parallel_direct_edge_sharing_isolation() -> None:
-    seen_in_conditions: list[ItemModel] = []
-    attempts: list[list[str]] = []
-
-    def yield_reused_models(_: int) -> Iterator[ItemModel]:
-        buf = ItemModel(name="m0", tags=["t0"], scores={"s": 0})
-        for i in range(3):
-            buf.name = f"m{i}"
-            buf.tags[0] = f"t{i}"
-            buf.scores["s"] = i
-            yield buf
-        buf.name = "corrupted"
-        buf.tags.append("corrupted")
-
-    class KeepModels:
-        def initial(self, ctx: StreamContext) -> list[ItemModel]:
-            return []
-
-        def add(
-            self, ctx: StreamContext, state: list[ItemModel], chunk: ItemModel
-        ) -> list[ItemModel]:
-            assert type(chunk) is ItemModel
-            state.append(chunk)
-            return state
-
-        def finish(self, ctx: StreamContext, state: list[ItemModel]) -> ItemModel:
-            return ItemModel(
-                name=",".join(m.name for m in state),
-                tags=[m.tags[0] for m in state],
-                scores={"total": sum(m.scores["s"] for m in state)},
-            )
-
-    def record_output(ctx: ConditionContext) -> bool:
-        assert type(ctx.output) is ItemModel
-        seen_in_conditions.append(ctx.output)
-        return True
-
-    def flaky_branch(item: ItemModel) -> list[str]:
-        attempts.append(list(item.tags))
-        item.tags.append(f"attempt-{len(attempts)}")
-        if len(attempts) == 1:
-            raise ValueError("retry")
-        return list(item.tags)
-
-    def peer_branch(item: ItemModel) -> list[str]:
-        item.tags.append("peer")
-        return list(item.tags)
-
-    wf = Workflow(
-        "stream-and-parallel-native",
-        (
-            Node(
-                "stream",
-                Operator("gen", yield_reused_models),
-                stream=Stream(KeepModels()),
-            ),
-            Node("b1", Operator("flaky", flaky_branch), retry=RetryPolicy(2)),
-            Node("b2", Operator("peer", peer_branch)),
-        ),
-        (
-            Edge("e1", "stream", "b1", condition=record_output),
-            Edge("e2", "stream", "b2", condition=record_output),
-        ),
-    )
-    res = await Invocation(wf, input=0).run()
+    res = await Invocation(wf, input=shared_items, event_sink=sink).run()
     assert res.state.status == "completed", res.errors
-    assert seen_in_conditions[0] is seen_in_conditions[1]
-    assert seen_in_conditions[0].name == "m0,m1,m2"
-    assert attempts == [["t0", "t1", "t2"], ["t0", "t1", "t2"]]
-    assert res.outputs["b1"] == ["t0", "t1", "t2", "attempt-2"]
-    assert res.outputs["b2"] == ["t0", "t1", "t2", "peer"]
+    assert res.outputs == {"left": list(range(50)), "right": 50}
+    # Caller's list and published Full Event lists are untouched by Map slot clearing.
+    assert shared_items == original_snapshot
+    assert len(shared_items) == 50 and all(item is not None for item in shared_items)
+    created = next(
+        e for e in sink.runtime_events if e.event_type == "InvocationCreated"
+    )
+    src_done = next(
+        e
+        for e in sink.runtime_events
+        if e.event_type == "NodeCompleted" and e.payload["node_id"] == "src"
+    )
+    assert created.data["input"] is shared_items
+    assert src_done.data is shared_items
+    assert set(left_seen) == {id(item) for item in shared_items}
+    assert set(right_seen) == {id(item) for item in shared_items}
 
 
-async def test_repeated_references_and_map_full_events_and_suspension_isolation() -> (
-    None
-):
-    # Layered DAG with 4^6 = 4096 logical paths from 7 unique objects must capture in O(V).
-    node: Any = {"leaf": [1, 2, 3]}
-    for _ in range(6):
-        node = [node, node, node, node]
+async def test_stream_chunk_identity_reducer_state_isolation_and_retry() -> None:
+    emitted_chunks: list[dict[str, int]] = []
+    seen_chunks: list[dict[str, int]] = []
+    reducer_states: list[list[int]] = []
+    attempts = 0
+    mapping_runs = 0
 
-    def inspect_dag(ctx: InputMappingContext) -> int:
-        val = ctx.invocation_input
-        assert type(val) is list
-        assert val[0] is val[1] is val[2] is val[3]
-        return len(val)
+    def map_in(ctx: InputMappingContext) -> dict[str, int]:
+        nonlocal mapping_runs
+        mapping_runs += 1
+        return {"base": ctx.invocation_input}
 
-    def echo_int(v: int) -> int:
-        return v
+    def produce(value: dict[str, int]) -> Iterator[dict[str, int]]:
+        nonlocal attempts
+        attempts += 1
+        c1 = {"n": value["base"]}
+        emitted_chunks.append(c1)
+        yield c1
+        if attempts == 1:
+            raise ValueError("transient")
+        c2 = {"n": value["base"] + 1}
+        emitted_chunks.append(c2)
+        yield c2
 
-    res_dag = await Invocation(
-        Workflow(
-            "dag", (Node("a", Operator("id", echo_int), input_mapping=inspect_dag),), ()
+    class StateReducer:
+        def initial(self, ctx: StreamContext) -> list[int]:
+            state: list[int] = []
+            reducer_states.append(state)
+            return state
+
+        def add(
+            self, ctx: StreamContext, state: list[int], chunk: dict[str, int]
+        ) -> list[int]:
+            seen_chunks.append(chunk)
+            state.append(chunk["n"])
+            return state
+
+        def finish(self, ctx: StreamContext, state: list[int]) -> list[int]:
+            return state
+
+    wf = Workflow(
+        "stream-retry",
+        (
+            Node(
+                "s",
+                Operator("produce", produce),
+                input_mapping=map_in,
+                stream=Stream(StateReducer()),
+                retry=RetryPolicy(2),
+            ),
         ),
-        input=node,
-    ).run()
-    assert res_dag.outputs == {"a": 4}
-
-    # serialize_value expands repeated aliases into independent detached containers.
-    rep = [1]
-    encoded = serialize_value({"a": rep, "b": rep})
-    encoded["a"].append(2)
-    assert encoded["b"] == [1]
-
-    # Map full events keep original input list even after unit slots are released.
-    sink = FullSink()
-
-    def ask(v: dict[str, int]) -> Suspension:
-        return RuntimeAPI.current().suspend(request={"seen": [v["n"]]}, output=v)
-
-    def cont(out: dict[str, int], resp: dict[str, int]) -> dict[str, int]:
-        return {"sum": out["n"] + resp["add"]}
-
-    wf_map = Workflow(
-        "map-susp-full",
-        (Node("work", Operator("ask", ask, continuations={"cont": cont}), map=Map(2)),),
         (),
     )
-    inv = Invocation(wf_map, input=[{"n": 1}, {"n": 2}], event_sink=sink)
-    stopped = await inv.run()
-    assert stopped.state.status == "suspended"
-    # SuspensionInfo.request still returns an isolated copy in Phase 4.3.3.
-    first_info = next(iter(stopped.state.suspensions.values()))
-    req1 = first_info.request
-    req1["seen"].append(999)
-    assert len(first_info.request["seen"]) == 1
+    res = await Invocation(wf, input=10).run()
+    assert res.state.status == "completed", res.errors
+    assert mapping_runs == 1
+    assert attempts == 2
+    assert len(reducer_states) == 2 and reducer_states[0] is not reducer_states[1]
+    assert reducer_states[0] == [10] and reducer_states[1] == [10, 11]
+    assert res.outputs["s"] is reducer_states[1]
+    assert [id(c) for c in seen_chunks] == [id(c) for c in emitted_chunks]
 
-    final = await inv.resume({sid: {"add": 10} for sid in stopped.state.suspensions})
-    assert final.state.status == "completed"
-    assert final.outputs == {"work": [{"sum": 11}, {"sum": 12}]}
-    created = sink.runtime_events[0]
-    assert created.event_type == "InvocationCreated"
-    assert created.data["input"] == [{"n": 1}, {"n": 2}]
+
+async def test_suspension_request_output_response_and_boundary_snapshot() -> None:
+    req_obj = {"prompt": "approve", "meta": ("a", "b")}
+    resp_obj = {"approved": True}
+    seen: dict[str, Any] = {}
+
+    def entry(value: dict[str, Any]) -> Suspension:
+        seen["entry_in"] = value
+        return RuntimeAPI.current().suspend(request=req_obj, output=value)
+
+    def finish(output: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+        seen["cont_out"] = output
+        seen["cont_resp"] = response
+        return {"in": output, "resp": response}
+
+    initial_payload = {"ticket": 7}
+    inv = Invocation(
+        Workflow(
+            "suspend-identity",
+            (Node("exit", Operator("ask", entry, continuations={"finish": finish})),),
+            (),
+        ),
+        input=initial_payload,
+    )
+    suspended = await inv.run()
+    assert suspended.state.status == "suspended"
+    [(sid, info)] = suspended.state.suspensions.items()
+    assert info.request is req_obj
+
+    completed = await inv.resume({sid: resp_obj})
+    assert completed.state.status == "completed"
+    # Boundary snapshot stays unchanged after resume.
+    assert suspended.state.status == "suspended"
+    assert sid in suspended.state.suspensions
+    assert suspended.outputs == {}
+    # Identity preserved across suspend/resume.
+    assert seen["entry_in"] is initial_payload
+    assert seen["cont_out"] is initial_payload
+    assert seen["cont_resp"] is resp_obj
+    assert completed.outputs["exit"]["in"] is initial_payload
+    assert completed.outputs["exit"]["resp"] is resp_obj
+
+
+async def test_consumer_driven_release_and_logging_sink_with_custom_objects(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    @dataclass
+    class LargePayload:
+        tag: str
+
+    ref_holder: list[weakref.ref[LargePayload]] = []
+    entered_third = asyncio.Event()
+    release_third = asyncio.Event()
+
+    def make() -> LargePayload:
+        obj = LargePayload("ephemeral")
+        ref_holder.append(weakref.ref(obj))
+        return obj
+
+    def consume(obj: LargePayload) -> str:
+        return obj.tag
+
+    async def hold(tag: str) -> str:
+        entered_third.set()
+        await release_third.wait()
+        return tag
+
+    wf = Workflow(
+        "release-check",
+        (
+            Node("a", Operator("make", make)),
+            Node("b", Operator("consume", consume)),
+            Node("c", Operator("hold", hold)),
+        ),
+        (Edge("ab", "a", "b"), Edge("bc", "b", "c")),
+    )
+    # 1. Without a retaining sink, upstream payload is released once consumed.
+    inv = Invocation(wf)
+    task = asyncio.create_task(inv.run())
+    await entered_third.wait()
+    gc.collect()
+    assert ref_holder[0]() is None
+    release_third.set()
+    res = await task
+    assert res.outputs == {"c": "ephemeral"}
+
+    # 2. LoggingEventSink formats arbitrary custom objects directly under Full level.
+    entered_third.clear()
+    with caplog.at_level("INFO", logger="autoagent.core.events.runtime"):
+        logged_res = await Invocation(
+            wf,
+            event_sink=LoggingEventSink(runtime_level="full"),
+        ).run()
+    assert logged_res.outputs == {"c": "ephemeral"}
+    assert "LargePayload(tag='ephemeral')" in caplog.text
+
+
+async def test_map_aggregation_receives_exact_inputs_and_outputs_identity() -> None:
+    @dataclass
+    class Item:
+        n: int
+
+    items = [Item(1), Item(2), Item(3)]
+    seen_inputs: list[tuple[Any, ...]] = []
+
+    def work(item: Item) -> Item:
+        return Item(item.n * 10)
+
+    def agg(ctx: AggregationContext) -> list[Item]:
+        seen_inputs.append(ctx.inputs)
+        return list(ctx.outputs)
+
+    res = await Invocation(
+        Workflow("agg", (Node("m", Operator("w", work), map=Map(2, agg)),), ()),
+        input=items,
+    ).run()
+    assert res.state.status == "completed"
+    assert [id(x) for x in seen_inputs[0]] == [id(x) for x in items]
+    assert [x.n for x in res.outputs["m"]] == [10, 20, 30]

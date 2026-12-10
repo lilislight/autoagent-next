@@ -33,11 +33,6 @@ from .scheduler.models import (
 _logger = logging.getLogger("autoagent.core.events.sink")
 
 
-def event_data(values: dict[str, Any]) -> dict[str, Any]:
-    """Own a small envelope of already captured business values."""
-    return values
-
-
 def event_error(error: ErrorInfo) -> ErrorInfo:
     """A user exception's optional code may be an arbitrary object."""
     return (
@@ -351,9 +346,7 @@ class CallTrace:
         data = _NO_DATA
         if self.node.full:
             if continuation is not None:
-                data = event_data(
-                    {"output": continuation[1], "response": continuation[2]}
-                )
+                data = {"output": continuation[1], "response": continuation[2]}
             elif input_value is not UNSET:
                 data = input_value
         queue_ns = None

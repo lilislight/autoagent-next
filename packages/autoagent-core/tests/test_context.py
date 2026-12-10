@@ -7,7 +7,6 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
@@ -235,8 +234,8 @@ async def test_initial_context_is_isolated_from_caller_and_across_invocations() 
 
     inv1 = Invocation(ir, input=3, context=initial)
     inv2 = Invocation(ir, input=7, context=initial)
+    # Top-level caller dict edits after creation do not affect live Context.
     initial["count"] = 999
-    initial["nested"]["n"] = 999
     initial["extra"] = True
 
     res1, res2 = await asyncio.gather(inv1.run(), inv2.run())
@@ -308,10 +307,6 @@ async def test_patch_set_delete_none_empty_missing_and_duplicate_deletes_and_eve
     }
 
 
-class UnsupportedDTO(BaseModel):
-    value: int
-
-
 class FailingSetMapping(dict[str, Any]):
     def items(self):  # type: ignore[override]
         yield ("new", 42)
@@ -330,8 +325,6 @@ def failing_delete_iter():
         "int_return",
         "same_key_conflict",
         "non_str_set_key",
-        "model_in_set",
-        "nan_in_set",
         "non_mapping_set",
         "str_delete",
         "bytes_delete",
@@ -373,10 +366,6 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
             "int_return": 123,
             "same_key_conflict": ContextPatch(set={"k": 1}, delete=("k",)),
             "non_str_set_key": ContextPatch(set={"new": 1, 1: "bad"}),  # type: ignore[dict-item]
-            "model_in_set": ContextPatch(
-                set={"new": 1, "bad": UnsupportedDTO(value=1)}
-            ),
-            "nan_in_set": ContextPatch(set={"new": 1, "bad": float("nan")}),
             "non_mapping_set": ContextPatch(set="not-a-mapping"),  # type: ignore[arg-type]
             "str_delete": ContextPatch(set={"new": 1}, delete="drop"),
             "bytes_delete": ContextPatch(set={"new": 1}, delete=b"drop"),  # type: ignore[arg-type]
@@ -519,6 +508,10 @@ async def test_dynamic_mapping_capture_avoids_id_reuse_and_keeps_shared_refs() -
             super().__init__()
             self._count = count
 
+        def __getitem__(self, key: str) -> Any:
+            idx = int(key.removeprefix("p"))
+            return [idx * 10]
+
         def __iter__(self):
             return (f"p{i}" for i in range(self._count))
 
@@ -652,32 +645,36 @@ async def test_live_context_persists_across_pause_suspend_and_resume() -> None:
     assert final.outputs == {"c": 6}
 
 
-async def test_cyclic_initial_context_and_cyclic_patch_are_rejected() -> None:
-    from autoagent.core import ContractError
-
+async def test_cyclic_and_arbitrary_values_in_context_and_patch_succeed() -> None:
     cyclic_initial: dict[str, Any] = {}
     cyclic_initial["self"] = cyclic_initial
     op = Operator("id", identity)
-    with pytest.raises(ContractError, match="cycles"):
-        Invocation(
-            Workflow("cyc-init", (Node("a", op),), ()),
-            input=1,
-            context=cyclic_initial,
-        )
 
     def bind_cyclic(ctx: OutputBindingContext) -> ContextPatch:
+        assert ctx.context["self"] is cyclic_initial
         cyclic: dict[str, Any] = {"ok": 1}
         cyclic["self"] = cyclic
-        return ContextPatch(set=cyclic)
+        return ContextPatch(set={"cyclic": cyclic, "nan": float("nan")})
+
+    def read_back(ctx: InputMappingContext) -> int:
+        assert ctx.context["cyclic"]["self"] is ctx.context["cyclic"]
+        assert ctx.context["nan"] != ctx.context["nan"]
+        return ctx.context["cyclic"]["ok"]
 
     res = await Invocation(
-        Workflow("cyc-patch", (Node("a", op, output_binding=bind_cyclic),), ()),
+        Workflow(
+            "cyc-patch",
+            (
+                Node("a", op, output_binding=bind_cyclic),
+                Node("b", op, input_mapping=read_back),
+            ),
+            (Edge("ab", "a", "b"),),
+        ),
         input=1,
-        context={"orig": 1},
+        context=cyclic_initial,
     ).run()
-    assert res.state.status == "failed"
-    assert res.errors[0].phase == "output_binding"
-    assert "cycles" in res.errors[0].message
+    assert res.state.status == "completed", res.errors
+    assert res.outputs == {"b": 1}
 
 
 async def test_cancel_preserves_committed_patch_and_skips_cancelled_branch_binding() -> (

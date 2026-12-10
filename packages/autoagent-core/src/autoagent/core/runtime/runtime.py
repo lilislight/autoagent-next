@@ -19,7 +19,6 @@ from .._event_recording import (
     NodeTrace,
     RoutingTrace,
     call_identity,
-    event_data,
     event_error,
     event_exception,
     seconds_ns,
@@ -44,7 +43,7 @@ from ..events import (
     _sink_configuration,
 )
 from ..executor.hooks import call_hook
-from ..executor.node import finish_map, prepare_input, prepare_map
+from ..executor.node import finish_map, prepare_input
 from ..executor.unit import (
     ExecutionFailure,
     SegmentSuspension,
@@ -57,7 +56,6 @@ from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
 from ..values import (
-    own_value,
     prepare_context,
     prepare_context_patch,
 )
@@ -179,12 +177,8 @@ class Invocation:
             if events.full:
                 values = {"context": captured_context.copy()}
                 if captured_input is not UNSET:
-                    values["input"] = (
-                        list(captured_input)
-                        if type(captured_input) is list
-                        else captured_input
-                    )
-                data = event_data(values)
+                    values["input"] = captured_input
+                data = values
             events.emit(
                 "InvocationCreated",
                 {"workflow_id": ir.workflow_id, "entry_node_id": entry_id},
@@ -298,26 +292,19 @@ class Invocation:
                 raise InvocationControlError(
                     f"{operation.capitalize()} requires distinct suspension IDs."
                 )
-            waiting = state.suspensions.get(suspension_id)
-            if waiting is None:
+            if suspension_id not in state.suspensions:
                 raise InvocationControlError(
                     f"Unknown suspension ID {suspension_id!r}."
                 )
-            handler = ir.node(waiting.occurrence[0]).continuations[waiting.continuation]
-            try:
-                batch[suspension_id] = handler.inputs[1].capture(response)
-            except ContractError as exc:
-                raise InvocationControlError(
-                    f"Invalid response to suspension {suspension_id!r}: {exc}"
-                ) from exc
+            batch[suspension_id] = response
 
         if not batch:
             raise InvocationControlError(
                 f"{operation.capitalize()} requires a non-empty response mapping."
             )
 
-        # Mapping iteration and contract validation can call user code.
-        # Check that targets and admission still hold before committing anything.
+        # Mapping iteration can call user code. Check that targets and admission
+        # still hold before committing anything.
         self._admit(operation, allowed)
         for suspension_id in batch:
             if suspension_id not in state.suspensions:
@@ -360,7 +347,7 @@ class Invocation:
             events.emit(
                 "SuspensionResponded",
                 {"suspension_ids": tuple(batch)},
-                data=event_data(batch) if events.full else _NO_DATA,
+                data=batch if events.full else _NO_DATA,
                 started=started,
             )
         if user_responses is not None:
@@ -522,7 +509,7 @@ def _publish_boundary(
         event_overhead_ns=events.overhead_ns,
     )
     data = (
-        event_data({key: state.observation.outputs[key] for key in result.outputs})
+        {key: state.observation.outputs[key] for key in result.outputs}
         if events.full
         else _NO_DATA
     )
@@ -672,7 +659,10 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     if node.definition.map is None:
         execution = NodeExecution(prepared, 1)
     elif prepared:
-        execution = NodeExecution(prepared, len(prepared), [None] * len(prepared))
+        # Without aggregation, Map clears finished input slots in place.
+        # Copy the top-level list so Core never mutates shared or published lists.
+        slots = list(prepared) if node.definition.map.aggregate is None else prepared
+        execution = NodeExecution(slots, len(prepared), [None] * len(prepared))
     else:
         _complete_node(ir, state, key, node, None, NodeExecution(prepared, 0, []))
         return
@@ -1074,7 +1064,7 @@ def _record_suspension(
         "continuation_name": suspended.continuation,
     }
     data = (
-        event_data({"request": suspended.request, "output": suspended.output})
+        {"request": suspended.request, "output": suspended.output}
         if trace.full
         else _NO_DATA
     )
@@ -1202,8 +1192,7 @@ def _entry(workflow: WorkflowIR, entry: str | None) -> str:
 
 
 def _entry_input(node: NodeIR, value: Any) -> Any:
-    contract = node.contract.input
-    if contract is None:
+    if not node.contract.accepts_input:
         if value is not UNSET:
             raise ContractError(
                 "A zero-argument entry operator does not accept invocation input."
@@ -1211,11 +1200,13 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
         return UNSET
     if value is UNSET:
         value = None
-    if node.definition.input_mapping is not None:
-        return own_value(value)
-    if node.definition.map is not None:
-        return prepare_map(contract, value)
-    return contract.capture(value)
+    if (
+        node.definition.input_mapping is None
+        and node.definition.map is not None
+        and not isinstance(value, list)
+    ):
+        raise ContractError("Map input must be a list.")
+    return value
 
 
 def _prepare_node(
@@ -1225,15 +1216,9 @@ def _prepare_node(
     state: RuntimeState,
     trace: NodeTrace | None = None,
 ) -> Any:
-    if node.contract.input is None:
+    if not node.contract.accepts_input:
         prepared = UNSET
-    elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
-        occurrence.activations[0].edge_id
-    ):
-        snapshot = state.outputs[occurrence.activations[0].source_occurrence_id]
-        # A Map owns its input slots and releases them as each unit finishes.
-        prepared = snapshot if node.definition.map is None else list(snapshot)
-    else:
+    elif node.definition.input_mapping is not None:
         prepared = prepare_input(
             node,
             state.context,
@@ -1241,6 +1226,14 @@ def _prepare_node(
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
         )
+    elif occurrence.activations:
+        prepared = state.outputs[occurrence.activations[0].source_occurrence_id]
+        if node.definition.map is not None and not isinstance(prepared, list):
+            raise ExecutionFailure(
+                "input_contract", ContractError("Map input must be a list.")
+            )
+    else:
+        prepared = state.input
     state.consume_inputs(occurrence)
     return prepared
 
