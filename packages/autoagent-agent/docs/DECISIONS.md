@@ -21,3 +21,9 @@
 负责人确认方案 C：先实现基础协议 Adapter，实际服务/模型差异按需扩展，不提前建立适配框架或厂商子类。Phase 2.2 限定标准 Chat Completions 必要子集，覆盖文本、图片输入、多轮 Function Tool Calling、标准 Usage、结构化输出和 Streaming；不要求覆盖所有模型。请求特殊参数通过 provider_options 原生透传，不做模型能力判断或 Schema 改写。
 
 采用顺序 Assistant Message 分组，不增加 group_id；native 仅保留必要响应元数据，不定义通用回放。暂缓非标准 Reasoning、Gemini 签名及其他厂商特性，实际接入后再决定实现方式。保持已验收 Models、Provider 基础设施及 Core；以标准协议 fixture 和真实 Core 多轮集成验收。
+
+## AD-004 — Tool 基础执行与权限分离（2026-12-10）
+
+负责人确认 Phase 3.1 基础工具范围，取消 PreparedToolCall。Phase 3 分为基础 Tool、ToolSet、独立 Policy 三阶段。Tool 采用结构化 Protocol（definition / ainvoke），FunctionTool 包装普通 Python 函数，@tool 为便捷方式；复用现有 LLMToolDefinition / LLMToolCall / LLMToolResult。参数模型构造时生成，单次调用内完成 JSON 解析、Pydantic 校验、执行与结果转换，不暴露预处理对象或二阶段执行 API。
+
+同步直接调用、异步 await，普通工具异常转为错误 ToolResult，取消正常传播。外部资源由闭包或绑定方法等普通 Python 机制提供；不预建 ToolContext、权限入口、调度或映射框架。权限参数的有效值语义留待 Phase 3.3 明确，不能假定原始参数与实际生效参数一致。具体设计见 DESIGN §6 与 PHASE3.1。

@@ -418,12 +418,81 @@ Usage 映射 prompt_tokens → input_tokens、completion_tokens → output_token
 
 ## 6. 工具与权限策略（`tools`）
 
-*状态：待设计（Phase 3）。*
+### 6.1 职责与阶段划分
 
-待细化内容：
-- 工具定义模型（`ToolDefinition`）与声明式注册（`@tool`）
-- 参数解析、JSON Schema 校验与错误归一化
-- `ToolSet` 集合边界与权限策略（`allow` / `ask` / `deny`）；具体执行与审批方式待设计
+Tools 提供独立的工具定义与执行能力，不绑定特定 Provider、模型、Core Runtime 或 Agent 编排。复用 Phase 1 的 LLMToolDefinition、LLMToolCall、LLMToolResult 与 LLMContent，不新增同义 DTO。
+
+- Phase 3.1：Tool Protocol、FunctionTool 与 @tool，函数参数 Schema、解析校验、执行、结果转换。
+- Phase 3.2：ToolSet，工具集合、动态添加/移除/查找、提供给模型的工具定义。具体契约待设计。
+- Phase 3.3：Tool Policy，独立权限判断（allow/ask/deny）。参数事实、默认值与类型转换对权限的影响届时明确；审批、挂起、执行调度由上层 Workflow 编排。
+
+Tool 只负责执行，Policy 只负责决策，ToolSet 只负责集合管理。Phase 3.1 不增加 PreparedToolCall、prepare/execute_prepared、check_permission 或 ToolContext；不为后续权限功能预建中间对象、参数快照或执行接口。外部依赖优先由闭包、绑定方法等普通 Python 机制提供，不引入上下文注入框架。后续策略不得仅凭未经解析的参数与实际生效参数一致的假设作权限判断。
+
+### 6.2 Tool Protocol（Phase 3.1）
+
+```python
+class Tool(Protocol):
+    @property
+    def definition(self) -> LLMToolDefinition: ...
+
+    async def ainvoke(self, call: LLMToolCall) -> LLMToolResult: ...
+```
+
+结构化协议，无强制继承、runtime_checkable、额外属性或同步调用接口。调用者负责选择正确工具；不在单个 Tool 内实现名称路由、集合管理或权限判断。未来其他工具类型可直接实现 Protocol，不依赖 FunctionTool。
+
+### 6.3 FunctionTool 与声明
+
+```python
+class FunctionTool:
+    def __init__(
+        self,
+        function: Callable[..., Any],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+    ) -> None: ...
+
+    @property
+    def definition(self) -> LLMToolDefinition: ...
+
+    async def ainvoke(self, call: LLMToolCall) -> LLMToolResult: ...
+
+
+def tool(function: Callable[..., Any]) -> FunctionTool: ...
+```
+
+FunctionTool 接收普通同步/异步 Python 函数（含绑定方法、闭包）。@tool 是 FunctionTool(function) 的便捷写法，产生 Tool 对象，不维护第二套实现。名称默认函数名，描述默认 inspect.getdoc(function)，显式 name/description 优先；无 Docstring 时描述为 None。构造时获取签名与解析后的类型注解，建立一次参数模型与 LLMToolDefinition；调用时复用，不重复生成 Schema。函数签名/注解无法表达或 Schema 生成失败在构造期直接报错，不创建无效 Tool。
+
+参数支持普通位置或关键字参数及 keyword-only 参数、无参数函数、默认值、无注解参数（Any）、基础类型、list/dict、Optional/Union、Literal/Enum、Pydantic Model 等可由 Pydantic 表达的常用注解。暂缓 positional-only、*args、**kwargs；不自动转换复杂签名，不要求覆盖任意 Python callable。使用 inspect.signature、typing.get_type_hints 与 Pydantic create_model 等标准机制，不自建类型系统、Docstring 参数解析器或 Schema 生成器。参数 JSON Schema 直接取参数模型生成的 Schema，不执行厂商特定 strict 转换。
+
+### 6.4 调用与参数边界
+
+ainvoke 内完成 JSON 参数解析 → 参数模型校验 → 取实际 Python kwargs → 执行函数 → 转换结果。不暴露任何中间准备对象。
+
+arguments 是原始 JSON 字符串，解析结果须为 JSON Object（无参函数使用 {}）。使用 Pydantic 正常类型转换及默认值，拒绝未知参数（extra="forbid"），不静默忽略 LLM 提供的额外字段。使用校验后的实际字段值调用 function(**kwargs)，保留嵌套 Pydantic Model/Enum 等 Python 类型，不用 model_dump 把参数再转换为普通字典。不重复校验或自行实现类型转换、默认值机制。
+
+同步函数在当前执行线程直接调用，异步函数 await；不默认使用线程池、不创建任务、不实现并发控制、Retry 或 Timeout。调用状态与参数模型实例为单次调用局部状态，不缓存跨调用参数。函数的外部副作用与自身并发安全由实现者负责。
+
+### 6.5 结果转换与错误
+
+统一返回 LLMToolResult，call_id/name 沿用本次 LLMToolCall，成功 is_error=False。
+
+| Python 返回值 | content |
+| --- | --- |
+| str | 单个 TextContent，原字符串 |
+| int/float/bool/None | 单个 TextContent，JSON 文本 |
+| 普通 list/dict（JSON 可表达） | 单个 TextContent，JSON 文本 |
+| Pydantic Model | 单个 TextContent，Pydantic JSON 序列化 |
+| 单个 LLMContent | 单元素列表 |
+| 非空 list[LLMContent] | 按顺序直接使用 |
+
+空 list 默认按普通 JSON 列表处理（文本 "[]"）；混合内容对象与普通 JSON 值的列表不作为多模态内容列表支持。无需通用序列化框架、递归类型系统、结果映射器或 ToolOutput。结果中已有 Content.native 保留。不可正常 JSON 表达或本阶段不支持的返回值作为工具错误；不使用 default=str 静默掩盖不支持的数据。工具的多模态结果能否提交给特定 Provider 由 Adapter 协议支持范围决定，Tool 不过滤图片等合法 LLMContent。
+
+无效 JSON、非 Object、参数校验失败、普通函数执行异常（Exception）、结果转换失败返回 is_error=True 的 LLMToolResult，保留 call_id/name，content 提供可读错误文本以便 LLM 修正或处理。不返回 traceback，不新增专用 ToolError 类型或通用错误包装框架。开发者应确保工具公开的异常文本适合交给模型；不预建秘密扫描机制。CancelledError、KeyboardInterrupt、SystemExit 等 BaseException 正常传播，不将取消伪装成工具结果；构造期错误直接抛出。工具执行异常转为结果是面向 LLM 的执行语义，不代表错误已被上层重试或处理。
+
+### 6.6 模块与集成
+
+Phase 3.1 仅新增 tools/__init__.py、base.py、function.py，公开 Tool、FunctionTool、tool。复用现有 Pydantic 与 Models，不增加依赖，不修改 Core 或 Provider。直接将 tool.ainvoke 作为 Core Operator 的执行函数，定义通过 tool.definition 放入 LLMRequest.tools。使用真实 Core Workflow 验证 LLMToolCall → Tool → LLMToolResult 及 Provider 多轮调用；不实现 ReAct Agent、ToolSet、Policy、MCP 或审批流程。详见 [PHASE3.1.md](requirements/PHASE3.1.md)。
 
 ## 7. Core 集成与 Agent 编排
 
