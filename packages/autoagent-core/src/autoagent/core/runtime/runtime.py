@@ -19,7 +19,6 @@ from .._event_recording import (
     NodeTrace,
     RoutingTrace,
     call_identity,
-    event_error,
     event_exception,
     seconds_ns,
 )
@@ -34,6 +33,7 @@ from ..errors import (
     LoopControlError,
     WorkflowNoOutput,
     WorkflowStalled,
+    error_code,
 )
 from ..events import (
     _NO_DATA,
@@ -495,7 +495,7 @@ def _publish_boundary(
     payload = None
     if status == "failed":
         reason = "invocation_failed" if error is None else "runtime_error"
-        payload = {"errors": tuple(event_error(error) for error in result.errors)}
+        payload = {"errors": result.errors}
         if error is not None:
             payload["terminal_error"] = event_exception(error)
     elif status == "cancelled":
@@ -633,7 +633,7 @@ async def _drive_segments(
                 {
                     "node_id": info.node_id,
                     "scope": key[1] if info.node_id is not None else None,
-                    "error": event_error(info),
+                    "error": info,
                 },
             )
         state.observation.publish()
@@ -651,7 +651,7 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
         if events.standard:
             trace = events.nodes[key]
     try:
-        prepared = _prepare_node(ir, node, occurrence, state, trace)
+        prepared = _prepare_node(node, occurrence, state, trace)
     except ExecutionFailure as exc:
         _node_failed(ir, state, key, exc)
         return
@@ -1148,13 +1148,13 @@ def _node_failed(
     if fail_fast:
         _fail_route(workflow, state, occurrence, info)
     if state.events is not None:
-        state.events.end_node(key, "NodeFailed", {"error": event_error(info)})
+        state.events.end_node(key, "NodeFailed", {"error": info})
     if not fail_fast:
         _fail_route(workflow, state, occurrence, info)
     if state.user_events is not None:
         mappers = workflow.node(key[0]).user_events
         if mappers is not None and (mapper := mappers.error) is not None:
-            state.user_events.map(mapper, "error", key, event_error(info))
+            state.user_events.map(mapper, "error", key, info)
 
 
 def _fail_route(
@@ -1192,7 +1192,7 @@ def _entry(workflow: WorkflowIR, entry: str | None) -> str:
 
 
 def _entry_input(node: NodeIR, value: Any) -> Any:
-    if not node.contract.accepts_input:
+    if not node.accepts_input:
         if value is not UNSET:
             raise ContractError(
                 "A zero-argument entry operator does not accept invocation input."
@@ -1210,13 +1210,12 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
 
 
 def _prepare_node(
-    workflow: WorkflowIR,
     node: NodeIR,
     occurrence: Occurrence,
     state: RuntimeState,
     trace: NodeTrace | None = None,
 ) -> Any:
-    if not node.contract.accepts_input:
+    if not node.accepts_input:
         prepared = UNSET
     elif node.definition.input_mapping is not None:
         prepared = prepare_input(
@@ -1356,6 +1355,6 @@ def _failure_info(exc: Exception, key: OccurrenceKey | None) -> ErrorInfo:
         str(exc),
         node_id,
         phase,
-        code=getattr(exc, "code", None),
+        code=error_code(exc),
         scope=location,
     )

@@ -11,7 +11,7 @@ from typing import Any
 from .._event_recording import CallTrace
 from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
-from ..errors import ContractError, ErrorInfo, UnitTimeoutError
+from ..errors import ContractError, ErrorInfo, UnitTimeoutError, error_code
 from ..scheduler.models import OccurrenceKey
 from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
 from ..workflow import StreamContext
@@ -33,7 +33,7 @@ class ExecutionFailure(Exception):
         self.phase = phase
         self.cause_type = type(cause)
         self.error_type = type(cause).__name__
-        self.error_code = getattr(cause, "code", None)
+        self.error_code = error_code(cause)
         self.unit_index = unit_index
         self.edge_id = edge_id
 

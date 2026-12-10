@@ -178,8 +178,10 @@ def test_hooks_must_be_synchronous_non_generators(hook: Any, role: str) -> None:
     assert caught.value.code == "HOOK_INVALID"
 
 
-async def test_binding_return_annotation_accepts_context_patch_or_none_only() -> None:
-    from typing import Optional
+async def test_output_binding_and_condition_skip_static_return_annotation_checks() -> (
+    None
+):
+    from typing import Literal
 
     class CustomPatch(ContextPatch):
         pass
@@ -187,115 +189,117 @@ async def test_binding_return_annotation_accepts_context_patch_or_none_only() ->
     def returns_int(ctx: OutputBindingContext) -> int:
         return 1
 
-    def returns_dict(ctx: OutputBindingContext) -> dict[str, Any]:
-        return {}
-
-    def returns_patch_or_int(ctx: OutputBindingContext) -> ContextPatch | int:
-        return 1
-
-    def returns_str_or_none(ctx: OutputBindingContext) -> str | None:
-        return None
-
-    def returns_patch(ctx: OutputBindingContext) -> ContextPatch:
-        return ContextPatch()
-
-    def returns_optional(ctx: OutputBindingContext) -> ContextPatch | None:
-        return None
-
-    def returns_any(ctx: OutputBindingContext) -> Any:
-        return None
-
-    def returns_any_or_none(ctx: OutputBindingContext) -> Any | None:
-        return None
-
-    def returns_optional_any(ctx: OutputBindingContext) -> Optional[Any]:  # noqa: UP045
+    def returns_unresolved(
+        ctx: "UnknownBindingCtx",  # noqa: F821
+    ) -> "UnknownPatchReturn":  # noqa: F821
         return None
 
     def returns_subclass(ctx: OutputBindingContext) -> CustomPatch:
         return CustomPatch(set={"sub": ctx.output})
 
-    def returns_optional_subclass(
-        ctx: OutputBindingContext,
-    ) -> Optional[CustomPatch]:  # noqa: UP045
-        return CustomPatch(set={"sub": ctx.output})
+    def literal_true(ctx: ConditionContext) -> Literal[True]:
+        return True
 
-    def returns_annotated_subclass(
-        ctx: OutputBindingContext,
-    ) -> Annotated[CustomPatch | None, "meta"]:
-        return CustomPatch(set={"sub": ctx.output})
+    def cond_returns_str(ctx: ConditionContext) -> str:
+        return "not-a-bool"
 
-    def returns_annotated_any_or_none(
-        ctx: OutputBindingContext,
-    ) -> Annotated[Any, "meta"] | None:
-        return None
+    def cond_unresolved(
+        ctx: "UnknownCondCtx",  # noqa: F821
+    ) -> "UnknownCondReturn":  # noqa: F821
+        return True
 
-    def returns_none(ctx: OutputBindingContext) -> None:
-        return None
+    compiler = WorkflowCompiler()
+    # Static return annotations on OutputBinding and Condition never block compilation.
+    for binding in (returns_int, returns_unresolved, returns_subclass):
+        compiler.compile(single(Operator("identity", identity), output_binding=binding))
 
-    def unannotated(ctx: OutputBindingContext):
-        return None
-
-    for invalid in (
-        returns_int,
-        returns_dict,
-        returns_patch_or_int,
-        returns_str_or_none,
-    ):
-        with pytest.raises(
-            WorkflowCompileError,
-            match="OutputBinding must return ContextPatch or None",
-        ):
-            WorkflowCompiler().compile(
-                single(Operator("identity", identity), output_binding=invalid)
+    op = Operator("identity", identity)
+    for cond in (literal_true, cond_returns_str, cond_unresolved):
+        compiler.compile(
+            Workflow(
+                "condition",
+                (Node("s", op), Node("end", op)),
+                (Edge("edge", "s", "end", cond),),
             )
-    for valid in (
-        returns_patch,
-        returns_optional,
-        returns_any,
-        returns_any_or_none,
-        returns_optional_any,
-        returns_subclass,
-        returns_optional_subclass,
-        returns_annotated_subclass,
-        returns_annotated_any_or_none,
-        returns_none,
-        unannotated,
-    ):
-        WorkflowCompiler().compile(
-            single(Operator("identity", identity), output_binding=valid)
         )
 
-    # Confirm a ContextPatch subclass executes end-to-end as well.
+    # Valid runtime returns (including Literal[True] and ContextPatch subclass) succeed.
     def read_sub(ctx: InputMappingContext) -> int:
         return ctx.context["sub"]
 
     wf = Workflow(
         "subclass-patch",
         (
-            Node("a", Operator("identity", identity), output_binding=returns_subclass),
-            Node("b", Operator("identity", identity), input_mapping=read_sub),
+            Node("a", op, output_binding=returns_subclass),
+            Node("b", op, input_mapping=read_sub),
         ),
-        (Edge("ab", "a", "b"),),
+        (Edge("ab", "a", "b", condition=literal_true),),
     )
     res = await Invocation(wf, input=42).run()
     assert res.state.status == "completed" and res.outputs == {"b": 42}
 
+    # Invalid runtime returns are still caught at runtime with the right phase.
+    bad_bind = await Invocation(single(op, output_binding=returns_int), input=1).run()
+    assert bad_bind.state.status == "failed"
+    assert bad_bind.errors[0].phase == "output_binding"
+    assert bad_bind.errors[0].type == "ContractError"
 
-def test_condition_must_return_bool() -> None:
-    def condition(ctx: ConditionContext) -> str:
-        return "true"
+    bad_cond = await Invocation(
+        Workflow(
+            "bad-cond",
+            (Node("s", op), Node("end", op)),
+            (Edge("edge", "s", "end", cond_returns_str),),
+        ),
+        input=1,
+    ).run()
+    assert bad_cond.state.status == "failed"
+    assert bad_cond.errors[0].phase == "condition"
+    assert bad_cond.errors[0].edge_id == "edge"
+    assert bad_cond.errors[0].type == "ContractError"
 
-    op = Operator("identity", identity)
-    workflow = Workflow(
-        "condition",
-        (Node("s", op), Node("end", op)),
-        (Edge("edge", "s", "end", condition),),
+
+async def test_single_arg_none_annotation_with_unresolved_return_keeps_one_arg_protocol() -> (
+    None
+):
+    """R2 regression (without future annotations): None param annotation != zero-arg."""
+    seen: list[Any] = []
+
+    def execute(data: None) -> "UnknownType":  # noqa: F821
+        seen.append(data)
+        return data
+
+    def zero() -> "UnknownType":  # noqa: F821
+        return 1
+
+    compiler = WorkflowCompiler()
+    ir = compiler.compile(single(Operator("exec", execute)))
+    node = ir.node("work")
+    assert node.accepts_input is True
+    assert node.entry.inputs == (type(None),)
+    assert node.contract.input is type(None)
+    assert node.contract.accepts_input is True
+    assert node.contract.output == "UnknownType"
+
+    result = await Invocation(ir, input=None).run()
+    assert result.state.status == "completed", result.errors
+    assert result.outputs == {"work": None}
+    assert seen == [None]
+
+    # Explicit OperatorContract(type(None), ...) matches 1-arg; OperatorContract(None, ...) matches 0-arg.
+    ir_explicit = compiler.compile(
+        single(Operator("exec", execute, OperatorContract(type(None), int)))
     )
-    with pytest.raises(
-        WorkflowCompileError, match=r"Edge 'edge' Condition must return bool"
-    ) as caught:
-        WorkflowCompiler().compile(workflow)
-    assert caught.value.code == "HOOK_INVALID"
+    assert ir_explicit.node("work").accepts_input is True
+    assert ir_explicit.node("work").contract.input is type(None)
+
+    with pytest.raises(WorkflowCompileError, match="does not match operator arity"):
+        compiler.compile(single(Operator("bad", execute, OperatorContract(None, int))))
+
+    ir_zero = compiler.compile(single(Operator("zero", zero)))
+    assert ir_zero.node("work").accepts_input is False
+    assert ir_zero.node("work").entry.inputs == ()
+    assert ir_zero.node("work").contract.input is None
+    assert (await Invocation(ir_zero).run()).outputs == {"work": 1}
 
 
 @pytest.mark.parametrize("method", ["initial", "add", "finish"])

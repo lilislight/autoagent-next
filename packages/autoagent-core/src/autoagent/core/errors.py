@@ -14,7 +14,7 @@ class WorkflowCompileError(AutoAgentError, ValueError):
 
 
 class ContractError(AutoAgentError, ValueError):
-    """A value or callable failed its declared contract."""
+    """An execution or calling protocol contract was violated."""
 
 
 class InvocationControlError(AutoAgentError, RuntimeError):
@@ -53,3 +53,9 @@ class ErrorInfo:
     code: str | None = None
     scope: tuple[tuple[str, int], ...] | None = None
     edge_id: str | None = None
+
+
+def error_code(exc: BaseException) -> str | None:
+    """Read an optional string error code without coercing arbitrary objects."""
+    code = getattr(exc, "code", None)
+    return code if type(code) is str else None

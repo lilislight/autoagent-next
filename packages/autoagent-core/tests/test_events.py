@@ -1363,21 +1363,60 @@ async def test_running_response_is_delivered_at_acceptance_without_resumed_event
     assert terminal.timing.event_overhead_ns <= terminal.timing.elapsed_ns
 
 
-async def test_event_diagnostics_do_not_keep_untrusted_error_codes() -> None:
+@pytest.mark.parametrize(
+    ("raw_code", "expected_code"),
+    [
+        ("E_CUSTOM", "E_CUSTOM"),
+        (None, None),
+        (500, None),
+        ("cyclic_list", None),
+    ],
+)
+async def test_error_info_code_is_consistent_across_result_and_events(
+    raw_code: object, expected_code: str | None
+) -> None:
+    from autoagent.core import _event_recording
+
+    assert not hasattr(_event_recording, "event_error")
+
     class Failure(ValueError):
         def __init__(self) -> None:
             super().__init__("failure")
-            self.code = [self]
+            if raw_code == "cyclic_list":
+                self.code = [self]
+            elif raw_code is not None:
+                self.code = raw_code
 
     def fail() -> int:
         raise Failure()
 
-    sink = Sink("full")
-    result = await Invocation(single(Operator("fail", fail)), event_sink=sink).run()
-    assert result.errors[0].code is not None
-    assert sink.of("OperatorCallFailed")[0].payload["error"].code is None
-    assert sink.of("NodeFailed")[0].payload["error"].code is None
-    assert sink.of("InvocationFailed")[0].payload["errors"][0].code is None
+    user_errors = []
+
+    def map_error(ctx: UserEventContext) -> UserEventSpec:
+        user_errors.append(ctx.value)
+        return UserEventSpec("err", ctx.value.code)
+
+    class CombinedSink(Sink):
+        user_event_enabled = True
+
+        def append_user_event(self, event: UserEvent) -> None:
+            pass
+
+    sink = CombinedSink("full")
+    result = await Invocation(
+        single(Operator("fail", fail), user_events=UserEvents(error=map_error)),
+        event_sink=sink,
+    ).run()
+    from dataclasses import replace
+
+    err = result.errors[0]
+    assert err.code == expected_code
+    assert sink.of("OperatorCallFailed")[0].payload["error"] == replace(
+        err, unit_index=0
+    )
+    assert sink.of("NodeFailed")[0].payload["error"] is err
+    assert sink.of("InvocationFailed")[0].payload["errors"][0] is err
+    assert user_errors == [err] and user_errors[0] is err
 
 
 async def test_custom_aggregation_publishes_its_owned_result_before_node_completion() -> (

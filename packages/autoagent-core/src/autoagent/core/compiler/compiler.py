@@ -26,12 +26,12 @@ from typing import (
     get_origin,
 )
 
-from ..contract import OperatorContract, callable_signature
+from ..contract import OperatorContract, inspect_callable, resolve_annotation
 from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..suspension import Suspension
 from ..user_events import UserEventPhase, UserEvents
-from ..workflow import ContextPatch, Workflow
+from ..workflow import Workflow
 from .graph import analyze_loops
 from .ir import HandlerIR, NodeIR, StreamKind, WorkflowIR
 
@@ -92,15 +92,7 @@ class WorkflowCompiler:
             edge_ids.add(edge.id)
             pairs.add(pair)
             if edge.condition is not None:
-                label = f"Edge {edge.id!r} Condition"
-                returned = _hook(edge.condition, 1, label)
-                if not isinstance(returned, str) and _strip(returned) not in (
-                    Any,
-                    bool,
-                ):
-                    raise WorkflowCompileError(
-                        f"{label} must return bool.", code="HOOK_INVALID"
-                    )
+                _hook(edge.condition, 1, f"Edge {edge.id!r} Condition")
             outgoing[edge.source].append(edge)
             incoming[edge.target].append(edge)
 
@@ -136,23 +128,18 @@ class WorkflowCompiler:
                 key = id(node.operator)
                 if key not in operators:
                     operators[key] = _operator(node.operator)
-                contract, entry, continuations = operators[key]
+                contract, entry, continuations, is_streaming = operators[key]
+                accepts_input = bool(entry.inputs)
                 final = contract.output
                 if node.input_mapping is not None:
-                    if not contract.accepts_input:
+                    if not accepts_input:
                         raise ContractError(
                             "A zero-argument operator cannot use InputMapping."
                         )
                     _hook(node.input_mapping, 1, "InputMapping")
                 if node.output_binding is not None:
-                    returned = _hook(node.output_binding, 1, "OutputBinding")
-                    if not isinstance(returned, str) and not _is_output_binding_return(
-                        returned
-                    ):
-                        raise ContractError(
-                            "OutputBinding must return ContextPatch or None."
-                        )
-                if contract.chunk is not None:
+                    _hook(node.output_binding, 1, "OutputBinding")
+                if is_streaming:
                     if node.stream is None:
                         raise ContractError(
                             "A streaming operator requires a Stream reducer."
@@ -160,32 +147,25 @@ class WorkflowCompiler:
                     reducer = node.stream.reducer
                     _hook(getattr(reducer, "initial", None), 1, "StreamReducer.initial")
                     _hook(getattr(reducer, "add", None), 3, "StreamReducer.add")
-                    returned = _hook(
+                    returned = _hook_return(
                         getattr(reducer, "finish", None),
                         2,
                         "StreamReducer.finish",
-                        default=_MISSING,
                     )
                     if node.operator.contract is None and returned is not _MISSING:
-                        final = type(None) if returned is None else returned
+                        final = returned
                 elif node.stream is not None:
                     raise ContractError("Stream requires a streaming operator.")
                 unit_output = final
                 if node.map is not None:
-                    if not contract.accepts_input:
+                    if not accepts_input:
                         raise ContractError("Map requires a one-argument operator.")
                     aggregate = node.map.aggregate
                     if aggregate is None:
                         final = _list_type(final)
                     else:
-                        returned = _hook(aggregate, 1, "Aggregation", default=_MISSING)
-                        final = (
-                            Any
-                            if returned is _MISSING
-                            else type(None)
-                            if returned is None
-                            else returned
-                        )
+                        returned = _hook_return(aggregate, 1, "Aggregation")
+                        final = Any if returned is _MISSING else returned
                 user_events = _user_event_mappers(node.user_events)
             except ContractError as exc:
                 raise WorkflowCompileError(
@@ -197,10 +177,7 @@ class WorkflowCompiler:
 
         for target_id, predecessors in incoming.items():
             target = compiled[target_id]
-            if (
-                target.definition.input_mapping is not None
-                or not target.contract.accepts_input
-            ):
+            if target.definition.input_mapping is not None or not target.accepts_input:
                 continue
             if sum(edge.id not in back_edges for edge in predecessors) > 1:
                 raise WorkflowCompileError(
@@ -217,19 +194,6 @@ class WorkflowCompiler:
             loops,
             failure_policy=workflow.failure_policy,
         )
-
-
-def _is_output_binding_return(annotation: Any) -> bool:
-    origin = get_origin(annotation)
-    if origin is Annotated:
-        return _is_output_binding_return(get_args(annotation)[0])
-    if annotation in (Any, None, type(None)):
-        return True
-    if isinstance(annotation, type) and issubclass(annotation, ContextPatch):
-        return True
-    if origin in _UNIONS:
-        return all(_is_output_binding_return(member) for member in get_args(annotation))
-    return False
 
 
 def _identifier(value: str, label: str) -> None:
@@ -251,9 +215,9 @@ def _user_event_mappers(mappers: UserEvents | None) -> UserEvents | None:
     return UserEvents(**compiled) if compiled else None
 
 
-def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:
+def _hook(handler: Any, arity: int, label: str) -> tuple[inspect.Signature, Any]:
     try:
-        signature, hints, target = callable_signature(handler)
+        signature, target = inspect_callable(handler)
         if (
             inspect.iscoroutinefunction(target)
             or inspect.isasyncgenfunction(target)
@@ -265,22 +229,31 @@ def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:
         signature.bind(*([None] * arity))
     except (TypeError, ContractError) as exc:
         raise WorkflowCompileError(f"{label}: {exc}", code="HOOK_INVALID") from exc
-    return hints.get("return", default)
+    return signature, target
+
+
+def _hook_return(handler: Any, arity: int, label: str) -> Any:
+    signature, target = _hook(handler, arity, label)
+    returned = signature.return_annotation
+    if returned is _MISSING:
+        return _MISSING
+    return resolve_annotation(target, returned)
 
 
 def _operator(
     operator: Operator,
-) -> tuple[OperatorContract, HandlerIR, MappingProxyType[str, HandlerIR]]:
+) -> tuple[OperatorContract, HandlerIR, MappingProxyType[str, HandlerIR], bool]:
     if not isinstance(operator.id, str) or not operator.id.strip():
         raise ContractError("Operator ID must be a non-empty string.")
-    entry, inputs, result, chunk = _handler(operator.handler, continuation=False)
+    entry, result, chunk = _handler(operator.handler, continuation=False)
+    accepts_input = bool(entry.inputs)
     explicit = operator.contract
-    if explicit is not None and explicit.accepts_input != bool(inputs):
+    if explicit is not None and explicit.accepts_input != accepts_input:
         raise ContractError("Explicit contract does not match operator arity.")
     if explicit is not None:
         input_type = explicit.input
-    elif inputs:
-        input_type = Any if inputs[0] is _MISSING else inputs[0]
+    elif accepts_input:
+        input_type = entry.inputs[0]
     else:
         input_type = None
 
@@ -288,21 +261,23 @@ def _operator(
         raise ContractError("Operator continuations must be a name-to-handler mapping.")
     continuations = {}
     results = [] if result is None else [result]
-    chunks = [] if chunk is None else [chunk]
+    chunks = [chunk] if entry.stream_kind is not None else []
+    is_streaming = entry.stream_kind is not None
     for name, handler in operator.continuations.items():
         if not isinstance(name, str) or not name.strip():
             raise ContractError("Continuation names must be non-empty strings.")
         try:
-            compiled, _, result, chunk = _handler(handler, continuation=True)
+            compiled, result, chunk = _handler(handler, continuation=True)
         except ContractError as exc:
             raise ContractError(f"Continuation {name!r}: {exc}") from exc
         continuations[name] = compiled
         if result is not None:
             results.append(result)
-        if chunk is not None:
+        if compiled.stream_kind is not None:
+            is_streaming = True
             chunks.append(chunk)
 
-    if chunks and any(
+    if is_streaming and any(
         not isinstance(annotation, str) and _strip(annotation) not in (_MISSING, Any)
         for annotation in results
     ):
@@ -311,14 +286,14 @@ def _operator(
         )
     if explicit is not None:
         output_type = explicit.output
-    elif chunks:
+    elif is_streaming:
         output_type = Any
     else:
         output_type = _combine_annotations(results)
 
-    if chunks and explicit is not None and explicit.chunk is not None:
+    if is_streaming and explicit is not None and explicit.chunk is not None:
         chunk_type = explicit.chunk
-    elif chunks:
+    elif is_streaming:
         chunk_type = _combine_annotations(chunks)
     elif explicit is not None and explicit.chunk is not None:
         raise ContractError("Chunk contract requires a streaming operator.")
@@ -328,6 +303,7 @@ def _operator(
         OperatorContract(input_type, output_type, chunk_type),
         entry,
         MappingProxyType(continuations),
+        is_streaming,
     )
 
 
@@ -360,10 +336,8 @@ def _list_type(item: Any) -> Any:
         return list[Any]
 
 
-def _handler(
-    handler: Any, *, continuation: bool
-) -> tuple[HandlerIR, tuple[Any, ...], Any, Any]:
-    signature, hints, target = callable_signature(handler)
+def _handler(handler: Any, *, continuation: bool) -> tuple[HandlerIR, Any, Any]:
+    signature, target = inspect_callable(handler)
     parameters = tuple(signature.parameters.values())
     if (len(parameters) != 2 if continuation else len(parameters) > 1) or any(
         param.kind not in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD)
@@ -374,12 +348,17 @@ def _handler(
             if continuation
             else "Operator must accept zero or one positional argument."
         )
-    inputs = tuple(hints.get(param.name, _MISSING) for param in parameters)
     param_types = tuple(
-        Any if annotation is _MISSING else annotation for annotation in inputs
+        Any
+        if param.annotation is _MISSING
+        else resolve_annotation(target, param.annotation)
+        for param in parameters
     )
 
-    returned = hints.get("return", _MISSING)
+    raw_return = signature.return_annotation
+    returned = (
+        _MISSING if raw_return is _MISSING else resolve_annotation(target, raw_return)
+    )
     result = returned
     annotation = _strip(returned)
     has_control = annotation is Suspension
@@ -437,7 +416,6 @@ def _handler(
         result = None
     return (
         HandlerIR(handler, inspect.iscoroutinefunction(target), stream, param_types),
-        inputs,
         result,
         chunk,
     )

@@ -38,6 +38,16 @@ class NodeIR:
     def id(self) -> str:
         return self.definition.id
 
+    @property
+    def accepts_input(self) -> bool:
+        return bool(self.entry.inputs)
+
+    @property
+    def is_streaming(self) -> bool:
+        return self.entry.stream_kind is not None or any(
+            handler.stream_kind is not None for handler in self.continuations.values()
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class LoopRegionIR:
@@ -95,7 +105,7 @@ class WorkflowIR:
         for edge in self.edges:
             incoming[edge.target].append(edge)
             outgoing[edge.source].append(edge)
-            if not nodes[edge.target].contract.accepts_input:
+            if not nodes[edge.target].accepts_input:
                 control_edges.add(edge.id)
         object.__setattr__(self, "control_edges", frozenset(control_edges))
         for region in sorted(

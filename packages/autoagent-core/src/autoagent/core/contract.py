@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, get_type_hints
@@ -15,7 +16,7 @@ UNSET = object()
 
 @dataclass(frozen=True, slots=True)
 class OperatorContract:
-    """Calling-protocol and raw type metadata for an operator.
+    """Explicit calling-protocol and raw type metadata for an operator.
 
     `input` is `None` for a zero-argument operator, or a raw Python type
     annotation for a one-argument operator (use `type(None)` when the single
@@ -37,9 +38,10 @@ class OperatorContract:
         return self.input is not None
 
 
-def callable_signature(
+def inspect_callable(
     handler: Callable[..., Any],
-) -> tuple[inspect.Signature, dict[str, Any], Callable[..., Any]]:
+) -> tuple[inspect.Signature, Callable[..., Any]]:
+    """Inspect a callable's signature and underlying execution target."""
     if not callable(handler):
         raise ContractError("Expected a callable.")
     target = handler
@@ -52,15 +54,25 @@ def callable_signature(
         signature = inspect.signature(handler)
     except (TypeError, ValueError) as exc:
         raise ContractError(f"Cannot inspect callable signature: {exc}") from exc
+    return signature, target
+
+
+def resolve_annotation(target: Callable[..., Any], annotation: Any) -> Any:
+    """Resolve one annotation independently, preserving raw metadata on failure."""
+    if annotation is None:
+        return type(None)
+    if not isinstance(annotation, str):
+        return annotation
+    unwrapped = inspect.unwrap(target)
+    globalns = getattr(unwrapped, "__globals__", None)
+    if globalns is None:
+        module = sys.modules.get(getattr(unwrapped, "__module__", ""))
+        globalns = vars(module) if module is not None else {}
+
+    class _Holder:
+        __annotations__ = {"value": annotation}
+
     try:
-        hints = get_type_hints(target, include_extras=True)
-    except (NameError, TypeError, ValueError):
-        # Preserve raw annotations as metadata when forward references cannot be resolved.
-        hints = {
-            name: param.annotation
-            for name, param in signature.parameters.items()
-            if param.annotation is not inspect.Signature.empty
-        }
-        if signature.return_annotation is not inspect.Signature.empty:
-            hints["return"] = signature.return_annotation
-    return signature, hints, target
+        return get_type_hints(_Holder, globalns=globalns, include_extras=True)["value"]
+    except (NameError, TypeError, ValueError, SyntaxError):
+        return annotation

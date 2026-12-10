@@ -29,7 +29,7 @@ class SuspensionInfo:
     """An unresolved request and the ID used to respond to it."""
 
     id: SuspensionID
-    request: Any
+    request: Any = field(repr=False)
 
 
 class ObservationChanges:
@@ -66,7 +66,7 @@ class ObservationChanges:
 
 @dataclass(slots=True)
 class Observation:
-    """Share committed snapshots with observers without holding execution state."""
+    """Share live observation state with observers without holding execution state."""
 
     exit_ids: tuple[str, ...]
     status: InvocationStatus = "created"
@@ -127,7 +127,7 @@ class _ExitOutputs(Mapping[str, Any]):
 
 @dataclass(frozen=True, slots=True)
 class InvocationResult:
-    """Observable invocation products, backed by owned business snapshots."""
+    """Observable invocation products backed by native business values and boundary snapshots."""
 
     invocation_id: str
     state: InvocationState

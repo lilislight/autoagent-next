@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -271,3 +271,101 @@ async def test_decorated_event_sink_adapter_is_accepted_without_false_rejection(
     assert res.outputs["work"] is box
     assert recorded_runtime
     assert len(recorded_user) == 1 and recorded_user[0].payload is box
+
+
+async def test_stream_return_annotation_resolves_independently_of_unresolved_param() -> (
+    None
+):
+    """R2 regression (with future annotations): unresolved param does not break stream return."""
+
+    def stream(data: UnknownInputType) -> Iterator[int]:  # noqa: F821
+        return iter([data, data + 1, data + 2])
+
+    async def _aiter(items: list[int]) -> AsyncIterator[int]:
+        for item in items:
+            yield item
+
+    def astream(data: UnknownInputType) -> AsyncIterator[int]:  # noqa: F821
+        return _aiter([data, data + 1])
+
+    def entry_suspend(data: UnknownInputType) -> Suspension:  # noqa: F821
+        return RuntimeAPI.current().suspend(request="go", output=data)
+
+    def cont_stream(
+        out: UnknownOut,  # noqa: F821
+        resp: UnknownResp,  # noqa: F821
+    ) -> Iterator[int]:
+        return iter([out, resp])
+
+    class SumReducer:
+        def initial(self, ctx: UnknownStreamCtx) -> int:  # noqa: F821
+            return 0
+
+        def add(
+            self,
+            ctx: UnknownStreamCtx,  # noqa: F821
+            state: int,
+            chunk: int,
+        ) -> int:
+            return state + chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            return state
+
+    compiler = WorkflowCompiler()
+
+    # Sync non-generator function declaring Iterator[int] with unresolved param.
+    ir_sync = compiler.compile(
+        single(Node("s", Operator("s", stream), stream=Stream(SumReducer())))
+    )
+    assert ir_sync.node("s").is_streaming is True
+    assert ir_sync.node("s").entry.stream_kind == "sync"
+    assert ir_sync.node("s").contract.input == "UnknownInputType"
+    assert ir_sync.node("s").contract.chunk is int
+    assert ir_sync.node("s").unit_output_type is int
+    assert (await Invocation(ir_sync, input=1).run()).outputs == {"s": 6}
+
+    # Missing Stream reducer is still rejected at compile time.
+    with pytest.raises(WorkflowCompileError, match="requires a Stream reducer"):
+        compiler.compile(single(Node("s", Operator("s", stream))))
+
+    # Async non-generator function declaring AsyncIterator[int] with unresolved param.
+    ir_async = compiler.compile(
+        single(Node("s", Operator("s", astream), stream=Stream(SumReducer())))
+    )
+    assert ir_async.node("s").is_streaming is True
+    assert ir_async.node("s").entry.stream_kind == "async"
+    assert (await Invocation(ir_async, input=5).run()).outputs == {"s": 11}
+
+    # Streaming continuation with unresolved param annotations.
+    ir_cont = compiler.compile(
+        single(
+            Node(
+                "s",
+                Operator("s", entry_suspend, continuations={"fin": cont_stream}),
+                stream=Stream(SumReducer()),
+            )
+        )
+    )
+    assert ir_cont.node("s").is_streaming is True
+    assert ir_cont.node("s").continuations["fin"].stream_kind == "sync"
+    assert ir_cont.node("s").continuations["fin"].inputs == (
+        "UnknownOut",
+        "UnknownResp",
+    )
+    inv = Invocation(ir_cont, input=10)
+    waiting = await inv.run()
+    [sid] = waiting.state.suspensions
+    done = await inv.resume({sid: 7})
+    assert done.state.status == "completed" and done.outputs == {"s": 17}
+
+
+def test_suspension_info_repr_omits_request_payload() -> None:
+    """R5 regression: SuspensionInfo.request keeps repr=False."""
+    from autoagent.core import SuspensionInfo
+
+    secret = {"token": "do-not-dump-in-repr"}
+    info = SuspensionInfo("sid-42", secret)
+    assert info.request is secret
+    assert repr(info) == "SuspensionInfo(id='sid-42')"
+    assert "do-not-dump-in-repr" not in repr(info)
