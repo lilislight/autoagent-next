@@ -105,19 +105,17 @@ def pick_tool_call(response: LLMResponse) -> LLMToolCall:
 def make_turn2_request(ctx: InputMappingContext) -> LLMRequest:
     turn1_resp = ctx.incoming["turn1_resp"]
     tool_res = ctx.incoming["tool_result"]
-    return LLMRequest.model_validate(
-        {
-            "model": turn1_resp.model,
-            "instructions": "Use get_weather when asked about weather.",
-            "input": [
-                LLMMessage(
-                    role="user", content=[TextContent(text="Weather in Tokyo?")]
-                ).model_dump(),
-                *(item.model_dump() for item in turn1_resp.output),
-                tool_res.model_dump(),
-            ],
-            "tools": [get_weather.definition, mul_tool.definition],
-        }
+    return LLMRequest(
+        model=turn1_resp.model,
+        instructions="Use get_weather when asked about weather.",
+        input=[
+            LLMMessage(
+                role="user", content=[TextContent(text="Weather in Tokyo?")]
+            ),
+            *turn1_resp.output,
+            tool_res,
+        ],
+        tools=[get_weather.definition, mul_tool.definition],
     )
 
 

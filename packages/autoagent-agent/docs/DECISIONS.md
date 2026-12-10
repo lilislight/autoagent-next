@@ -2,6 +2,8 @@
 
 ## AD-001 — 重建 Phase 1：最小数据契约与 Core 对齐（2026-12-10）
 
+> 历史决策：其中 Core JsonValue、ValueContract 及旧数据所有权约定已由 AD-005 替代；其他 Agent 业务 DTO 决策保留。
+
 负责人确认在 agent-rebuild 上从 Phase 1 验收前重新开发，旧 agent 保留参考。Core → main → agent-rebuild 单向同步；不将 Agent 反向合入 Core 开发分支。
 
 采用普通可变 Pydantic DTO、list/dict、Core JsonValue、普通类型别名、validate_default=True。移除自定义业务校验、非空限制、重复 Tool 名检查和输出角色限制；信任开发者遵守契约。将框架正确性与用户错误编程区分，不为全部误用承担 SDK 复杂度。Core 的所有权机制优化另行讨论，不在本分支改动。
@@ -27,3 +29,11 @@
 负责人确认 Phase 3.1 基础工具范围，取消 PreparedToolCall。Phase 3 分为基础 Tool、ToolSet、独立 Policy 三阶段。Tool 采用结构化 Protocol（definition / ainvoke），FunctionTool 包装普通 Python 函数，@tool 为便捷方式；复用现有 LLMToolDefinition / LLMToolCall / LLMToolResult。参数模型构造时生成，单次调用内完成 JSON 解析、Pydantic 校验、执行与结果转换，不暴露预处理对象或二阶段执行 API。
 
 同步直接调用、异步 await，普通工具异常转为错误 ToolResult，取消正常传播。外部资源由闭包或绑定方法等普通 Python 机制提供；不预建 ToolContext、权限入口、调度或映射框架。权限参数的有效值语义留待 Phase 3.3 明确，不能假定原始参数与实际生效参数一致。具体设计见 DESIGN §6 与 PHASE3.1。
+
+## AD-005 — 适配已验收的简化 Core
+
+负责人确认简化 Core 已确定，并要求在 agent-rebuild 完成兼容迁移。以 main 合并 Core Simplification 的提交 07fe940b、agent-rebuild 合并后的 0852991 为基线。Core 不再提供 JsonValue、ValueContract、递归 Frozen 代理和执行层隐式业务数据转换。OperatorContract 保留调用协议/类型元数据。新业务值所有权、Live Context/ContextPatch 与原生对象传递以 Core 当前 DESIGN 和已验收实现为准。
+
+Agent Models/Provider 的 JSON 字段改用已有 Pydantic JsonValue，保持当前 DTO 与协议接口；不恢复 Core 别名、旧校验器、兼容双轨或中间包装层。Tools 的外部参数校验及 HTTP Adapter 的协议转换仍属于各自业务边界。Workflow 内部使用真实对象与属性/方法，不做为旧 Frozen 代理服务的序列化转换。已发布对象按 Core 新契约只读使用，必要修改由业务代码负责。当前包依赖关系保持不变，后续编排直接采用新 Core API。
+
+历史需求、报告及验收保留原基线证据，后续集成验证使用当前 Core；合并后的测试状态另行记录，不把旧验收通过数当成新基线的测试结果。

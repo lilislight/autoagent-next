@@ -63,14 +63,13 @@ class _ChunkCollector:
 
 
 class _LLMResponseReducer:
-    """Core StreamReducer extracting the final LLMResponse from LLMStreamChunk snapshots."""
+    """Core StreamReducer extracting the final LLMResponse from native LLMStreamChunk objects."""
 
     def initial(self, ctx: StreamContext) -> Any:
         return None
 
     def add(self, ctx: StreamContext, state: Any, chunk: Any) -> Any:
-        # Core passes read-only snapshots into hooks; inspect via field access.
-        if chunk.type == "completed":
+        if isinstance(chunk, LLMStreamCompleted):
             return chunk.response
         return state
 
@@ -85,6 +84,7 @@ async def test_llm_request_response_tool_call_and_native_flow_in_core_workflow()
 ):
     def first_llm_call(request: LLMRequest) -> LLMResponse:
         assert isinstance(request, LLMRequest)
+        assert request is req
         assert request.provider_options["tool_choice"] == "auto"
         assert request.tools[0].name == "get_weather"
         return LLMResponse(
@@ -174,6 +174,8 @@ async def test_llm_request_response_tool_call_and_native_flow_in_core_workflow()
         )
 
     def needs_tool(ctx: ConditionContext) -> bool:
+        assert isinstance(ctx.output, LLMResponse)
+        assert ctx.output.tool_calls[0].name == "get_weather"
         return ctx.output.finish_reason == "tool_calls"
 
     workflow = Workflow(
@@ -261,8 +263,7 @@ async def test_streaming_llm_chunks_reduced_to_llm_response_in_core_workflow() -
         return response.text
 
     def chunk_mapper(ctx: UserEventContext) -> UserEventSpec | None:
-        # Hook receives a read-only snapshot; inspect chunk fields directly.
-        if ctx.value.type == "delta":
+        if isinstance(ctx.value, LLMStreamDelta):
             return UserEventSpec(
                 "llm_delta",
                 {"kind": ctx.value.kind, "delta": ctx.value.delta},

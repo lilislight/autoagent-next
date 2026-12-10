@@ -89,7 +89,7 @@ class ExampleAdapter:
 
 
 class LLMResponseReducer:
-    """Reduce streamed LLMStreamChunk snapshots into the final LLMResponse."""
+    """Reduce streamed native LLMStreamChunk objects into the final LLMResponse."""
 
     def initial(self, ctx: StreamContext) -> Any:
         return None

@@ -28,7 +28,7 @@ from autoagent.core import (
 
 
 class LLMResponseReducer:
-    """Extract the final authoritative LLMResponse from streamed LLMStreamChunk snapshots."""
+    """Extract the final authoritative LLMResponse from streamed native LLMStreamChunk objects."""
 
     def initial(self, ctx: StreamContext) -> Any:
         return None

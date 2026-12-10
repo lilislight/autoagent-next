@@ -41,7 +41,7 @@
 
 - **按职责清晰拆分子模块与文件**：不同功能域（`models`、`providers`、`tools`、后续的 Core 集成与上下文工程）各自维护独立目录和清晰文件边界，不把无关职责混入同一文件。
 - **自然、清晰的依赖方向**：
-  - 基础契约（`models`）可使用 Core 公开 JsonValue，不依赖 `providers`、`tools` 或上层编排。
+  - 基础契约（`models`）使用 Pydantic 自身的数据模型与 JsonValue，不依赖 Core 的内部数据机制，也不依赖 `providers`、`tools` 或上层编排。
   - `providers` 与 `tools` 聚焦各自职责，避免不必要的交叉引用。
   - 上层编排与上下文工程组合下层能力，不将宿主假设向下渗透。
 - **务实约束而非机械禁令**：不设置硬性的 L1/L2/L3 机械导入禁令；依靠清晰的模块划分与代码审查维护结构整洁，确有合理特殊依赖时保持局部可控并显式说明。
@@ -54,10 +54,10 @@
 ### 4.1 基础规则
 
 - `Model(BaseModel)` 使用 `ConfigDict(extra="forbid", validate_default=True)`；普通可变 Pydantic 模型，不设置 frozen。
-- 业务数据字段使用 Core 支持的标量、list、字符串键 dict、DTO 与判别联合。开放 JSON 数据复用 `from autoagent.core import JsonValue`；不在 DTO 字段使用 Any、tuple 或任意对象。普通函数注解不受此限制。
+- 业务 DTO 保持已确认的标量、list、字符串键 dict、DTO 与判别联合；开放 JSON 协议字段使用 `from pydantic import JsonValue`。这是 Agent 面向 LLM/HTTP 的业务数据选择，不是 Core 的运行时限制。Core 普通业务值可为任意原生 Python 对象；不因 Core 放宽类型而修改既有 DTO 的业务契约。
 - 可变集合默认值使用 Field(default_factory=list/dict)。类型别名采用普通赋值（如 `LLMItem = Annotated[...]`），不使用 PEP 695 type 声明作为业务类型别名。
 - 保留 Pydantic 原生类型、Literal 和按 type 的 Discriminated Union。取消非空约束、工具名唯一、输入输出角色限制、自定义 validator/serializer、递归防御性校验与异常包装。不检查工具参数 JSON、Base64/MIME、厂商选项或 Schema 的业务合法性。可信调用方遵守公开契约；外部不可信输入和协议语义在相应边界处理。
-- 不重复实现 Core 数据所有权、冻结、序列化或恢复。Model 辅助属性与普通方法可保留；不使用 computed_field 等改变 DTO 记录的机制。直接边上传递 DTO，Context、外部请求及 User Event payload 仍遵循 Core 的 JSON 契约；Hook 当前获得只读字段视图，不假设其是原始 Model 或支持属性方法。
+- 不恢复旧 Core ValueContract、递归冻结、隐式验证、复制或序列化层。Operator 输入/输出、Hook、Stream Chunk、Context 值、Event 与 Result 使用真实 Python/Pydantic 对象；Hook 可调用 DTO 属性、方法及 isinstance。按照简化 Core 的业务值所有权约定，已提交或发布的数据应只读使用，需要修改时由业务代码按实际需求构造新值；Retry 可能复用同一 Input。Context 为 live 顶层映射，OutputBinding 通过 ContextPatch 更新顶层键，不修改已发布子值。序列化发生在真正的 HTTP、存储或其他外部边界，不为 Workflow 内部传递而 dump/validate 或深拷贝。Agent 不自建 Codec 或恢复机制。
 - 仅依赖已存在的 Core 公开能力，不修改 Core 来适配 Agent，不依赖待实现的 Recovery。兼容问题通过实际集成复现并报告。
 
 ### 4.2 基础内容（`content.py`）
@@ -195,7 +195,7 @@ class EmbeddingResponse(Model):
 
 models/ 保留 _base.py、content.py、items.py、llm.py、streaming.py、embedding.py、__init__.py。删除 tool.py 及已取消类型的导出，不保留兼容别名或旧实现。公开 Model/union 及必要类型别名由 models/__init__.py 导出，包顶层保持轻量。除 Core、Pydantic 外不新增依赖。
 
-使用真实 Core ValueContract 验证模型与判别联合的 capture/materialize/serialize/deserialize；使用真实 Workflow 编译与 Invocation 执行验证直接传递 LLMRequest/LLMResponse 及工具结果，并用实际 StreamReducer 验证 LLMStreamChunk → LLMResponse。只需代表性正常场景；不要创建中间 DTO、JSON 转换层或为了测试重写 Core。具体交付要求见 [PHASE1.md](requirements/PHASE1.md)。
+使用 Pydantic 原生 TypeAdapter / model_dump / model_validate 验证 DTO 与判别联合的 JSON 往返（仅外部序列化边界）；使用真实 Workflow 编译与 Invocation 执行验证原生 LLMRequest/LLMResponse 及工具结果直接传递，并验证 Hook 的真实 DTO 属性、类型及实际 StreamReducer 的 LLMStreamChunk → LLMResponse。只需代表性正常场景；不要创建中间 DTO、JSON 转换层或为了测试重写 Core。历史 Phase 1 交付要求见 [PHASE1.md](requirements/PHASE1.md)；合并简化 Core 后的类型与所有权迁移以本节及 AD-005 为准。
 
 ## 5. Provider 适配层（`providers`）
 

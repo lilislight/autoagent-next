@@ -31,7 +31,7 @@
 ### Phase 1 — 模型与多模态契约（`models`）
 
 - **目标**：建立基础、精简、厂商中立且可扩展的统一数据契约，涵盖请求/响应、消息与工具调用/结果项、基础文本与多模态内容、流式 Discriminated Union、Embedding 模型与轻量结构化输出解析。
-- **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；使用当前 Core 公开 ValueContract/Workflow/Stream 验证兼容；保持精简，不做过度防御性校验。
+- **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；使用 Pydantic JSON 往返与当前 Core 原生 Workflow/Stream 验证兼容；保持精简，不做过度防御性校验。
 - **状态**：重建实现及真实 Core 集成验证已完成，代码审查通过，负责人于 2026-12-10 确认验收；代码基线 `07d49a0`。
 - **资料**：[阶段需求](requirements/PHASE1.md) · [历史初版评审（仅参考）](reviews/PHASE1-REVIEW.md) · [重建实现报告](reports/REPORT-PHASE1-MODELS.md) · [重建最终验收](reviews/PHASE1-REBUILD-ACCEPTANCE.md)。
 
@@ -66,4 +66,4 @@
 1. Phase 1 已验收，保持已确认的精简 Models 契约。
 2. Phase 2.1 已验收，保持组合式 Provider、共享 Client 与最小 Adapter 契约。
 3. Phase 2.2/2.3 已验收，标准协议基础开发结束；模型/兼容服务差异后续按需适配。
-4. Phase 3.1 已验收，进入 Phase 3.2 ToolSet 设计；随后确定 Phase 3.3 Policy 契约。
+4. Phase 3.1 已验收。合并简化 Core 后按 AD-005 完成兼容迁移与集成复验，再进入 Phase 3.2 ToolSet 设计；随后确定 Phase 3.3 Policy 契约。

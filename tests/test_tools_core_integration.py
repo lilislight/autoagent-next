@@ -11,6 +11,7 @@ from autoagent.agent.models import (
     LLMRequest,
     LLMResponse,
     LLMToolCall,
+    LLMToolResult,
     TextContent,
 )
 from autoagent.agent.providers import HTTPLLMProvider
@@ -105,17 +106,13 @@ async def test_tool_ainvoke_with_provider_in_real_core_workflow() -> None:
     def build_turn2_request(ctx: InputMappingContext) -> LLMRequest:
         turn1_resp = ctx.incoming["turn1_resp"]
         tool_res = ctx.incoming["tool_result"]
-        return LLMRequest.model_validate(
-            {
-                "model": turn1_resp.model,
-                "instructions": initial_req.instructions,
-                "input": [
-                    *(item.model_dump() for item in initial_req.input),
-                    *(item.model_dump() for item in turn1_resp.output),
-                    tool_res.model_dump(),
-                ],
-                "tools": [get_weather.definition],
-            }
+        assert isinstance(turn1_resp, LLMResponse)
+        assert isinstance(tool_res, LLMToolResult)
+        return LLMRequest(
+            model=turn1_resp.model,
+            instructions=initial_req.instructions,
+            input=[*initial_req.input, *turn1_resp.output, tool_res],
+            tools=[get_weather.definition],
         )
 
     def has_tool_calls(ctx: ConditionContext) -> bool:

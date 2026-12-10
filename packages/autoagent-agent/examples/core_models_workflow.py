@@ -39,7 +39,7 @@ class Summary(BaseModel):
 
 
 class LLMResponseReducer:
-    """Reduce LLMStreamChunk snapshots into the final authoritative LLMResponse."""
+    """Reduce native LLMStreamChunk objects into the final authoritative LLMResponse."""
 
     def initial(self, ctx: StreamContext) -> Any:
         return None
