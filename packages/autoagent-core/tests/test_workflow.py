@@ -1,6 +1,7 @@
 """Public graph and invocation behavior."""
 
 import asyncio
+from typing import cast
 
 import pytest
 
@@ -14,6 +15,7 @@ from autoagent.core import (
     Node,
     Operator,
     OutputBindingContext,
+    RetryPolicy,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -50,8 +52,9 @@ def test_workflow_compiler_rejects_unknown_failure_policy() -> None:
 @pytest.mark.parametrize(
     "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
 )
+@pytest.mark.parametrize("binding_fails", [False, True])
 async def test_failure_policy_controls_running_peer_and_its_successor(
-    policy: FailurePolicy, monkeypatch: pytest.MonkeyPatch
+    policy: FailurePolicy, binding_fails: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     started = asyncio.Event()
     failure_seen = asyncio.Event()
@@ -86,13 +89,16 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
 
     def publish(ctx: OutputBindingContext) -> None:
         ctx.context["published"] = ctx.output
+        if binding_fails:
+            failure_seen.set()
+            raise ValueError("binding failed")
 
     def reject(ctx: ConditionContext) -> bool:
         failure_seen.set()
         raise ValueError("route evaluation failed")
 
     def peer_binding(ctx: OutputBindingContext) -> None:
-        assert ctx.context["published"] == 7
+        assert ctx.context.get("published") == (None if binding_fails else 7)
         ctx.context["peer-output"] = ctx.output
         events.append("peer-committed")
 
@@ -146,8 +152,11 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
     )
     assert (result.errors[0].node_id, result.errors[0].phase) == (
         "failing",
-        "condition",
+        "output_binding" if binding_fails else "condition",
     )
+    assert len(result.errors) == 1
+    assert result.errors[0].edge_id == (None if binding_fails else "failed-tail")
+    assert observed["failing"].status == ("failed" if binding_fails else "completed")
     if policy == "fail_fast":
         assert events == ["peer-cleaned"]
         assert observed["peer"].status == "cancelled"
@@ -452,39 +461,190 @@ async def test_direct_binding_updates_nested_values_for_conditions_and_mappers()
     assert original["settings"]["items"] == [1]
 
 
-async def test_binding_failure_and_condition_failure_do_not_run_successors() -> None:
+@pytest.mark.parametrize("binding_fails", [False, True])
+async def test_binding_failure_and_condition_failure_do_not_run_successors(
+    binding_fails: bool,
+) -> None:
     seen = []
 
-    def broken_binding(ctx: OutputBindingContext) -> None:
+    def bind(ctx: OutputBindingContext) -> None:
+        observed.append(state.occurrences["start", ()])
+        assert observed[0].status == "running"
         ctx.context["value"] = ctx.output
-        raise ValueError("binding")
-
-    def good_binding(ctx: OutputBindingContext) -> None:
-        ctx.context["value"] = ctx.output
+        if binding_fails:
+            raise ValueError("binding")
 
     def broken_condition(ctx: ConditionContext) -> bool:
+        assert observed[0].status == "completed"
         seen.append(ctx.context)
         raise ValueError("condition")
 
     def unexpected(value: int) -> int:
         pytest.fail("Successor ran after failed finalization.")
 
-    for binding, phase in (
-        (broken_binding, "output_binding"),
-        (good_binding, "condition"),
-    ):
-        workflow = Workflow(
+    observed = []
+    invocation = Invocation(
+        Workflow(
             "failed-finalization",
             (
-                Node("start", Operator("identity", identity), output_binding=binding),
+                Node("start", Operator("identity", identity), output_binding=bind),
                 Node("end", Operator("never", unexpected)),
             ),
             (Edge("guard", "start", "end", broken_condition),),
-        )
-        result = await Invocation(workflow, input=5).run()
-        assert result.state.status == "failed"
-        assert result.errors[0].phase == phase
-    assert [dict(item) for item in seen] == [{"value": 5}]
+        ),
+        input=5,
+    )
+    state = invocation._state
+    result = await invocation.run()
+    assert result.state.status == "failed"
+    [error] = result.errors
+    if binding_fails:
+        assert observed[0].status == "failed"
+        assert error.phase == "output_binding" and error.edge_id is None
+        assert seen == []
+    else:
+        assert observed[0].status == "completed"
+        assert (error.phase, error.edge_id) == ("condition", "guard")
+        assert [dict(item) for item in seen] == [{"value": 5}]
+
+
+@pytest.mark.parametrize(
+    "policy", ["fail_fast", "continue_running_node", "continue_running_branch"]
+)
+@pytest.mark.parametrize(
+    "failure", ["none", "first", "after_selection", "non_bool", "multiple"]
+)
+@pytest.mark.parametrize("eager", [False, True])
+async def test_completed_node_settles_mixed_edges_by_failure_policy(
+    policy: FailurePolicy, failure: str, eager: bool
+) -> None:
+    calls = []
+    checked = []
+
+    def work(value: int) -> int:
+        calls.append("operator")
+        return value + 1
+
+    def bind(ctx: OutputBindingContext) -> None:
+        calls.append("binding")
+        ctx.context["bound"] = ctx.output
+
+    def reject(ctx: ConditionContext) -> bool:
+        checked.append("skip")
+        return False
+
+    def first(ctx: ConditionContext) -> bool:
+        checked.append("first")
+        source = state.occurrences["start", ()]
+        assert source.status == "completed"
+        assert ctx.output == ctx.context["bound"] == 8
+        if failure in ("first", "multiple"):
+            raise ValueError("first condition failed")
+        return True
+
+    def last(ctx: ConditionContext) -> bool:
+        checked.append("last")
+        if failure == "after_selection":
+            raise TypeError("last condition failed")
+        if failure == "non_bool":
+            return cast(bool, 1)
+        return True
+
+    def final(ctx: ConditionContext) -> bool:
+        checked.append("final")
+        if failure == "multiple":
+            raise RuntimeError("final condition failed")
+        return False
+
+    op = Operator("identity", identity)
+    workflow = Workflow(
+        "atomic-outgoing",
+        (
+            Node(
+                "start",
+                Operator("work", work),
+                output_binding=bind,
+                retry=RetryPolicy(3),
+            ),
+            *(Node(name, op) for name in ("skip", "first", "default", "last", "final")),
+        ),
+        (
+            Edge("skip", "start", "skip", reject),
+            Edge("first", "start", "first", first),
+            Edge("default", "start", "default"),
+            Edge("last", "start", "last", last),
+            Edge("final", "start", "final", final),
+        ),
+        failure_policy=policy,
+    )
+    invocation = Invocation(workflow, input=7)
+    state = invocation._state
+    running_loop = asyncio.get_running_loop()
+    previous_factory = running_loop.get_task_factory()
+    if eager:
+        running_loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        result = await invocation.run()
+    finally:
+        running_loop.set_task_factory(previous_factory)
+    assert calls == ["operator", "binding"]
+    expected_errors = {
+        "none": [],
+        "first": [("first", "ValueError")],
+        "after_selection": [("last", "TypeError")],
+        "non_bool": [("last", "ContractError")],
+        "multiple": [("first", "ValueError"), ("final", "RuntimeError")],
+    }[failure]
+    expected_checks = ["skip", "first", "last", "final"]
+    expected_outputs = {"first": 8, "default": 8, "last": 8}
+    for edge_id, _ in expected_errors:
+        expected_outputs.pop(edge_id, None)
+    if expected_errors and policy != "continue_running_branch":
+        expected_errors = expected_errors[:1]
+        expected_checks = expected_checks[
+            : expected_checks.index(expected_errors[0][0]) + 1
+        ]
+        expected_outputs = {}
+    assert checked == expected_checks
+    assert result.state.status == ("completed" if failure == "none" else "failed")
+    assert result.outputs == expected_outputs
+    assert [(error.edge_id, error.type) for error in result.errors] == expected_errors
+    assert all(
+        (error.node_id, error.phase, error.scope) == ("start", "condition", ())
+        for error in result.errors
+    )
+
+
+@pytest.mark.parametrize("failure_first", [False, True])
+async def test_failed_edge_blocks_its_join_but_releases_a_same_source_branch(
+    failure_first: bool,
+) -> None:
+    def fail(ctx: ConditionContext) -> bool:
+        raise ValueError("broken input to Join")
+
+    def forbidden(ctx: InputMappingContext) -> int:
+        pytest.fail("Join with a failed dependency ran.")
+
+    op = Operator("identity", identity)
+    outgoing = (Edge("good", "start", "good"), Edge("bad", "start", "join", fail))
+    if failure_first:
+        outgoing = outgoing[::-1]
+    workflow = Workflow(
+        "mixed-join",
+        (
+            Node("start", op),
+            Node("good", op),
+            Node("join", op, input_mapping=forbidden),
+            Node("side", op),
+        ),
+        (*outgoing, Edge("good-join", "good", "join"), Edge("side", "good", "side")),
+        failure_policy="continue_running_branch",
+    )
+    result = await Invocation(workflow, input=19).run()
+    assert result.state.status == "failed"
+    [error] = result.errors
+    assert error.edge_id == "bad"
+    assert result.outputs == {"side": 19}
 
 
 @pytest.mark.parametrize("phase", ["output_binding", "condition"])

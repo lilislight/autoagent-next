@@ -1,0 +1,81 @@
+{
+  "independent_failures": {
+    "nodes": 10000,
+    "expected_errors": 10000,
+    "samples_ms": [
+      236.173,
+      229.69,
+      227.163
+    ],
+    "median_ms": 229.69,
+    "peak_bytes": 19623181,
+    "retained_bytes": 2240
+  },
+  "failed_path": {
+    "nodes": 10000,
+    "expected_errors": 1,
+    "samples_ms": [
+      40.244,
+      54.989,
+      40.603
+    ],
+    "median_ms": 40.603,
+    "peak_bytes": 3599720,
+    "retained_bytes": 656
+  },
+  "control_stress": {
+    "rounds": 20,
+    "workers": 32,
+    "samples_ms": [
+      17.547,
+      17.933,
+      17.876
+    ],
+    "median_ms": 17.876,
+    "peak_bytes": 486600,
+    "retained_bytes": 1000
+  },
+  "resumable_map": {
+    "units": 10000,
+    "samples_ms": [
+      145.166,
+      159.992,
+      146.389,
+      152.472,
+      160.686,
+      145.585,
+      162.396
+    ],
+    "median_ms": 152.472,
+    "peak_bytes": 6162917,
+    "retained_bytes": 656
+  },
+  "partial_output": {
+    "payload_bytes": 100000000,
+    "paused_bytes": 100037735,
+    "terminal_bytes": 100027043,
+    "peak_bytes": 100048940,
+    "retained_by_invocation_bytes": 100007011,
+    "retained_after_release_bytes": 5838
+  },
+  "partial_map": {
+    "payload_bytes_each": 100000000,
+    "paused_bytes": 200012634,
+    "peak_bytes": 200023789,
+    "cancelled_bytes": 10552
+  },
+  "retry_retention": {
+    "payload_bytes_each": 100000000,
+    "after_map_while_peer_waits_bytes": 12814,
+    "map_input_and_output_alive_while_peer_waits": [
+      false,
+      false
+    ],
+    "after_drive_bytes": 3034,
+    "map_input_and_output_alive_after_drive": [
+      false,
+      false
+    ],
+    "peak_bytes": 200019076
+  }
+}

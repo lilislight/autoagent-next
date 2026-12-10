@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from heapq import heapify
+from heapq import heapify, heappop
+from time import monotonic_ns
 from typing import Any, Literal
 
+from .._event_recording import EventRecorder
+from .._user_event_recording import UserEventCall, UserEventRecorder
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
@@ -16,6 +19,7 @@ from ..scheduler.models import (
     BoundaryKey,
     EdgeResolution,
     ExecutionScope,
+    FailedScopeChoices,
     LoopBoundaryResolution,
     OccurrenceKey,
     OccurrencePlan,
@@ -48,6 +52,7 @@ class Unit:
     attempt: int = 1
     continuation: tuple[str, Any, Any] | None = None
     budget: float | None = None
+    user_segment: int = 1
 
 
 @dataclass(slots=True)
@@ -86,6 +91,7 @@ class WaitingSegment:
     unit: Unit
     continuation: str
     output: Any
+    user_call: UserEventCall | None = None
 
 
 class RuntimeState:
@@ -96,6 +102,8 @@ class RuntimeState:
         input_value: Any,
         context: Mapping[str, Any],
     ) -> None:
+        self.events: EventRecorder | None = None
+        self.user_events: UserEventRecorder | None = None
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
@@ -119,11 +127,22 @@ class RuntimeState:
         self.active_by_scope: Counter[ExecutionScope] = Counter()
         self.activated_scopes: set[ExecutionScope] = set()
         self.failed_scopes: set[ExecutionScope] = set()
+        self.failed_scope_choices: dict[ExecutionScope, FailedScopeChoices] | None = (
+            None
+        )
         self.outputs: dict[OccurrenceKey, Any] = {}
         self.consumers: Counter[OccurrenceKey] = Counter()
         self.exit_ids = frozenset(workflow.exit_node_ids)
         self.control_edges = workflow.control_edges
         self.uses_loops = bool(workflow.loop_regions)
+
+    def activate_due_retries(self, now: float) -> None:
+        while self.retries and self.retries[0][0] <= now:
+            _, _, key, unit = heappop(self.retries)
+            execution = self.executions[key]
+            execution.delayed -= 1
+            execution.enqueue(unit)
+            self.runnable[key] = None
 
     def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
         return {
@@ -138,17 +157,17 @@ class RuntimeState:
             self._release(activation)
         occurrence.activations = ()
 
-    def complete(
+    def settle_completed_route(
         self,
         occurrence: Occurrence,
         output: Any,
         delta: SchedulerDelta | None,
     ) -> None:
-        occurrence.status = "completed"
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
-        if occurrence.node_id in self.exit_ids:
+        is_exit = occurrence.node_id in self.exit_ids
+        if is_exit:
             self.observation.outputs[occurrence.node_id] = output
         if delta is not None:
             self.outputs[key] = output
@@ -160,10 +179,12 @@ class RuntimeState:
             if self.uses_loops and delta is not None:
                 # Retain the identity for duplicate resolutions after retirement.
                 self.completed_root_nodes.add(occurrence.node_id)
+        if is_exit:
+            self.observation.publish()
 
-    def fail(self, occurrence: Occurrence, delta: SchedulerDelta | None) -> None:
-        self.consume_inputs(occurrence)
-        occurrence.status = "failed"
+    def settle_failed_route(
+        self, occurrence: Occurrence, delta: SchedulerDelta | None
+    ) -> None:
         self._leave_scope(occurrence.scope)
         if delta is None:
             del self.occurrences[occurrence.id]
@@ -180,6 +201,8 @@ class RuntimeState:
     def cancel_ready(self) -> None:
         while self.ready:
             self.cancel(self.occurrences[self.ready.popleft()])
+        if self.events is not None and self.events.ready is not None:
+            self.events.ready.clear()
 
     def stop_scheduling(self) -> None:
         self.cancel_ready()
@@ -191,8 +214,9 @@ class RuntimeState:
 
     def abandon_units(self, key: OccurrenceKey, execution: NodeExecution) -> None:
         self.runnable.pop(key, None)
-        if execution.suspensions is not None:
-            for suspension_id in execution.suspensions:
+        suspensions = execution.suspensions
+        if suspensions:
+            for suspension_id in suspensions:
                 del self.suspensions[suspension_id]
                 del self.observation.suspensions[suspension_id]
         if execution.delayed:
@@ -200,6 +224,16 @@ class RuntimeState:
             heapify(self.retries)
             execution.delayed = 0
         execution.abandon()
+        if self.events is not None:
+            self.events.nodes[key].progress = None
+        if suspensions:
+            self.observation.publish()
+
+    def invalidate_suspensions(self) -> None:
+        for waiting in self.suspensions.values():
+            self.executions[waiting.occurrence].suspensions = None
+        self.suspensions.clear()
+        self.observation.suspensions.clear()
 
     def discard_execution(self) -> None:
         self.cancel_ready()
@@ -209,6 +243,7 @@ class RuntimeState:
         self.executions.clear()
         self.runnable.clear()
         self.suspensions.clear()
+        had_suspensions = bool(self.observation.suspensions)
         self.observation.suspensions.clear()
         self.retries.clear()
         self.discard_dependencies()
@@ -219,6 +254,9 @@ class RuntimeState:
         self.active_by_scope.clear()
         self.activated_scopes.clear()
         self.failed_scopes.clear()
+        self.failed_scope_choices = None
+        if had_suspensions:
+            self.observation.publish()
 
     def discard_dependencies(self) -> None:
         """Release inputs and unconsumed data after admission stops."""
@@ -262,6 +300,11 @@ class RuntimeState:
         failure = delta.failure
         if failure is not None:
             self.failed_scopes.update(failure.failed_scopes)
+            if failure.failed_scope_choices:
+                if self.failed_scope_choices is None:
+                    self.failed_scope_choices = dict(failure.failed_scope_choices)
+                else:
+                    self.failed_scope_choices.update(failure.failed_scope_choices)
             for key in failure.discarded_boundary_ids:
                 self._release(self.boundaries.pop(key).activation)
             for target, remaining in failure.dag_failed_inputs:
@@ -327,10 +370,18 @@ class RuntimeState:
                 self.activated_scopes.add(scope)
         if status == "ready":
             self.ready.append(plan.id)
+            if self.events is not None and self.events.ready is not None:
+                started = monotonic_ns()
+                self.events.ready[plan.id] = started
+                self.events.charge(started)
 
     def _discard_scope(self, scope: ExecutionScope) -> None:
         self.activated_scopes.discard(scope)
         self.failed_scopes.discard(scope)
+        if self.failed_scope_choices:
+            self.failed_scope_choices.pop(scope, None)
+            if not self.failed_scope_choices:
+                self.failed_scope_choices = None
         for key in self.by_scope.pop(scope, ()):
             occurrence = self.occurrences.pop(key)
             for activation in occurrence.activations:

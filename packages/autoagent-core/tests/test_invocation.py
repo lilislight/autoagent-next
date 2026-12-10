@@ -37,9 +37,12 @@ def single(handler: Callable[..., Any], **options: Any) -> Workflow:
 async def reject_controls(invocation: Invocation, *operations: str) -> None:
     status = invocation.result.state.status
     for name in operations:
-        args = ({},) if name == "resume" else ()
+        args = ({},) if name in ("resume", "respond") else ()
         with pytest.raises(InvocationControlError, match=f"Cannot {name}"):
-            await getattr(invocation, name)(*args)
+            if name == "respond":
+                invocation.respond(*args)
+            else:
+                await getattr(invocation, name)(*args)
         assert invocation.result.state.status == status
 
 
@@ -65,13 +68,13 @@ async def test_created_observation_and_cancel_are_independent_of_execution() -> 
     assert observation.state.status == "created"
     assert observation.outputs == observation.state.suspensions == {}
     assert observation.errors == ()
-    await reject_controls(invocation, "pause", "resume")
+    await reject_controls(invocation, "pause", "resume", "respond")
 
     cancelled = await invocation.cancel()
     assert cancelled is invocation.result
     assert cancelled.state.status == observation.state.status == "cancelled"
     assert cancelled.outputs == {} and cancelled.errors == ()
-    await reject_controls(invocation, "run", "pause", "cancel", "resume")
+    await reject_controls(invocation, "run", "pause", "cancel", "resume", "respond")
 
 
 async def test_cancelling_a_drive_before_admission_leaves_it_created() -> None:
@@ -159,6 +162,10 @@ def test_first_drive_owns_future_controls_and_independent_invocations() -> None:
         ):
             with pytest.raises(InvocationControlError, match="owning event loop"):
                 await operation
+        with pytest.raises(InvocationControlError, match="owning event loop"):
+            invocation.respond({suspension_id: 2})
+        with pytest.raises(InvocationControlError, match="owning event loop"):
+            await anext(invocation.watch())
         independent = Invocation(ir, input=1)
         pending = await independent.run()
         assert (
@@ -208,7 +215,7 @@ async def test_cancel_overrides_accepted_pause_and_awaits_cleanup(native: bool) 
             cancel = await accept(inv.cancel(), inv, "cancelling")
         await cleaning.wait()
         assert not drive.done() and not pause.done()
-        await reject_controls(inv, "run", "pause", "cancel", "resume")
+        await reject_controls(inv, "run", "pause", "cancel", "resume", "respond")
         release.set()
         boundary = await pause
         if native:
@@ -289,6 +296,8 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
         ),
         input=12,
     )
+    watch = invocation.watch()
+    assert (await anext(watch)).state.status == "created"
     async with asyncio.timeout(2):
         drive = asyncio.create_task(invocation.run())
         await entered.wait()
@@ -312,6 +321,9 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
     result = invocation.result
     assert result.state.status == "failed" and result.outputs == {"exit": 12}
     assert result.errors == ()
+    assert await anext(watch) is result
+    with pytest.raises(StopAsyncIteration):
+        await anext(watch)
 
 
 @pytest.mark.parametrize("aggregate", [False, True], ids=["plain", "aggregate"])
@@ -455,12 +467,23 @@ async def test_cancelled_work_never_retries_a_cleanup_error(
 
 
 @pytest.mark.parametrize(
-    "do_suspend", [False, True], ids=["without-wait", "independent-wait"]
+    ("do_suspend", "pause", "lose_dependency"),
+    [
+        (False, False, True),
+        (True, False, True),
+        (True, True, True),
+        (True, True, False),
+    ],
+    ids=["no-wait", "suspended-stall", "paused-stall", "valid-pause"],
 )
 async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
-    do_suspend: bool, monkeypatch: pytest.MonkeyPatch
+    do_suspend: bool,
+    pause: bool,
+    lose_dependency: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     complete = core_runtime.dag.complete
+    entered, release = asyncio.Event(), asyncio.Event()
 
     def drop_resolution(workflow, state, key, selected):
         delta = complete(workflow, state, key, selected)
@@ -470,12 +493,16 @@ async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
             return replace(delta, ready=(), consumed_resolution_ids=())
         return delta
 
-    monkeypatch.setattr(core_runtime.dag, "complete", drop_resolution)
+    if lose_dependency:
+        monkeypatch.setattr(core_runtime.dag, "complete", drop_resolution)
 
     def fail(value: int) -> int:
         raise ValueError("earlier failure")
 
-    def wait(value: int) -> int | Suspension:
+    async def wait(value: int) -> int | Suspension:
+        if pause:
+            entered.set()
+            await release.wait()
         if do_suspend:
             return RuntimeAPI.current().suspend(request="independent", output=value)
         return value
@@ -507,9 +534,32 @@ async def test_stall_retains_earlier_error_even_with_an_independent_suspension(
         ),
         failure_policy="continue_running_branch",
     )
-    result = await Invocation(workflow, input=1).run()
-    assert result.state.status == "failed" and result.state.suspensions == {}
-    assert [error.type for error in result.errors] == ["ValueError", "WorkflowStalled"]
+    if not lose_dependency:
+        workflow = replace(
+            workflow, edges=(*workflow.edges, Edge("wait-join", "wait", "join"))
+        )
+    invocation = Invocation(workflow, input=1)
+    if pause:
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            drive = tasks.create_task(invocation.run())
+            await entered.wait()
+            control = await accept(invocation.pause(), invocation, "pausing")
+            release.set()
+        result = drive.result()
+        assert await control is result
+    else:
+        result = await invocation.run()
+    if lose_dependency:
+        assert result.state.status == "failed" and result.state.suspensions == {}
+        assert [error.type for error in result.errors] == [
+            "ValueError",
+            "WorkflowStalled",
+        ]
+    else:
+        assert result.state.status == "paused"
+        assert [error.type for error in result.errors] == ["ValueError"]
+        [key] = result.state.suspensions
+        assert (await invocation.resume({key: 3})).outputs == {"join": None}
 
 
 async def test_map_slot_defect_during_sibling_failure_reaches_pause(
@@ -566,3 +616,94 @@ async def test_eager_map_failure_stops_admitting_units() -> None:
         event_loop.set_task_factory(factory)
     assert inputs == [1] and result.state.status == "failed"
     assert [error.message for error in result.errors] == ["first unit failed"]
+
+
+async def test_cancel_overrides_pause_during_fail_fast_cleanup() -> None:
+    entered, cleaning, release = (asyncio.Event() for _ in range(3))
+    events = []
+
+    async def peer(value: int) -> int:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("closing")
+            cleaning.set()
+            await release.wait()
+            events.append("closed")
+        return value
+
+    async def fail(value: int) -> int:
+        await entered.wait()
+        raise ValueError("original failure")
+
+    invocation = Invocation(
+        Workflow(
+            "fail-fast-cleanup",
+            (
+                Node("start", Operator("echo", identity)),
+                Node("bad", Operator("bad", fail)),
+                Node("peer", Operator("peer", peer)),
+            ),
+            (Edge("bad", "start", "bad"), Edge("peer", "start", "peer")),
+        ),
+        input=1,
+    )
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        drive = tasks.create_task(invocation.run())
+        try:
+            await cleaning.wait()
+            assert invocation.result.state.status == "running"
+            pause = await accept(invocation.pause(), invocation, "pausing")
+            cancel = await accept(invocation.cancel(), invocation, "cancelling")
+        finally:
+            release.set()
+    result = drive.result()
+    assert result is await cancel is await pause
+    assert result.state.status == "cancelled"
+    assert [error.message for error in result.errors] == ["original failure"]
+    assert events == ["closing", "closed"]
+
+
+async def test_unexpected_map_segment_cancellation_settles_the_drive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unexpectedly_cancelled(*args):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(core_runtime, "execute_segment", unexpectedly_cancelled)
+    invocation = Invocation(single(identity, map=Map(1)), input=[1])
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError, match="Execution segment was cancelled"):
+            await invocation.run()
+    assert invocation.result.state.status == "failed"
+    assert invocation.result.errors == () and invocation.result.outputs == {}
+
+
+@pytest.mark.parametrize("aggregate", [False, True], ids=["plain", "aggregate"])
+async def test_eager_map_claims_each_input_once(aggregate: bool) -> None:
+    calls = []
+    values = list(range(150))
+
+    async def work(value: int) -> int:
+        calls.append(value)
+        if value % 5 == 0:
+            await asyncio.sleep(0)
+        return value * 2
+
+    def gather(ctx: AggregationContext) -> list[int]:
+        assert ctx.inputs == tuple(values)
+        return list(ctx.outputs)
+
+    loop = asyncio.get_running_loop()
+    factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        result = await Invocation(
+            single(work, map=Map(4, gather if aggregate else None)), input=values
+        ).run()
+    finally:
+        loop.set_task_factory(factory)
+    assert result.state.status == "completed" and not result.errors
+    assert result.outputs == {"exit": [value * 2 for value in values]}
+    assert sorted(calls) == values

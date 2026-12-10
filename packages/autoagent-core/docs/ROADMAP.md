@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-本次核对远程 `core` 基线 `0cee21b3eed3ec9486a7b801ea1506b5f1f5f120`。源码仍处于 `a9591bf` 的 Phase 3.1 实现；负责人提及的最新修复尚未出现在该远程基线中，无法验证其交付情况。以下测试和 Benchmark 数字来自已提交报告，本次未重新运行。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。测试与 Benchmark 的运行结果来自已提交实现报告；Review Agent 核对了源码差异、测试及原始测量数据。Phase 4.2 最终复审未独立执行测试套件。
 
 ## 2. 里程碑总览
 
@@ -14,10 +14,19 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 | --- | --- | --- |
 | 1 | Basic Execution Kernel | 已验收（与 Phase 2 形成最终基础基线） |
 | 2 | Invocation Control | 已验收：18567ff |
-| 3 | Runtime API & Interaction | 进行中 |
-| 3.1 | Suspend & Resumable Execution | 已实现并有初始验证报告，修复/验收中 |
-| 3 后续 | Inter-invocation Interaction（具体子阶段待定） | 待设计 |
-| 4 | Event & State Recovery | 规划中 |
+| 3 | Runtime API & Interaction | 已验收：4892ff6 |
+| 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
+| 3.2 | Invocation Interaction | 已验收：4892ff6 |
+| 4 | Event & State Recovery | Event 已验收；Recovery 原型待实现 |
+| 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
+| 4.2 | Runtime Event | 已验收：3cded05 |
+| 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
+| 4.3 | User Event | 已验收：1c573ae |
+| 4.3.1 | EventSink 统一、配置与审查修复 | 已验收：1c573ae |
+| 4.4.0 | Recovery Prototype & Benchmark | 需求已确认，待独立分支实验 |
+| 4.4 | State & Recovery | 原型审查后确定正式实现 |
+| 4.5 | Replay & Fork | 规划中 |
+| 4.6 | Lifecycle & Stabilization | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
 
 ## 3. Phase 1 — 基础执行内核
@@ -56,29 +65,99 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 - Map、Retry、Timeout、Stream、FailurePolicy 与挂起/恢复统一集成。
 - RuntimeState、InvocationState、InvocationResult、累计成果、终态释放、最小必要驻存。
 
-状态：源码基线 `a9591bf098008b38d8131f0909581364de863769` 实现主体完成。[初始验证报告](reports/REPORT-RESUMABLE-EXECUTION.md) 记录 full/isolated 各 329 tests、lint/format/build/queue example 通过，30 项 benchmark 相对 Phase 2 中位耗时增加 +13.28%。此为实现方报告，不等同于负责人正式验收。
+状态：**已验收**。初始实现 `a9591bf`，语义修复 `71cba5c`，最终性能优化及验收基线 [`6de6b9a`](https://github.com/lilislight/autoagent-next/commit/6de6b9aba882876ec1082cbc05834e4609f87150)，Core 源码树 `24bf9b23176120a47007e3d8b6efb55318ab2bb2`。
 
-验收工作：综合审查 R1–R8 与补充审查 S1–S6 的有效事项（后者覆盖被撤回的旧建议）。包括 Timeout/错误归类、数据驻存、调度结算、普通执行性能、Compiler 过严限制及语义/行为测试保留。未确认风险需通过证据关闭；不要求为消除审查项而改变已确认设计。最新修复及追加 Review 尚待远程核对和最终验收。
+验收依据：R1–R8 与 S1–S6 的有效事项已完成审查；未发现新增阻塞性问题。最终优化保留统一执行及批量准入语义，采用 Unit 延迟构造与精确内置返回值检查优化，不采用收益不足的协程合并原型或实验分支直接准入方案。实现方报告 workspace/isolated 各 376 tests 通过，lint、Core 格式检查及构建通过；全仓 format 的两处历史 Markdown 代码块问题不阻塞验收。
 
-资料：[阶段需求](requirements/PHASE3.1.md) · [实现报告](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [语义保护补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
+性能：同环境 30 项负载、每项五次测量；相对 Phase 2 中位相对耗时 +2.31%，相对优化前 `71cba5c` 为 -2.10%。100K Map 三种负载相对 Phase 2 降低 3.88%–4.23%；普通链、并行 Invocation 仍有约 16%–17.5% 固定成本，固定循环约 +7.27%。指定驻存与恢复实验未发现明显退化。接受剩余性能成本，不再扩大本阶段优化范围。
 
-### Phase 3 后续 — Invocation 交互（待设计）
+资料：[阶段需求](requirements/PHASE3.1.md) · [性能需求](requirements/PHASE3.1-PERFORMANCE.md) · [初始实现](reports/REPORT-RESUMABLE-EXECUTION.md) · [综合 Review](reviews/PHASE3.1-REVIEW.md) · [补充 Review](reviews/PHASE3.1-SEMANTICS-REVIEW.md) · [语义修复](reports/REPORT-PHASE3.1-SEMANTICS-FOLLOWUP.md) · [最终优化报告](reports/REPORT-PHASE3.1-PERFORMANCE.md) · [验收测量索引](reports/BENCHMARK-INDEX.md)。历史需求与当前契约存在冲突时，以本次验收对齐后的 DESIGN 为准。
 
-方向：在 Phase 3.1 可靠基线上讨论 Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、外部执行/解析与跨 Invocation 协作。具体 API、身份/所有权关系、调用边界及子阶段编号待负责人确认。
+### Phase 3.2 — Invocation Interaction
 
-不默认把 Signal、Mailbox、Timer、Select 或旧 V2 System Command 带进 Core；外部系统可根据 request 提交 Resume。先确认具体需求，再确定是否新增 Core 原语。
+目标：完善单 Invocation 的外部响应与实时只读观察，验证 Core API 可组合实现外部交互，不引入跨 Invocation 管理。
 
-## 6. Phase 4 — Event & State Recovery（规划中）
+范围：新增 respond（仅接受响应，不启动 drive 或等待结算），保留 resume，允许 suspended 上显式 run；新增 watch，通知公开 Result 变化；保留待消费响应的稳定逻辑进度及调用方 drive 所有权。
+
+状态：**已验收，Phase 3 结束**。初始实现 `da026f4`；最终修复及源码验收基线 [`4892ff6`](https://github.com/lilislight/autoagent-next/commit/4892ff66e971eb66c59f6baa20a2b15babdcaddf)，Core 源码树 `21aa14f59ccab28f92d6d1dbc1f89c610e13bf9b`。
+
+验收依据：Respond/Resume 共用原子接受路径、停驻响应及 suspended Run、四类公开 Observation 通知符合已批准契约。首次 Drive 前的异 loop Watch 不再破坏合法控制执行；异 loop 观察不属于支持范围，外部需在原 loop 取消等待，不新增跨 loop 通信或由 Watch 绑定 drive 所有权。running 发布纳入异常清理。实现方报告原候选 Core/workspace/isolated 各 391 tests、构建及 lint 通过；最终小修复后定向 52、Core 全量 394 tests 通过，lint/相关格式检查通过。最终修复未重复执行全量 workspace/isolated、构建和性能矩阵。
+
+性能：原始候选 `da026f4` 相对 `6de6b9a` 同环境两轮 30 项负载的逐项相对耗时中位数分别 +0.13%、+0.85%；接受小幅成本。Watch + Respond 的并行交互验证无轮询和每批 Resume 等待 Task，16 MiB 待消费响应正确保留并在消费/取消后释放；慢观察者未积累历史。原始测量与最终源码树区分，最终修复无新的性能测量。
+
+Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由外部实现，Web Prototype 不在 Core 本阶段交付范围。
+
+资料：[Phase 3.2 需求](requirements/PHASE3.2.md) · [实现及修复报告](reports/REPORT-PHASE3.2.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md) · [DESIGN](DESIGN.md) · [DEC-019–021](DECISIONS.md#dec-019--响应接受与执行驱动解耦保留-resume)。
+
+## 6. Phase 4 — Event & State Recovery
 
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
-待共同设计：
-- Runtime Event / User Event；State Operation 或其他状态迁移表示及有序提交。
-- 执行时间、调度等待、诊断及 trace 所需信息。
-- Checkpoint、Replay、Recovery、Fork 的边界、外部副作用及未完成工作的处理。
-- Load / Unload、数据驻存、可恢复状态表示、Workflow 版本兼容性及跨时钟域恢复。
+Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本语义已确认：最小逻辑状态、整个 Invocation 范围、Operator Segment 粒度及统一 Commit Point。Core 定义执行/恢复语义，外部提供持久存储与历史管理；不依赖 Python Coroutine/Task 或 Runtime Event 恢复。具体记录机制、持久化确认、时间恢复和版本兼容等先通过独立原型验证，再确认正式契约。
 
-Core 定义执行/恢复语义，外部提供持久存储和历史管理。不依赖任意 Python Coroutine/Task 恢复。事件和状态表示的关系、具体粒度、重放/恢复协议未确认；不直接继承 V2 实现。
+### Phase 4.1 — Node & Edge Settlement Semantics
+
+在 Runtime Event 实现前修正已有执行语义：Node 业务完成与 Edge/调度结算独立，Condition 失败归属 Edge，不回退 Source Node 完成；按既有 FailurePolicy 结算独立 Edge 结果，continue_running_branch 允许同源成功且依赖合法的后继继续；保持 Join/Loop 调度规则和数据驻存机制。无需新增事件系统、恢复机制或新的执行控制。
+
+状态：**已验收（负责人确认）**。基线 `4892ff6`，混合出边需求 `f9e4875`，最终验收提交 [`4c84005`](https://github.com/lilislight/autoagent-next/commit/4c84005eab623511b5075eff570bf9a7f03b8292)，Core 源码树 `60b238f47b3a7547220eebaa2374cbc68dc4e73d`。
+
+验收依据：Node 完成与 Edge failure 独立、三种 FailurePolicy、混合出边、Join、Loop、Scope 清理及数据释放通过源码与测试审查。R1 混合失败顺序风险由实现方在旧版复现（三个漏报用例），最终修复保留成功边界 ID 和 Condition failure 来源，避免首次失败类型决定冲突校验；不保留业务载荷。最终报告 Core 全量 467、Loop 79 tests 通过，lint、Python 格式及 diff 检查通过；此前版本 workspace/isolated 各 457、build 通过。最终小修复未重跑 workspace/isolated/build 或 Benchmark。Review Agent 未独立执行上述测试。
+
+性能：最终小修复之前的 `a4e0244` 对比 `4892ff6`，同环境 quick 矩阵四批，每项每侧 18 样本；Review Agent 从原始 JSON 重算 30 项逐项相对耗时中位数 -0.69%，22 项降低，驻存样例无明显退化。接受该证据及最终失败路径修复范围，不把历史测量写成最终源码实测。
+
+资料：[Phase 4.1 需求](requirements/PHASE4.1.md) · [实现与 R1 修复报告](reports/REPORT-PHASE4.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md) · [DEC-022](DECISIONS.md#dec-022--node-完成与-edge调度结算语义分离)。
+
+### Phase 4.2 — Runtime Event
+
+目标：在已验收的直接执行及逻辑结算边界上提供可选、独立的 Runtime Event 日志。范围：Basic/Standard/Full、24 种 Event（Basic 17 种）、公共结构与 Timing/Payload/Data、同步 Sink 交付与异常隔离、按级别采集、数据所有权及性能验证。不提前实现 User Event 或 Recovery。
+
+状态：**已验收（负责人确认）**。基线 `4c84005`，初版 `1522c15`，最终验收提交 [`3cded05`](https://github.com/lilislight/autoagent-next/commit/3cded05c08249308692c7c323a3e10eb76d4529a)，Core 源码树 `54b6c26f594ee19fc490e55f1ad6116eb08b8a2f`。验收要求见 [Phase 4.2 需求](requirements/PHASE4.2.md) · [实现报告](reports/REPORT-PHASE4.2.md) · [DEC-023](DECISIONS.md#dec-023--runtime-event-是分级即时交付的独立执行日志)。
+
+#### Phase 4.2.1 — 修复与性能优化
+
+状态：**已验收，Phase 4.2 结束**。以 `1522c15` 为基线修复 R1–R4，调查各 Event 成本，复用 slot 级 CallTrace 与不可变身份，减少重复构造。性能候选 `642aaff`；后续 `9b5cae0` 修复 Started 交付中断，`3cded05` 修复 Map 失败时挂起失效与交付顺序、取消原因一致性。未删除已确认的 Event 或字段。
+
+验收证据：最终实现方报告定向 13、相关控制/驻存 181、Core 全量 529 tests 通过，lint/变更文件格式检查通过；此前 `642aaff` 报告 Core/workspace/isolated 各 517、build 通过。最终两次小修复未重跑 workspace/isolated、build 或 Benchmark；Review Agent 未独立运行测试。最终接受基于源码差异、针对性测试、已有性能证据及变更范围。
+
+性能：`642aaff` 源码树 `06bff2e801f9354625591547b25406a82e899bee`，三版本正反两轮各五个样本；Review Agent 重算 50K Map Standard 489.99→406.60 ms（-17.02%）、Full 504.08→421.39 ms（-16.40%），Off 133.65→134.36 ms，Basic 133.64→133.94 ms，Event 数量不变。接受当前成本，不继续扩大优化范围；不将前一候选的测量标成最终源码实测。
+
+资料：[Phase 4.2.1 需求](requirements/PHASE4.2.1.md) · [修复与性能报告](reports/REPORT-PHASE4.2.1.md) · [Benchmark 索引](reports/BENCHMARK-INDEX.md)。
+
+补充：7c5eeeeb 新增可选 LoggingRuntimeEventSink、测试与示例。源码审查确认保持 Off 和原有交付路径，未独立运行测试。
+
+### Phase 4.3 — User Event
+
+目标：独立业务/UI 事件。Node 分阶段绑定 Mapper，覆盖 Chunk、Call Output、Node Output、挂起/响应与最终 Node 错误，仅提供当前结果及身份，不提供原始 Input 或完整 Invocation Context，不设计持久化。
+
+状态：**已验收（负责人确认，含 Phase 4.3.1）**。实现基线 7c5eeeeb（含 LoggingRuntimeEventSink），候选 d0d0098。实现方报告 workspace/isolated 各 572 tests 通过，Off 相对基线变化 −0.17% 至 +1.20%；Review Agent 核对源码与报告，未独立执行测试。初版审查发现的响应唤醒、异常隔离及 Stream 路径一致性问题已在 Phase 4.3.1 中处理，最终验收以该阶段基线为准。资料：[Phase 4.3 需求](requirements/PHASE4.3.md) · [实现报告](reports/REPORT-PHASE4.3.md)。
+
+#### Phase 4.3.1 — EventSink 统一、配置与审查修复
+
+状态：**已验收（负责人于 2026-12-08 确认），Phase 4.3 结束**。基线 `d0d0098`，最终源码验收提交 [`1c573ae`](https://github.com/lilislight/autoagent-next/commit/1c573ae44df43a956c94ef61d0cc4348b7de6161)。统一 EventSink（独立开关、两种 append、可选 LoggingEventSink），以 UserEvents 配置对象替代字典，保留两类 Event 独立采集及语义。
+
+验收依据：R1–R5 已完成针对性修复及源码审查，未发现新增阻塞性问题。实现方报告 Core 全量、隔离及 workspace 各 676 tests 通过（RuntimeWarning 视为错误），Ruff lint、变更文件格式检查及 sdist/wheel 构建通过。Review Agent 未独立运行测试；最终修复未重跑全仓格式检查和 Benchmark。Sink 签名校验默认追踪 `__wrapped__`，对实际可接受 Event 但装饰器元数据签名不一致的同步适配函数可能误拒绝，列为低优先级非阻塞事项，不扩大本阶段修复范围。
+
+性能：前一候选相对 `d0d0098` 的主要 Off 工作负载耗时变化为 −0.05% 至 +0.66%，事件数量一致，Python 分配峰值及 GC 后驻存无明显退化；部分 Stream 启用配置有小幅开销上升。接受已有证据与最终修复范围，不将前一候选的测量视为最终提交实测，不单独开启性能优化阶段。
+
+资料：[Phase 4.3.1 需求](requirements/PHASE4.3.1.md) · [实现及 R1–R5 修复报告](reports/REPORT-PHASE4.3.1.md) · DEC-025。
+
+### Phase 4.4 — State & Recovery
+
+合并原先拟分别讨论的 Recoverable State / Checkpoint 与 State Recording / Recovery。目标：定义最小可恢复状态、统一 Commit Point、运行中一致记录与跨进程恢复。先实验，后决定正式方案。
+
+#### Phase 4.4.0 — Recovery Prototype & Benchmark
+
+状态：**需求已确认，待实现（独立实验分支）**。从包含本需求的最新 `core` 创建 `core-recovery-prototype`，实现共享真实 Runtime 与相同恢复边界的 Full Snapshot、State Operation、Hybrid，验证恢复正确性、Off 开销、写入及恢复成本。提交原始测量与报告并 push 实验分支，不直接修改或合并 core；由负责人审查后决定正式方案和合并范围。详见 [原型需求](requirements/PHASE4.4.0.md) · DEC-026。
+
+正式 Phase 4.4 的生产接口、记录方式与可靠性策略在原型验收后确认，不把三套实验模式都默认为正式功能。
+
+### Phase 4.5 — Replay & Fork（规划中）
+
+在统一 Commit Point 上完善历史状态重建和独立 Invocation 派生。原型阶段先验证最小可行性；本阶段再确认正式 API、身份及版本等细节。不由 Core 管理历史或跨 Invocation 关系。
+
+### Phase 4.6 — Lifecycle & Stabilization（规划中）
+
+验证 Checkpoint/Restore 与外部 Load/Unload 组合、跨进程执行、内存释放、故障及性能。是否需要独立 Load/Unload API 视组合能力决定，不提前引入管理层。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -88,10 +167,6 @@ Core 定义执行/恢复语义，外部提供持久存储和历史管理。不�
 
 ## 8. 下一步
 
-1. 获取 Coding Agent 的最新修复提交与报告，按两份 Review 验证 Phase 3.1 剩余问题及新设计语义约束。
-2. 负责人确认验收后，更新 Phase 3.1 状态与基线；如 R1 等待对齐语义正式确认，同步 DESIGN、必要 DECISIONS 及活动需求。
-3. 在已验收的可恢复执行模型上继续 Phase 3 后续交互设计。
-
-Benchmark 历史目录整理为独立后续文档维护任务，本次不迁移或重跑历史脚本/结果。
+Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。下一步仅启动 [Phase 4.4.0 原型与对照测试](requirements/PHASE4.4.0.md)，在独立分支完成并交审查；不直接开始生产 Recovery 或 Phase 5。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

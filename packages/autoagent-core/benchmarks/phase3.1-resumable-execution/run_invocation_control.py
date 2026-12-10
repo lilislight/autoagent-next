@@ -7,6 +7,7 @@ import json
 import random
 import statistics
 import tracemalloc
+import weakref
 from collections.abc import Awaitable, Callable
 from itertools import pairwise
 from pathlib import Path
@@ -14,6 +15,7 @@ from time import perf_counter
 from typing import Any
 
 from autoagent.core import (
+    AggregationContext,
     Edge,
     InputMappingContext,
     Invocation,
@@ -21,6 +23,7 @@ from autoagent.core import (
     Node,
     Operator,
     OutputBindingContext,
+    RetryPolicy,
     RuntimeAPI,
     Suspension,
     Workflow,
@@ -257,6 +260,79 @@ async def partial_map(bytes_to_hold: int) -> dict[str, int]:
     }
 
 
+async def retry_retention(bytes_to_hold: int) -> dict[str, Any]:
+    committed, release = asyncio.Event(), asyncio.Event()
+    references = []
+    attempts = 0
+
+    def mapped(ctx: InputMappingContext) -> list[dict[str, str]]:
+        return [{"payload": "x" * bytes_to_hold}]
+
+    def work(value: dict[str, str]) -> dict[str, str]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ValueError("retry")
+        return {"payload": "y" * bytes_to_hold}
+
+    def aggregate(ctx: AggregationContext) -> int:
+        references.extend(weakref.ref(item) for item in (*ctx.inputs, *ctx.outputs))
+        return 1
+
+    def publish(ctx: OutputBindingContext) -> None:
+        committed.set()
+
+    async def peer(value: int) -> int:
+        await release.wait()
+        return value
+
+    workflow = Workflow(
+        "retry-retention",
+        (
+            Node("start", Operator("echo", identity)),
+            Node(
+                "map",
+                Operator("work", work),
+                map=Map(1, aggregate),
+                input_mapping=mapped,
+                output_binding=publish,
+                retry=RetryPolicy(2, backoff_seconds=0.01),
+            ),
+            Node("peer", Operator("peer", peer)),
+        ),
+        (Edge("map", "start", "map"), Edge("peer", "start", "peer")),
+    )
+    invocation = Invocation(workflow, input=7)
+    gc.collect()
+    tracemalloc.start()
+    try:
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            drive = tasks.create_task(invocation.run())
+            try:
+                await committed.wait()
+                assert invocation.result.outputs == {"map": 1} and not drive.done()
+                gc.collect()
+                during_drive, peak = tracemalloc.get_traced_memory()
+                during_references = [ref() is not None for ref in references]
+            finally:
+                release.set()
+        assert attempts == 2 and drive.result().outputs == {"map": 1, "peer": 7}
+        gc.collect()
+        after_drive, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return {
+        "payload_bytes_each": bytes_to_hold,
+        "after_map_while_peer_waits_bytes": during_drive,
+        "map_input_and_output_alive_while_peer_waits": during_references,
+        "after_drive_bytes": after_drive,
+        "map_input_and_output_alive_after_drive": [
+            ref() is not None for ref in references
+        ],
+        "peak_bytes": peak,
+    }
+
+
 async def measure(run: Callable[[], Awaitable[None]], repeats: int) -> dict[str, Any]:
     await run()
     samples = []
@@ -327,6 +403,7 @@ async def main() -> None:
     payload_size = 1_000_000 if args.quick else 100_000_000
     data["partial_output"] = await partial_output(payload_size)
     data["partial_map"] = await partial_map(payload_size)
+    data["retry_retention"] = await retry_retention(payload_size)
     args.output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 

@@ -9,6 +9,8 @@ from ..errors import ContractError
 
 def call_hook(hook: Callable[..., Any], *args: Any) -> Any:
     result = hook(*args)
+    if result is None:
+        return None
     if (
         inspect.isawaitable(result)
         or inspect.isasyncgen(result)

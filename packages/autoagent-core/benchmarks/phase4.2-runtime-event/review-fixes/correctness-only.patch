@@ -1,0 +1,166 @@
+diff --git a/autoagent/core/_event_recording.py b/autoagent/core/_event_recording.py
+index 732b5f1..2870152 100644
+--- a/autoagent/core/_event_recording.py
++++ b/autoagent/core/_event_recording.py
+@@ -4,0 +5 @@ from __future__ import annotations
++import asyncio
+@@ -46,0 +48,25 @@ def event_error(error: ErrorInfo) -> ErrorInfo:
++def exception_message(error: BaseException) -> str:
++    """Read a stored message without running exception or argument formatters."""
++    args = BaseException.args.__get__(error)
++    if type(args) is tuple:
++        for arg in args:
++            if type(arg) is str:
++                return arg
++    return ""
++
++
++def event_exception(
++    error: BaseException, key: OccurrenceKey | None = None, index: int | None = None
++) -> ErrorInfo:
++    return ErrorInfo(
++        type.__getattribute__(type(error), "__name__"),
++        exception_message(error),
++        None if key is None else key[0],
++        "runtime",
++        index,
++        scope=None
++        if key is None
++        else tuple((frame.loop_region_id, frame.iteration) for frame in key[1]),
++    )
++
++
+@@ -48,0 +75 @@ class EventRecorder:
++        "cancel_reason",
+@@ -70,0 +98 @@ class EventRecorder:
++        self.cancel_reason: str | None = None
+@@ -114,2 +142,2 @@ class EventRecorder:
+-                    type(exc).__name__,
+-                    str(exc),
++                    type.__getattribute__(type(exc), "__name__"),
++                    exception_message(exc),
+@@ -153,0 +182,7 @@ class EventRecorder:
++    def begin_cancelling_nodes(self, reason: str) -> None:
++        self.cancel_reason = reason
++        for trace in tuple(self.nodes.values()):
++            trace.progress = None
++            if trace.active_slots == 0:
++                self.end_node(trace.key, "NodeCancelled", {"reason": reason})
++
+@@ -161,0 +197 @@ class NodeTrace:
++    active_slots: int = 0
+@@ -163 +199 @@ class NodeTrace:
+-    progress: dict[int, tuple[int, int | None]] | None = None
++    progress: dict[int, tuple[int, int | float | None]] | None = None
+@@ -170 +206 @@ class NodeTrace:
+-        self, unit: int, segment: int, ready_ns: int | None = None
++        self, unit: int, segment: int, ready: int | float | None = None  # noqa: PYI041
+@@ -174 +210 @@ class NodeTrace:
+-        self.progress[unit] = segment, ready_ns
++        self.progress[unit] = segment, ready
+@@ -176,0 +213 @@ class NodeTrace:
++        started = monotonic_ns()
+@@ -178,0 +216 @@ class NodeTrace:
++        self.recorder.charge(started, self)
+@@ -180 +218 @@ class NodeTrace:
+-    def take_progress(self, unit: int) -> tuple[int, int | None]:
++    def take_progress(self, unit: int) -> tuple[int, int | float | None]:
+@@ -184,0 +223,8 @@ class NodeTrace:
++    def close_slot(self) -> None:
++        self.active_slots -= 1
++        if (
++            self.active_slots == 0
++            and (reason := self.recorder.cancel_reason) is not None
++        ):
++            self.recorder.end_node(self.key, "NodeCancelled", {"reason": reason})
++
+@@ -235 +281 @@ class CallTrace:
+-    ready_ns: int | None
++    ready: int | float | None  # Nanoseconds, or a scheduled retry's loop-time deadline.
+@@ -255,5 +301,8 @@ class CallTrace:
+-        timing = (
+-            None
+-            if self.ready_ns is None or self.ready_ns > now
+-            else RuntimeEventTiming(queue_ns=now - self.ready_ns)
+-        )
++        queue_ns = None
++        if type(self.ready) is float:
++            wait = asyncio.get_running_loop().time() - self.ready
++            if wait >= 0:
++                queue_ns = round(wait * 1_000_000_000)
++        elif self.ready is not None and self.ready <= now:
++            queue_ns = now - self.ready
++        timing = RuntimeEventTiming(queue_ns=queue_ns) if queue_ns is not None else None
+diff --git a/autoagent/core/runtime/runtime.py b/autoagent/core/runtime/runtime.py
+index f95d496..88048dd 100644
+--- a/autoagent/core/runtime/runtime.py
++++ b/autoagent/core/runtime/runtime.py
+@@ -22,0 +23 @@ from .._event_recording import (
++    event_exception,
+@@ -471,3 +472 @@ def _publish_boundary(
+-            payload["terminal_error"] = ErrorInfo(
+-                type(error).__name__, str(error), phase="runtime"
+-            )
++            payload["terminal_error"] = event_exception(error)
+@@ -501,0 +501,7 @@ async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
++        if (events := state.events) is not None:
++            reason = (
++                "invocation_cancelled"
++                if state.observation.status == "cancelling"
++                else "invocation_abandoned"
++            )
++            events.begin_cancelling_nodes(reason)
+@@ -638,0 +645 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
++        events.charge(trace.units_ready_ns, trace)
+@@ -681,0 +689,2 @@ async def _run_slot(
++    if trace is not None:
++        trace.active_slots += 1
+@@ -694,0 +704 @@ async def _run_slot(
++                bookkeeping = monotonic_ns()
+@@ -701,0 +712 @@ async def _run_slot(
++                events.charge(bookkeeping, trace)
+@@ -745,0 +757 @@ async def _run_slot(
++                deadline = None
+@@ -748,0 +761 @@ async def _run_slot(
++                    deadline = asyncio.get_running_loop().time() + delay
+@@ -752 +765 @@ async def _run_slot(
+-                            asyncio.get_running_loop().time() + delay,
++                            deadline,
+@@ -761,0 +775 @@ async def _run_slot(
++                    bookkeeping = monotonic_ns()
+@@ -766 +780,4 @@ async def _run_slot(
+-                    trace.save_progress(index, 1, monotonic_ns() + backoff)
++                    trace.save_progress(
++                        index, 1, bookkeeping if deadline is None else float(deadline)
++                    )
++                    events.charge(bookkeeping, trace)
+@@ -782,11 +799 @@ async def _run_slot(
+-                        error=ErrorInfo(
+-                            type(exc).__name__,
+-                            str(exc),
+-                            key[0],
+-                            "runtime",
+-                            index,
+-                            scope=tuple(
+-                                (frame.loop_region_id, frame.iteration)
+-                                for frame in key[1]
+-                            ),
+-                        ),
++                        error=event_exception(exc, key, index),
+@@ -846,0 +854,2 @@ async def _run_slot(
++        if trace is not None:
++            trace.close_slot()
+diff --git a/autoagent/core/runtime/state.py b/autoagent/core/runtime/state.py
+index d86aad8..86edb7c 100644
+--- a/autoagent/core/runtime/state.py
++++ b/autoagent/core/runtime/state.py
+@@ -230 +229,0 @@ class RuntimeState:
+-        events = self.events
+@@ -234,7 +232,0 @@ class RuntimeState:
+-            if events is not None:
+-                reason = (
+-                    "invocation_cancelled"
+-                    if self.observation.status == "cancelling"
+-                    else "invocation_abandoned"
+-                )
+-                events.end_node(key, "NodeCancelled", {"reason": reason})

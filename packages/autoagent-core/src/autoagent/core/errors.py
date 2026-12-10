@@ -43,6 +43,8 @@ class UnitTimeoutError(AutoAgentError, TimeoutError):
 
 @dataclass(frozen=True, slots=True)
 class ErrorInfo:
+    """A confirmed error, with both source Node and Edge IDs for Condition failures."""
+
     type: str
     message: str
     node_id: str | None = None
@@ -50,3 +52,4 @@ class ErrorInfo:
     unit_index: int | None = None
     code: str | None = None
     scope: tuple[tuple[str, int], ...] | None = None
+    edge_id: str | None = None

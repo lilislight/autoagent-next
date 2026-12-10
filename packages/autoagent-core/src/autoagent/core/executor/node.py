@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from time import monotonic_ns
 from types import MappingProxyType
 from typing import Any
 
+from .._event_recording import NodeTrace
 from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
+from ..events import _NO_DATA
 from ..values import _FrozenList
 from ..workflow import AggregationContext, InputMappingContext
 from .hooks import call_hook
@@ -16,39 +19,67 @@ from .unit import ExecutionFailure
 
 
 def prepare_input(
-    node: NodeIR, context: Mapping[str, Any], incoming: dict[str, Any], input_value: Any
+    node: NodeIR,
+    context: Mapping[str, Any],
+    incoming: dict[str, Any],
+    input_value: Any,
+    trace: NodeTrace | None = None,
 ) -> Any:
     """Return an owned input that can outlive incoming activation references."""
     contract = node.contract.input
 
-    try:
-        mapping = node.definition.input_mapping
-        if mapping is not None:
+    mapping = node.definition.input_mapping
+    duration = None
+    if mapping is not None:
+        ctx = InputMappingContext(
+            context,
+            MappingProxyType(incoming),
+            None if input_value is UNSET else input_value,
+        )
+        started = monotonic_ns() if trace is not None else None
+        try:
             value = call_hook(
                 mapping,
-                InputMappingContext(
-                    context,
-                    MappingProxyType(incoming),
-                    None if input_value is UNSET else input_value,
-                ),
+                ctx,
             )
-        elif incoming:
-            value = next(iter(incoming.values()))
-        else:
-            value = input_value
-    except Exception as exc:
-        raise ExecutionFailure("input_mapping", exc) from exc
+        except Exception as exc:
+            failure = ExecutionFailure("input_mapping", exc)
+            if trace is not None:
+                trace.hook(
+                    "InputMapped",
+                    monotonic_ns() - started,
+                    error=failure.info(trace.key),
+                )
+            raise failure from exc
+        if trace is not None:
+            duration = monotonic_ns() - started
+    elif incoming:
+        value = next(iter(incoming.values()))
+    else:
+        # Unmapped entry inputs have already been validated.
+        return input_value
 
-    # Entry inputs were already validated at submission if they are not mapped.
-    if mapping is None and not incoming:
-        return value
-
+    data = _NO_DATA
+    capture_started = None
     try:
         if node.definition.map is None:
-            return contract.capture_hook_value(value)
-        return prepare_map(contract, value)
+            prepared = contract.capture_hook_value(value)
+        else:
+            prepared = prepare_map(contract, value)
     except ContractError as exc:
         raise ExecutionFailure("input_contract", exc) from exc
+    else:
+        if duration is not None and trace.full:
+            capture_started = monotonic_ns()
+            data = (
+                prepared
+                if node.definition.map is None
+                else _FrozenList(prepared, typed=True)
+            )
+        return prepared
+    finally:
+        if duration is not None:
+            trace.hook("InputMapped", duration, data=data, started=capture_started)
 
 
 def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
@@ -58,20 +89,37 @@ def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
 
 
 def finish_map(
-    node: NodeIR, prepared: list[Any], outputs: list[Any], context: Mapping[str, Any]
+    node: NodeIR,
+    prepared: list[Any],
+    outputs: list[Any],
+    context: Mapping[str, Any],
+    trace: NodeTrace | None = None,
 ) -> Any:
     aggregate = node.definition.map.aggregate
     if aggregate is None:
         return _FrozenList(outputs, typed=True)
+    ctx = AggregationContext(context, tuple(prepared), tuple(outputs))
+    started = monotonic_ns() if trace is not None else None
     try:
-        result = call_hook(
-            aggregate,
-            AggregationContext(context, tuple(prepared), tuple(outputs)),
-        )
+        result = call_hook(aggregate, ctx)
     except Exception as exc:
-        raise ExecutionFailure("aggregation", exc) from exc
-    del prepared, outputs
+        failure = ExecutionFailure("aggregation", exc)
+        if trace is not None:
+            trace.hook(
+                "Aggregated", monotonic_ns() - started, error=failure.info(trace.key)
+            )
+        raise failure from exc
+    duration = monotonic_ns() - started if trace is not None else None
+    del ctx, prepared, outputs
+    data = _NO_DATA
     try:
-        return node.output_contract.capture_hook_value(result)
+        output = node.output_contract.capture_hook_value(result)
     except ContractError as exc:
         raise ExecutionFailure("output_contract", exc) from exc
+    else:
+        if trace is not None and trace.full:
+            data = output
+        return output
+    finally:
+        if trace is not None:
+            trace.hook("Aggregated", duration, data=data)

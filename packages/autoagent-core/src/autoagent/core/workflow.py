@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from .operator import Operator
+from .user_events import UserEvents
 
 InvocationContext = Mapping[str, Any]
 FailurePolicy = Literal["fail_fast", "continue_running_node", "continue_running_branch"]
@@ -125,6 +126,7 @@ class Node:
     stream: Stream | None = None
     retry: RetryPolicy | None = None
     timeout: TimeoutPolicy | None = None
+    user_events: UserEvents | None = None
 
 
 @dataclass(frozen=True, slots=True)

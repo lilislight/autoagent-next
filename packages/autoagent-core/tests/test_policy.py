@@ -1,6 +1,7 @@
 """Validation and execution guarantees for workflow policies."""
 
 import asyncio
+from collections.abc import Iterator
 
 import pytest
 
@@ -10,10 +11,13 @@ from autoagent.core import (
     Node,
     Operator,
     RetryPolicy,
+    Stream,
+    StreamContext,
     TimeoutPolicy,
     UnitTimeoutError,
     Workflow,
 )
+from autoagent.core.executor import unit
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.0])
@@ -160,3 +164,76 @@ async def test_map_timeout_applies_to_each_unit() -> None:
     assert result.state.status == "completed", result.errors
     assert result.outputs["map"] == [0, 2, 4, 6, 8, 10, 12]
     assert clock() - started > timeout
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["handler", "stream"])
+@pytest.mark.parametrize("retry_on", [ValueError, UnitTimeoutError])
+async def test_blocking_business_failure_is_classified_by_elapsed_budget(
+    streaming: bool, retry_on: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event_loop = asyncio.get_running_loop()
+    clock = event_loop.time
+    offset = 0.0
+    calls = []
+
+    def work(value: int) -> int:
+        nonlocal offset
+        calls.append(value)
+        if len(calls) == 1:
+            offset += 20
+            raise ValueError("after the deadline")
+        return value
+
+    def chunks(value: int) -> Iterator[int]:
+        yield value
+        work(value)
+
+    class Last:
+        def initial(self, ctx: StreamContext) -> int:
+            return 0
+
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            return chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            return state
+
+    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    node = Node(
+        "work",
+        Operator("work", chunks if streaming else work),
+        stream=Stream(Last()) if streaming else None,
+        timeout=TimeoutPolicy(10),
+        retry=RetryPolicy(2, retry_on=(retry_on,)),
+    )
+    result = await Invocation(Workflow("late-error", (node,), ()), input=7).run()
+    if retry_on is UnitTimeoutError:
+        assert result.outputs == {"work": 7} and result.errors == ()
+        assert calls == [7, 7]
+    else:
+        assert result.state.status == "failed" and calls == [7]
+        assert [(err.phase, err.type) for err in result.errors] == [
+            ("timeout", "UnitTimeoutError")
+        ]
+
+
+async def test_kernel_timeout_error_propagates_even_during_timeout_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_kernel(*args):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError as exc:
+            raise TimeoutError("kernel defect") from exc
+
+    def identity(value: int) -> int:
+        return value
+
+    monkeypatch.setattr(unit, "_invoke", broken_kernel)
+    node = Node("work", Operator("work", identity), timeout=TimeoutPolicy(0.02))
+    invocation = Invocation(Workflow("kernel-error", (node,), ()), input=1)
+    async with asyncio.timeout(2):
+        with pytest.raises(TimeoutError, match="kernel defect"):
+            await invocation.run()
+    assert invocation.result.state.status == "failed"
+    assert invocation.result.errors == ()
