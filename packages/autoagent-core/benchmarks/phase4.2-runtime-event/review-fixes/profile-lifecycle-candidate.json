@@ -1,0 +1,621 @@
+{
+  "revision": "06bff2e801f9354625591547b25406a82e899bee",
+  "source": "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/src/autoagent/core/__init__.py",
+  "script_sha256": "c84a48037a329f4a2577e8176abb65976219f8137f3a68e69ee193c962be9d02",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "repeats": 5,
+  "iterations": 50,
+  "samples": [
+    {
+      "Aggregated": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 205345,
+        "sink_body_ns": 16380
+      },
+      "EdgeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 120576,
+        "sink_body_ns": 12727
+      },
+      "InputMapped": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 300481,
+        "sink_body_ns": 13187
+      },
+      "InvocationCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 386120,
+        "sink_body_ns": 16478
+      },
+      "InvocationCompleted": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 355371,
+        "sink_body_ns": 15303
+      },
+      "InvocationCreated": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1255015,
+        "sink_body_ns": 74626
+      },
+      "InvocationFailed": {
+        "count": 100,
+        "capture_emit_minus_sink_ns": 753090,
+        "sink_body_ns": 28882
+      },
+      "InvocationPaused": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 101925,
+        "sink_body_ns": 12484
+      },
+      "InvocationResumed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 111289,
+        "sink_body_ns": 11888
+      },
+      "InvocationStarted": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 463674,
+        "sink_body_ns": 54894
+      },
+      "InvocationSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 123998,
+        "sink_body_ns": 16176
+      },
+      "NodeCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 207381,
+        "sink_body_ns": 12428
+      },
+      "NodeCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 969773,
+        "sink_body_ns": 67342
+      },
+      "NodeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 212387,
+        "sink_body_ns": 23537
+      },
+      "NodeStarted": {
+        "count": 350,
+        "capture_emit_minus_sink_ns": 1954391,
+        "sink_body_ns": 119897
+      },
+      "OperatorCallCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 320964,
+        "sink_body_ns": 32630
+      },
+      "OperatorCallCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 949959,
+        "sink_body_ns": 58048
+      },
+      "OperatorCallFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 381621,
+        "sink_body_ns": 22793
+      },
+      "OperatorCallStarted": {
+        "count": 400,
+        "capture_emit_minus_sink_ns": 1800769,
+        "sink_body_ns": 136355
+      },
+      "OperatorCallSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 343229,
+        "sink_body_ns": 18916
+      },
+      "OutputBound": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 313075,
+        "sink_body_ns": 22105
+      },
+      "RoutingResolved": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1071741,
+        "sink_body_ns": 63197
+      },
+      "SchedulerFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 139952,
+        "sink_body_ns": 12621
+      },
+      "SuspensionResponded": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 251349,
+        "sink_body_ns": 13488
+      }
+    },
+    {
+      "Aggregated": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 213285,
+        "sink_body_ns": 16417
+      },
+      "EdgeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 116984,
+        "sink_body_ns": 12549
+      },
+      "InputMapped": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 292464,
+        "sink_body_ns": 13242
+      },
+      "InvocationCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 328020,
+        "sink_body_ns": 15909
+      },
+      "InvocationCompleted": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 354095,
+        "sink_body_ns": 15430
+      },
+      "InvocationCreated": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1260757,
+        "sink_body_ns": 74272
+      },
+      "InvocationFailed": {
+        "count": 100,
+        "capture_emit_minus_sink_ns": 594762,
+        "sink_body_ns": 27009
+      },
+      "InvocationPaused": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 93764,
+        "sink_body_ns": 14232
+      },
+      "InvocationResumed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 114609,
+        "sink_body_ns": 10891
+      },
+      "InvocationStarted": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 461650,
+        "sink_body_ns": 53345
+      },
+      "InvocationSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 120662,
+        "sink_body_ns": 15363
+      },
+      "NodeCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 217860,
+        "sink_body_ns": 23368
+      },
+      "NodeCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 983857,
+        "sink_body_ns": 67056
+      },
+      "NodeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 207321,
+        "sink_body_ns": 14915
+      },
+      "NodeStarted": {
+        "count": 350,
+        "capture_emit_minus_sink_ns": 1737255,
+        "sink_body_ns": 107287
+      },
+      "OperatorCallCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 317396,
+        "sink_body_ns": 18290
+      },
+      "OperatorCallCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 866533,
+        "sink_body_ns": 59982
+      },
+      "OperatorCallFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 314348,
+        "sink_body_ns": 13270
+      },
+      "OperatorCallStarted": {
+        "count": 400,
+        "capture_emit_minus_sink_ns": 1732069,
+        "sink_body_ns": 119969
+      },
+      "OperatorCallSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 268138,
+        "sink_body_ns": 15530
+      },
+      "OutputBound": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 324833,
+        "sink_body_ns": 22210
+      },
+      "RoutingResolved": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1037749,
+        "sink_body_ns": 63079
+      },
+      "SchedulerFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 119868,
+        "sink_body_ns": 11916
+      },
+      "SuspensionResponded": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 242873,
+        "sink_body_ns": 13100
+      }
+    },
+    {
+      "Aggregated": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 212580,
+        "sink_body_ns": 15946
+      },
+      "EdgeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 131471,
+        "sink_body_ns": 12841
+      },
+      "InputMapped": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 291582,
+        "sink_body_ns": 12983
+      },
+      "InvocationCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 324702,
+        "sink_body_ns": 15766
+      },
+      "InvocationCompleted": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 347337,
+        "sink_body_ns": 14921
+      },
+      "InvocationCreated": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1223044,
+        "sink_body_ns": 72290
+      },
+      "InvocationFailed": {
+        "count": 100,
+        "capture_emit_minus_sink_ns": 639573,
+        "sink_body_ns": 27523
+      },
+      "InvocationPaused": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 101960,
+        "sink_body_ns": 11638
+      },
+      "InvocationResumed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 100992,
+        "sink_body_ns": 11767
+      },
+      "InvocationStarted": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 462133,
+        "sink_body_ns": 61496
+      },
+      "InvocationSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 120297,
+        "sink_body_ns": 14990
+      },
+      "NodeCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 210262,
+        "sink_body_ns": 11706
+      },
+      "NodeCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 982149,
+        "sink_body_ns": 66038
+      },
+      "NodeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 204975,
+        "sink_body_ns": 14243
+      },
+      "NodeStarted": {
+        "count": 350,
+        "capture_emit_minus_sink_ns": 1776784,
+        "sink_body_ns": 97118
+      },
+      "OperatorCallCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 350585,
+        "sink_body_ns": 19672
+      },
+      "OperatorCallCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 818609,
+        "sink_body_ns": 58099
+      },
+      "OperatorCallFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 283618,
+        "sink_body_ns": 13485
+      },
+      "OperatorCallStarted": {
+        "count": 400,
+        "capture_emit_minus_sink_ns": 1733142,
+        "sink_body_ns": 119710
+      },
+      "OperatorCallSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 274397,
+        "sink_body_ns": 14603
+      },
+      "OutputBound": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 314887,
+        "sink_body_ns": 22189
+      },
+      "RoutingResolved": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1000817,
+        "sink_body_ns": 71940
+      },
+      "SchedulerFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 125764,
+        "sink_body_ns": 12677
+      },
+      "SuspensionResponded": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 240760,
+        "sink_body_ns": 13267
+      }
+    },
+    {
+      "Aggregated": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 202056,
+        "sink_body_ns": 16713
+      },
+      "EdgeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 120880,
+        "sink_body_ns": 13277
+      },
+      "InputMapped": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 292944,
+        "sink_body_ns": 13070
+      },
+      "InvocationCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 329462,
+        "sink_body_ns": 15864
+      },
+      "InvocationCompleted": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 360643,
+        "sink_body_ns": 16369
+      },
+      "InvocationCreated": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1231492,
+        "sink_body_ns": 73244
+      },
+      "InvocationFailed": {
+        "count": 100,
+        "capture_emit_minus_sink_ns": 615274,
+        "sink_body_ns": 27060
+      },
+      "InvocationPaused": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 94884,
+        "sink_body_ns": 12186
+      },
+      "InvocationResumed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 103390,
+        "sink_body_ns": 11636
+      },
+      "InvocationStarted": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 454692,
+        "sink_body_ns": 65531
+      },
+      "InvocationSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 122132,
+        "sink_body_ns": 15453
+      },
+      "NodeCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 228950,
+        "sink_body_ns": 12477
+      },
+      "NodeCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 982911,
+        "sink_body_ns": 67297
+      },
+      "NodeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 207507,
+        "sink_body_ns": 15029
+      },
+      "NodeStarted": {
+        "count": 350,
+        "capture_emit_minus_sink_ns": 1790039,
+        "sink_body_ns": 101078
+      },
+      "OperatorCallCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 319155,
+        "sink_body_ns": 19111
+      },
+      "OperatorCallCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 828351,
+        "sink_body_ns": 59866
+      },
+      "OperatorCallFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 282768,
+        "sink_body_ns": 13206
+      },
+      "OperatorCallStarted": {
+        "count": 400,
+        "capture_emit_minus_sink_ns": 1825675,
+        "sink_body_ns": 122568
+      },
+      "OperatorCallSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 280602,
+        "sink_body_ns": 15147
+      },
+      "OutputBound": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 323713,
+        "sink_body_ns": 22344
+      },
+      "RoutingResolved": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 996719,
+        "sink_body_ns": 71366
+      },
+      "SchedulerFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 117534,
+        "sink_body_ns": 12422
+      },
+      "SuspensionResponded": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 265666,
+        "sink_body_ns": 13736
+      }
+    },
+    {
+      "Aggregated": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 201420,
+        "sink_body_ns": 16135
+      },
+      "EdgeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 127000,
+        "sink_body_ns": 12993
+      },
+      "InputMapped": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 294550,
+        "sink_body_ns": 13123
+      },
+      "InvocationCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 329634,
+        "sink_body_ns": 15493
+      },
+      "InvocationCompleted": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 357146,
+        "sink_body_ns": 15653
+      },
+      "InvocationCreated": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1257282,
+        "sink_body_ns": 72779
+      },
+      "InvocationFailed": {
+        "count": 100,
+        "capture_emit_minus_sink_ns": 608246,
+        "sink_body_ns": 27456
+      },
+      "InvocationPaused": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 94266,
+        "sink_body_ns": 14035
+      },
+      "InvocationResumed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 102892,
+        "sink_body_ns": 11720
+      },
+      "InvocationStarted": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 452728,
+        "sink_body_ns": 55876
+      },
+      "InvocationSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 123101,
+        "sink_body_ns": 15535
+      },
+      "NodeCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 211237,
+        "sink_body_ns": 12130
+      },
+      "NodeCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 1013179,
+        "sink_body_ns": 67647
+      },
+      "NodeFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 241079,
+        "sink_body_ns": 15183
+      },
+      "NodeStarted": {
+        "count": 350,
+        "capture_emit_minus_sink_ns": 1778910,
+        "sink_body_ns": 107773
+      },
+      "OperatorCallCancelled": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 388044,
+        "sink_body_ns": 18713
+      },
+      "OperatorCallCompleted": {
+        "count": 250,
+        "capture_emit_minus_sink_ns": 821161,
+        "sink_body_ns": 57581
+      },
+      "OperatorCallFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 292914,
+        "sink_body_ns": 23686
+      },
+      "OperatorCallStarted": {
+        "count": 400,
+        "capture_emit_minus_sink_ns": 1790476,
+        "sink_body_ns": 121897
+      },
+      "OperatorCallSuspended": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 273775,
+        "sink_body_ns": 15199
+      },
+      "OutputBound": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 329311,
+        "sink_body_ns": 22571
+      },
+      "RoutingResolved": {
+        "count": 200,
+        "capture_emit_minus_sink_ns": 1039865,
+        "sink_body_ns": 76867
+      },
+      "SchedulerFailed": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 120314,
+        "sink_body_ns": 13213
+      },
+      "SuspensionResponded": {
+        "count": 50,
+        "capture_emit_minus_sink_ns": 265610,
+        "sink_body_ns": 13738
+      }
+    }
+  ]
+}

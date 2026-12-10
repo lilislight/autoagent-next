@@ -4,11 +4,16 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-本次归档以远程 `core` 提交 `0cee21b3eed3ec9486a7b801ea1506b5f1f5f120` 为可见基线，源码的 Phase 3.1 实现基线为 `a9591bf098008b38d8131f0909581364de863769`。Phase 1、2 已验收；Phase 3.1 的整体设计已确定，实施后的审查尚未关闭。当前实现不等于目标契约。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。 Recovery 的基本语义已确认，记录方案与细节先通过独立分支原型验证；尚未实现生产 Recovery。本文描述已确认目标契约而非实现细节。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
 - [Phase 3.1 需求](requirements/PHASE3.1.md)、[综合审查](reviews/PHASE3.1-REVIEW.md)、[语义保护补充审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
+- [Phase 3.2 需求](requirements/PHASE3.2.md)：Invocation Interaction，补充 Respond 与 Watch，扩展 Run 准入。
+- [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
+- [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink；[Phase 4.2.1](requirements/PHASE4.2.1.md) 修复及性能优化、[最终报告](reports/REPORT-PHASE4.2.1.md)。
+- [Phase 4.3 需求](requirements/PHASE4.3.md)：Node 分阶段 User Event Mapper；[Phase 4.3.1](requirements/PHASE4.3.1.md)：统一 EventSink、类型化配置及修复。
+- [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md)：统一 Commit Point、最小可恢复状态及三种记录方式的真实 Core 对照实验。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -22,6 +27,7 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 - Core 定义执行语义，不管理 Workflow/Invocation 集合、注册表、版本选取、Worker、线程池调度、部署和远程路由。
 - Host 或其他外部层管理 Invocation 对象的创建与保留、传输、持久化、历史、应用权限及业务编排。
 - Core 不依赖数据库、网络协议、HTTP 服务、LLM Provider、Agent SDK、UI、Session/Conversation 或应用基础设施。
+- Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、Signal、Mailbox、Timer、Select 及跨 Invocation 关系和生命周期协调由外部组合实现。普通 Operator 可直接调用通过普通 Python 方法、对象或闭包提供的外部依赖；不向 RuntimeAPI 增加外部服务接口、注册表或依赖容器，不将服务对象作为可恢复业务数据。Signal/Mailbox 等可在未来 Web Prototype 验证，不规定外部系统架构。
 - 本地与未来远程执行遵循同一业务语义。优先独立 Invocation 及跨 Worker 的 Workflow 调用，再考虑节点级分布式执行；当前不提供这些基础设施。
 - 设计语义优先于内部方便性。不可因性能、静态分析或当前无用例擅自禁止原本合法的组合；仍应执行已约定的契约和所有权检查。
 
@@ -100,7 +106,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 
 使用调用者的 asyncio event loop。同步 Handler 直接调用，异步 Handler 正常 await；同步/异步 Stream 采用对应迭代方式。Core 不强制后台线程、不默认将同步代码转线程池。同步代码可能阻塞所在 event loop，取消/超时是协作式的。
 
-保持统一执行语义和路径；不为普通执行引入不必要的任务、对象、序列化或未使用策略成本。Node 的完成以 Runtime 实际提交结果为准，不是 Handler 单纯返回。
+保持统一执行语义和路径；不为普通执行引入不必要的任务、对象、序列化或未使用策略成本。Node 的完成以 Runtime 确认最终业务输出并成功提交 OutputBinding（如有）为准，不是 Handler 单纯返回，也不依赖后续 Edge Condition 或调度结算成功。Node 完成与路由结算是不同的逻辑事实，可在同一同步执行路径中连续处理，不要求独立 Task、公开中间状态或额外调度边界。
 
 ### 6.2 Hooks
 
@@ -112,7 +118,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 | Aggregation | 读取 Context、Map prepared inputs、按输入顺序的 outputs，产生聚合结果 |
 | StreamReducer | initial / add / finish，使用 StreamContext、Attempt 内状态及 chunk |
 
-所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚。路由失败不应激活不完整的后继。已完成工作的正常结算可在 pausing 期间进行。
+所有 Hook 同步执行，不提供在 Hook 内部 Suspend 的新边界。除 OutputBinding 的局部可编辑 Context 外，Hook 读取只读快照。成功 OutputBinding 提交后，后续 Condition 能看到写入；若 Binding 本身失败则丢弃其编辑，若之后 Condition 失败，已提交 Context 不回滚，Source Node 保持 completed；失败属于具体 Edge。各出边独立评估，Condition failure 后的评估与路由结算遵循 FailurePolicy：fail_fast/continue_running_node 停止后续评估及新准入，continue_running_branch 继续评估其他边并结算成功选边及实际失败依赖。仍遵守 Join、Scope、Loop 边界等调度规则，不激活依赖不完整的后继；不要求逐边物理提交。已完成工作的正常结算可在 pausing 期间进行。
 
 ### 6.3 Map
 
@@ -146,11 +152,11 @@ TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocat
 | Retry Backoff | 否 |
 | 外部 Resume Response 校验 | 否 |
 | 普通最终 Output 捕获及校验 | 沿用 Phase 2：否 |
-| Suspension 返回后的 Request / Segment Output 捕获与校验 | **待 R1 对齐** |
+| Suspension 返回后的 Request / Segment Output 捕获与校验 | 否 |
 
-累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。同步超时后抛业务异常的归类按 R7 修复方向验证，不吞掉真实 Core 缺陷或取消。
+累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。在 Handler/Stream 执行阶段，已超过实际执行 deadline 的普通业务异常按 Timeout 归类；Core 产生的 RuntimeAPI 契约违规保持契约失败且不重试，已确定的其他契约错误维持原分类。真实 Core 缺陷和 native cancellation 保留传播语义，不因超时而吞掉。
 
-**待对齐说明：** Phase 3.1 实现时修改需求，将 Suspension 校验计入预算、普通最终校验不计入；开工前反馈及 R1 建议统一在 Handler/Stream 执行结束时结算，两个最终校验均不计时。该建议是当前审查修复方向，不冒充已最终验收的契约。待负责人确认后更新本节与当前需求。外部业务挂起的等待期限不属于 Attempt Timeout，由外部系统决定何时提供合法 Response。
+**验收对齐：** 依据 R1/R3/R7 的修复与 Phase 3.1 最终验收，Handler/Stream 执行结束时结算预算，普通最终 Output 与 Suspension 最终 Request/Segment Output 校验均在预算之外；仍须完成契约校验后才能提交结果或挂起。此规则替代历史 PHASE3.1.md §10 中将 Suspension 校验计入预算的条款。外部业务挂起的等待期限不属于 Attempt Timeout，由外部系统决定何时提供合法 Response。
 
 ## 7. Invocation 与 RuntimeState
 
@@ -175,9 +181,11 @@ Invocation(workflow_or_ir, input=..., context=..., entry=..., invocation_id=...)
     async pause() -> InvocationResult
     async cancel() -> InvocationResult
     async resume(responses) -> InvocationResult
+    respond(responses) -> None
+    watch() -> AsyncIterator[InvocationResult]
 ```
 
-以上为概念形状，具体可选参数/类型以公开定义为准。构造提供 input，run 不再传 input。run 驱动 created 或 paused 到实际稳定边界；resume 专用于挂起响应并驱动。result 是唯一综合只读观测入口，不额外保留旧 status-only 查询。
+以上为概念形状，具体可选参数/类型以公开定义为准。构造提供 input，run 不再传 input。run 驱动 created、paused 或 suspended 到实际稳定边界；resume 原子接受响应并驱动或等待现有 drive；respond 同步接受响应，不启动 drive、不等待结算。result 为综合只读查询，watch 为其变化通知入口，不额外保留旧 status-only 查询。
 
 | 状态 | 含义 |
 | --- | --- |
@@ -185,38 +193,38 @@ Invocation(workflow_or_ir, input=..., context=..., entry=..., invocation_id=...)
 | running | 已接受 drive，不要求此刻已有物理 Handler |
 | pausing | 已接受 Pause，停止新 Segment 准入，活跃工作结算中 |
 | paused | 显式安全暂停，仍有合法待执行/等待工作 |
-| suspended | 自然静止，仍有有效 unresolved Suspension，其他合法可执行工作/内部调度均不能推进 |
+| suspended | 自然挂起形成的稳定停驻边界；进入时无可推进的合法工作但存在有效 unresolved Suspension；停驻期间可接受响应形成待消费 Continuation，不自动启动 drive |
 | cancelling | 已接受 Cancel，未完成工作和资源清理中 |
 | completed | 自然成功终止 |
 | failed | 自然失败或 Core 缺陷关闭执行 |
 | cancelled | 取消实际结算 |
 
-生命周期在准入或实际结算时发布，不依赖任务碰巧何时开始运行。仅构造 async coroutine 不算接受控制。没有 failing、settling 或 ready Invocation 状态。终态不可再次驱动。
+生命周期在准入或实际结算时发布，不依赖任务碰巧何时开始运行。区分进入 suspended 的自然结算条件与停驻后的外部输入更新：即使全部请求已回复，仍保持 suspended，直到显式 drive 或其他合法控制改变状态；待消费工作不等于已接受 drive。仅构造 async coroutine 不算接受控制。没有 failing、settling 或 ready Invocation 状态。终态不可再次驱动。
 
 ### 8.2 严格 Control Matrix
 
-| 当前状态 | run | pause | cancel | resume |
-| --- | --- | --- | --- | --- |
-| created | Accept | Reject | Accept | Reject |
-| running | Reject | Accept | Accept | Accept |
-| pausing | Reject | Reject | Override | Reject |
-| paused | Accept | Reject | Accept | Accept |
-| suspended | Reject | Accept | Accept | Accept |
-| cancelling | Reject | Reject | Reject | Reject |
-| completed / failed / cancelled | Reject | Reject | Reject | Reject |
+| 当前状态 | run | pause | cancel | resume | respond |
+| --- | --- | --- | --- | --- | --- |
+| created | Accept | Reject | Accept | Reject | Reject |
+| running | Reject | Accept | Accept | Accept | Accept |
+| pausing | Reject | Reject | Override | Reject | Accept |
+| paused | Accept | Reject | Accept | Accept | Accept |
+| suspended | Accept | Accept | Accept | Accept | Accept |
+| cancelling | Reject | Reject | Reject | Reject | Reject |
+| completed / failed / cancelled | Reject | Reject | Reject | Reject | Reject |
 
 Accept 仅代表生命周期准入，仍须检查所有权、参数与冲突；Reject 抛可区分的 InvocationControlError，不修改状态或追加业务错误；Override 仅 Cancel 覆盖未完成 Pause。没有隐式 Merge/No-op。不同合法 Resume 批次可共同等待同一 drive 的结果，不是重复 Run。
 
-控制方法等待真实稳定边界结果，而非仅 ACK。拥有执行环境的实际接受/提交顺序决定竞争结果，外部请求发送时刻不决定内部顺序。已确认业务失败不改变 Control Matrix。跨进程请求去重、重试、fencing、传输与结果存储由外部管理。
+run/pause/cancel/resume 等待真实稳定边界结果，而非仅 ACK；respond 仅在整个响应批次已接受后返回 None，不等待后续执行。拥有执行环境的实际接受/提交顺序决定竞争结果，外部请求发送时刻不决定内部顺序。已确认业务失败不改变 Control Matrix。跨进程请求去重、重试、fencing、传输与结果存储由外部管理。
 
 ### 8.3 Pause 与 Cancel
 
 - Pause 的边界为 Segment：停止新 Node、Map Unit、Retry Attempt、ready Continuation 的准入；已执行 Segment 正常完成、失败或挂起，允许必要发布及调度结算。Pause 不因暂停本身取消活跃 Segment，也不等外部 Response 或未来 Backoff deadline。
 - 显式 Pause 优先于自然 Suspend；仍有合法剩余工作时返回 paused（包括全部是挂起）。suspended 可直接 Pause。若无合法工作，则正常 completed/failed，不能制造虚假可恢复状态。
-- paused 后 run 清除暂停；如果只剩外部挂起，返回 suspended。自然 suspended 只能通过有效 resume 推进，不支持空 run。
+- paused 后 run 清除暂停；如果只剩外部挂起，返回 suspended。suspended 后允许显式 run，包括没有已接受 Response 的情况；遵循正常 drive、调度与自然结算，不制造工作、不重复执行、无可推进工作时自然返回 suspended，不额外报错。
 - Cancel 为永久终止，停止准入、取消未完成任务/等待、失效 Suspension、丢弃未消费响应、等待合作式清理。保留已提交结果、已确认错误和既有 Context 效果；被放弃的工作不得再正常发布。
 - 显式 Cancel 与 native asyncio drive cancellation 共享清理语义；前者正常返回 cancelled，后者清理后向 drive caller 传播 CancelledError。未被 Core 接受的控制不保证生效；已接受控制的单纯 waiter 被取消，不撤销该操作或取消别人的 drive。
-- 稳定边界不保留活跃执行栈、Task 或 Timer；必要业务数据和逻辑状态可留存。同步代码无强制抢占保证，也不保证撤销外部副作用。
+- 稳定边界不保留活跃执行栈、执行 Task 或 Timer；必要业务数据和逻辑状态可留存。外部 Watch 等待者不是执行资源，不参与稳定边界判定。同步代码无强制抢占保证，也不保证撤销外部副作用。
 
 ## 9. Runtime API、Suspend 与 Continuation
 
@@ -236,36 +244,38 @@ op = Operator("prepare", prepare, continuations={"confirm": confirm})
 ```
 
 - 显式返回 Suspension 控制结果才触发挂起；只构造、不返回，不发生执行效果。不是异常跳转、持久化 Python stack、保留 Future 等待或重新运行 Entry 模拟续体。
-- request 为外部可见等待请求（JsonValue）；output 是传给选定续体的 Segment Output，不是 Node/Invocation Output；response 来自外部 Resume。Continuation 参数顺序为 output、response。
+- request 为外部可见等待请求（JsonValue）；output 是传给选定续体的 Segment Output，不是 Node/Invocation Output；response 来自外部 respond 或 resume。Continuation 参数顺序为 output、response。
 - 命名 Continuation 属于 Operator 静态声明；只有一个可省略名称，多个必须明确，实际不存在/错误目标拒绝。可重复选择、选择其他合法续体或自身；不要求静态证明终止。
 - 返回控制结果后校验 request 和 segment output，合法才登记唯一 Suspension ID，释放当前 Segment 的执行容量；不进行最终输出绑定、路由或后继激活。已消费、取消、失效 ID 不可再接受响应。
 - 仅保留当前必要输出、请求、未消费 Response、Continuation 身份和相关逻辑进度。不保留调用栈、任意 Closure 或旧 Segment 链。
 - 单个 Attempt 可反复挂起/恢复；不增加 Retry 次数、不重新执行 Entry，不开始新 Occurrence。
 
-### Batch Resume
+### Batch Response 接受与 Resume
 
 - 接受非空 Suspension ID → Response 映射，可只响应任意子集；显式 None 仅当契约允许，遗漏不代表响应。
 - 先验证整个批次的身份、目标状态、冲突、响应契约及所有权，再原子接受所有 Response 和 ready 转换；任何一项无效则全部拒绝且不改变状态。原子性仅针对接受，不涵盖续体业务执行或外部副作用。
 - 接受后从公开 unresolved 集合移除已响应 ID，必要数据保留至执行消费；重复/竞争不能消费同一 ID 两次。
-- paused/suspended 上的 resume 清除暂停并启动唯一 drive；running 上向现有 drive 提交合法 ready continuation。不得开启第二 drive 或绕过正常调度。
-- Resume 等待同一 drive 下一真实稳定边界；可能仍有其他或新产生的 Suspension，也可能因合法 Pause、Cancel 或失败进入对应边界。已接受观察者共享逻辑结果，不重复执行或复制大载荷。
-- 不提供独立 response-only API；等待期限、外部定时、Signal/Mailbox、自动响应由外部基于 Request 与 Resume 组合。
+- respond 是同步 response-only 操作，在 owning event loop 内完成上述共享接受逻辑。running 时唤醒已有 drive；pausing 时允许接受但不越过暂停准入；paused/suspended 时保持原状态，不启动 drive。成功即返回 None，拒绝抛 InvocationControlError；不创建新的后台 Task，不等待执行。
+- paused/suspended 上的 resume 清除暂停或离开挂起边界并启动唯一 drive；running 上向现有 drive 提交合法 ready continuation 并唤醒；pausing 不准入 resume。不得开启第二 drive 或绕过正常调度。resume 保持 Phase 3.1 的原子接受并驱动/等待语义，复用同一接受逻辑，不要求通过两个公开调用实现。
+- Resume 等待同一 drive 下一真实稳定边界；可能仍有其他或新产生的 Suspension，也可能因合法 Pause、Cancel 或失败进入对应边界。已接受控制的等待者共享逻辑结果，不重复执行或复制大载荷。
+- 不要求回复全部挂起才执行任何一个已接受的 Continuation。待消费 Response 是权威逻辑进度的一部分，稳定 paused/suspended 仍须保存原 Attempt、目标续体、Segment Output、Response、剩余预算等必要状态；未来 Checkpoint 必须完整恢复该进度，不能重复 Entry、重复接受或丢失回复。消费/失效后按实际消费者释放，不建立响应历史。
+- 等待期限、外部定时、Signal/Mailbox、自动响应及何时重新 drive 由外部基于 Request、respond、resume、run 和 watch 组合。
 
 ## 10. Failure Policy、错误与自然结算
 
-FailurePolicy 在 Runtime 确认最终 Node failure 后生效，不是每个可重试 Attempt 的异常。
+FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure 后生效，不是每个可重试 Attempt 的异常。Edge failure 不将已完成 Source Node 改为 failed；错误记录能独立标识失败 Edge，Source Node 与 Scope 仍可作为定位信息。
 
 | 策略 | 剩余工作 |
 | --- | --- |
 | fail_fast（默认） | 停止准入，取消所有未完成工作（含 suspended/response-ready），清理后 failed，除非已接受 Cancel 决定结果 |
 | continue_running_node | 不再准入新 Node；已开始的合法 Node 可完成剩余 Unit、Retry、Continuation，尊重 Pause；成功 Binding 可发布，但失败后不再路由后继 |
-| continue_running_branch | 传播失败依赖，阻止受影响路径及循环继续；独立合法分支及其挂起可以继续 |
+| continue_running_branch | 传播真实失败依赖，阻止受影响路径及循环继续；同一已完成 Node 的其他成功出边、独立合法分支及其挂起可以继续，仍遵守 Join/Scope 依赖 |
 
 - 两种 continue 策略下合法 Suspension 可使已有错误的 Invocation 仍为 suspended；显式 Pause 可停在 paused。所有合法工作结算后按确认错误决定 failed。不得仅因无活跃 Task 丢弃合法逻辑工作。
-- 区分真实 Node error、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
-- Node 的输入、执行、输出校验、Hook 等失败遵循对应归类；非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
-- RuntimeAPI 自身违规的来源归类需要按 R3/S4 对齐为契约错误；用户捕获后正常返回仍按实际结果处理。R7 的超时异常边界同步验证。错误优先级若有真实未决冲突，须报告而非擅自修改。
-- 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作。
+- 区分真实 Node error、Edge error、Invocation 级调度错误、失败依赖传播、正常 Skip、策略取消、Retry 中间错误。失败依赖的 Join 不运行 Operator；同一失败不因传播产生重复 ErrorInfo。
+- Node 的输入、执行、输出校验和 Node 自身 Hook 失败遵循对应归类；Condition 异常或结果契约失败归属实际 Edge，保持非 Retry，按 FailurePolicy 决定剩余出边评估与结算：fail_fast/continue_running_node 在首个失败后停止且不准入新 Node；continue_running_branch 继续评估并结算实际成功、正常不选与失败边，成功且依赖合法的后继继续。每条实际失败 Edge 独立记录确认错误，未评估和派生失败不生成伪错误。非法返回 Suspension 属契约失败，不进入 Retry。用户独立抛出的业务异常按 RetryPolicy 处理，不能只凭类名把所有 ContractError 改成不可重试。
+- Core 产生的 RuntimeAPI 违规按非 Retry 的契约错误归类；用户捕获后正常返回仍按实际结果处理。Timeout 与错误归类遵循 §6.5，不根据异常类名一概禁止用户业务错误重试。其他未定义的错误优先级冲突须报告而非擅自修改。
+- 无法解析的真正调度停滞为 WorkflowStalled（WORKFLOW_STALLED），保留先前真实错误；LoopControlError 为 Invocation 级调度错误，不走 Node FailurePolicy，终止并清理剩余工作；已经成功完成业务输出与 Binding 的 Node 不因后续路由或调度错误回退其完成事实。
 - 无有效挂起/合法剩余工作、自然结束却无成功结构出口且无其他错误时，报告 WorkflowNoOutput；不得覆盖已有错误或将合法取消/暂停当成 NoOutput。
 - 内核程序缺陷不是业务错误：关闭执行、发布 failed、必要清理后向 drive 及仍等待结果的已接受控制传播异常，不吞掉缺陷。Native cancellation 同样保留其传播语义。
 - Cancel/失败/暂停相互作用遵循实际接受与提交顺序，保留真实已提交成果；失败策略决定剩余工作是否合法，而不是新增控制状态。
@@ -310,12 +320,49 @@ InvocationResult
     errors: confirmed ErrorInfo sequence
 ```
 
-- invocation.result 是所有生命周期下的同步只读观察，不驱动执行。未终止时可为轻量 live view；每个控制返回值是当时稳定边界的独立快照，不随之后运行改变。不能把两种观察语义混淆。
+- invocation.result 是所有生命周期下的同步只读观察，不驱动执行。未终止时可为轻量 live view；run/pause/cancel/resume 的返回值是当时稳定边界的独立快照，不随之后运行改变。不能把两种观察语义混淆。
 - SuspensionInfo 暴露 ID 和 request，而非内部 Segment Output。生命周期读取、访问 maintained suspension mapping 为 O(1)，ID 查找预期平均 O(1)；不在每次查询扫描全部节点、复制 RuntimeState 或急切物化全部大值。
 - 业务值查询提供隔离结果，外部无法通过公开接口修改内部状态。枚举与编码自然随访问数据量增加。
 - Outputs 始终为结构性出口 ID 映射（声明顺序），区分不存在与显式 None；Errors 为真实确认错误（确认/执行顺序），不包含 Retry 中间错误、派生失败、取消清理伪错误或内部缺陷的伪业务 ErrorInfo。
 - created 为无成果；running、pausing、cancelling、paused、suspended 均展示当前已提交的累计出口及错误和有效 unresolved requests；终态悬挂集合为空。completed 无确认错误；failed/cancelled 保留此前真实成果。
 - Invocation 执行生命周期与对象/结果生命周期分开。终态释放 RuntimeState、无需求的 IR/Context、挂起数据、调度执行资源和中间值，保留最终 Result 及 ID。已返回快照可由调用者独立持有；Core 不保留完整历史或全局 registry/eviction 服务。
+
+### 12.1 Watch：公开 Observation 的变化通知
+
+- watch() -> AsyncIterator[InvocationResult]，首次迭代立即返回当前 result，后续在公开 status、unresolved suspensions、outputs、errors 有有效变化时返回最新 result；没有变化则异步等待，不轮询。返回值与 result 查询具有相同 live-view/终态语义，不是各次通知的历史快照。
+- 通知仅在相应逻辑变更完整提交后发布。包括生命周期准入及结算、合法 Suspension 登记、整批 Response 接受后的移除、取消/失败导致挂起失效、已提交结构出口和确认错误。不等待整个 Invocation 稳定；内部 Node/Unit/Attempt、Chunk、Context、路由等未改变公开 Result 的操作不通知。拒绝控制、未返回的 Suspension、未确认的 Retry 错误不通知。
+- 通知可合并；不保证每次变化均单独交付，不保留历史队列、Delta、回放游标或独立快照。不得丢失查询与等待之间的唤醒；慢观察者再次迭代应能读到最新变化。一次逻辑提交允许同时影响多个公开字段。
+- 每个 watch() 独立；多个观察者可在同一执行 event loop 中并行等待。观察不绑定或夺取 drive 的所有权。paused/suspended（包括已接受全部 Response）仍可继续观察；终态返回最终 Result 后结束，已终态新订阅同样只返回最终 Result 后结束。
+- 停止、关闭或取消观察只清理自身等待资源，不改变 Invocation、其他观察者或已接受的控制；发布不执行外部 callback、不等待消费者、不增加强制执行让步或后台执行任务。通知实际交付受 asyncio 协作调度限制，不承诺抢占同步 Handler。没有观察者时不积累通知或历史。
+- Watch 独立于 Runtime Event/Trace/Recovery 和业务输出 Stream；不要求事件记录已启用，不承担历史数据传输或逐 Token 输出。内部唤醒机制和表示由实现决定，不新增公开通知类型、过滤参数或 Revision API。外部可以在 watch 消费过程中合法调用 Control API，但 watch 本身始终只读。
+
+### 12.2 Runtime Event 与 Sink
+
+Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行。它与 Watch、User Event 和 Recovery 独立，不是 RuntimeState 的镜像或 State Operation。外部根据 Workflow 定义及日志投影 Graph/Trace，不要求记录每个内部状态。
+
+- Invocation 可选接收同步 EventSink；runtime_event_enabled 与 user_event_enabled 独立，在构造时确定。无 Sink 不采集；Runtime Event 启用时才读取 runtime_level，Level 仅有 Basic/Standard/Full；Basic 记录整体执行路径、关键错误及挂起/响应，Standard 增加实际 OperatorCall、自定义 Hook、内部时间，Full 在 Standard 基础上增加业务 Data。共享 Sink 合法，各 Invocation 独立序号与统计。
+- Event 公共结构为 invocation_id、sequence、event_type、timestamp、timing、payload、data。没有独立 Event ID 或 Call ID。Occurrence、Scope、Unit index、Attempt、Segment、Handler 标识实际工作；不单独记录 Unit/Attempt/Segment 生命周期。payload 是非业务语义，data 仅 Full，直接表示相应业务对象。OutputBound 仅记录实际提交的 Context 修改，不保存完整 Context。
+- 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。单调时钟记录实际时间，区分日志开销，不调整既有 Timeout/Retry 或使用虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
+- 记录 24 种 Event（Basic 17 种）。Invocation 独立生命周期事件；Node 仅实际开始、完成、失败、取消；不记录 Ready/Blocked/Skip、pausing/cancelling 或独立 Loop/Watch 生命周期。RoutingResolved 合并一次路由的真实判断及提交事实，EdgeFailed/SchedulerFailed 独立真实错误。OperatorCallSuspended 合并调用结束与登记，SuspensionResponded 对原子接受批次只记一次。自定义 Hook 单条结果；默认聚合和逐 Stream Chunk 不记录。
+- 在采集前判断 Level，每条 Event 生成后立即同步交付，无 Core 缓存、异步 worker、ACK 或 retry。普通 Sink 异常隔离并尽力独立报告，继续执行与后续交付；不将其归为业务失败。同步 Sink 可以阻塞真实执行。存储及缓冲由外部负责。
+- Event 内容隔离，允许共享安全不可变业务快照；Core 不强制序列化、不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
+
+完整清单、记录位置、字段和验收要求见 [Phase 4.2](requirements/PHASE4.2.md)。Phase 4.3.1 统一为内置可选 LoggingEventSink，支持两类 Event 独立开关、Runtime Level、Logger 和日志严重程度；未传入 Sink 仍全部 Off。
+
+### 12.3 User Event
+
+User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
+
+### 12.4 State & Recovery（已确认设计方向，待原型验证）
+
+Recovery 与 Runtime Event、User Event、Watch 独立；不以日志重放作为恢复前提。Core 定义单 Invocation 的可恢复状态、逻辑提交和恢复语义，外部负责可靠存储、历史管理、版本选择与生命周期协调。
+
+- **最小可恢复状态**：只保存继续正确执行及保持公开结果契约所必需的逻辑数据。包括 Invocation Context、仍有消费者的业务值、已准备的固定输入、必要 Context 快照、Map 已完成结果、Unit/Attempt/Segment 进度、挂起与待消费响应、Retry/Timeout 必要信息、Join/Loop/路由及待结算进度、累计 Outputs/Errors。保留有意义的调度顺序。能无损且不重新执行用户代码地重建的索引与计数可以重建。Workflow 定义/IR 与外部依赖由调用方提供；不保存 Python Task/Coroutine/Timer/Watch waiter、任意对象引用及无消费者历史。
+- **统一 Commit Point**：最小业务执行粒度是 Operator Segment（Entry 或一次 Continuation；Map 的各 Unit 同理；Stream 以整段为界）。每个合法逻辑提交点都可构建完整 Checkpoint、恢复原 Invocation 或派生独立 Fork；其状态范围是整个 Invocation。Commit Point 与实际完整 Snapshot 生成频率、物理写入批次解耦。创建、Segment 结果/挂起/Retry 结算、原子 Response Batch、必要的独立 Node/Scheduler 结算、控制稳定边界及终态均需覆盖。不为普通 Prepare、Started、每个同步 Hook 或 Chunk 强制独立提交点。
+- **并行与在途工作**：运行时 Checkpoint 不要求全局 Pause 或等待其他 Segment。按单 Invocation 内实际逻辑提交顺序形成一致状态；记录已经发生且属于该提交的必要变化，包括其他分支的准备/在途描述。在途未提交 Segment 恢复为可重新准入的逻辑工作，保留原有输入、Attempt、续体参数及必要预算/上下文；不尝试恢复物理调用栈。已提交的 Operator、Hook、路由与响应不得重复执行或丢失；未进入任何可靠提交的准备/执行可能重做。禁止为记录而串行化 Operator、改变现有结算顺序或引入跨 Invocation 锁。必要时单独提交实际异步结算边界，或保存明确的待结算进度；不能把两个非原子步骤伪装成同一个提交。
+- **记录方案待选**：在相同状态契约及提交边界上比较每次 Full Snapshot、初始 Snapshot + 有序 State Operation、周期 Snapshot + State Operation 三种方式。增量重放重建状态而非执行用户代码。保持直接 Runtime 模型，不预设通用 Operation Engine；关闭 Recovery 的现有能力和快路径不得退化。Core 不管理历史记录，不固定 Snapshot 周期。
+- **可靠性边界**：逻辑提交、记录生成、外部持久化确认是不同概念。只有已可靠保存的连续记录才能承诺宕机恢复；批量写入不能抹去独立逻辑提交边界。外部副作用不具备 Core 保证的 exactly-once。原 Invocation 恢复保持身份，Fork 使用独立 Invocation 身份及可隔离的后续状态；历史与外部依赖由外部管理。
+- **待验证而非最终契约**：状态记录格式、公开 API、记录交付/失败策略、跨时钟域预算与 Backoff、重试计数、恢复后的公开状态、Event 序号与历史分支命名、Workflow 版本兼容细节，先按 [Phase 4.4.0](requirements/PHASE4.4.0.md) 的显式实验假设比较并报告，不因原型实现而自动确认。
 
 ## 13. 完整执行流程
 
@@ -323,16 +370,15 @@ InvocationResult
 2. 调用 run，接受 drive 并发布 running；Scheduler 根据入口及依赖生成 ready work。
 3. Runtime 准入 Node/Unit/Attempt/Segment，InputMapping 及数据准备；Executor 执行 Entry 或 Continuation，应用 Retry/Timeout/Stream 等策略。
 4. Segment 可能正常完成、失败、取消或返回 Suspension；Runtime 确认合法控制结果、保存逻辑进度、释放执行容量；其他合法工作继续。
-5. Node 全部必需 Unit 成功后聚合、验证输出、提交 Binding、评估 Conditions、发布调度结果；Scope 和消费者计数随真实工作推进。
-6. 外部可观察、Pause、Cancel 或提交 Resume 响应；所有操作经过唯一 drive 和控制规则。
+5. Node 全部必需 Unit 成功后聚合、验证输出、提交 Binding，确认 Node 完成；随后按既有路由策略评估 Conditions、结算 Edge 与调度结果。Node 完成不依赖后续路由成功；Scope 和消费者计数随真实工作推进，不重复结算或额外保留历史。
+6. 外部通过 result/watch 观察已提交信息，可 Pause、Cancel、respond 或 resume；响应接受与 drive 可分离，所有执行仍经过唯一 drive 和控制规则。
 7. 自然完成、失败、取消、显式暂停或自然挂起到达稳定边界；返回累计 InvocationResult，释放不再必要的执行资源。
-8. 非终态可按矩阵继续 drive；终态保留产品、释放运行状态。未来持久化应建立在这一逻辑边界之上，不依赖旧 Coroutine。
+8. 非终态可按矩阵继续 drive；终态保留产品、释放运行状态。Recovery 以 §12.4 的统一逻辑提交边界为基础；稳定停驻边界是其中一种，不要求运行期间记录时先全局 Pause。
 
 ## 14. 后续设计边界（尚非当前契约）
 
-- Phase 3 后续：Spawn、AwaitHandle、AwaitWorkflow、CheckStatus 与跨 Invocation 交互。具体 API、父子所有权、调度/响应责任、子阶段划分待确认；不能直接继承旧 V2 System Command/Inline Command 机制或假设父子必须同进程。
-- Signal/Mailbox、Timer/Select、外部事件匹配与自动 Response 可由上层组合；是否有必要增加 Core 原语需另行设计。
-- Phase 4：Runtime Event、User Event、State Operation/Transition、时间信息、Checkpoint、Replay、Recovery、Fork、Load/Unload。需明确顺序、可恢复/可 Fork 边界、外部副作用、状态表示和版本兼容性；旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
+- 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
+- Phase 4 后续：Event 部分已验收。Recovery 按 §12.4 及 [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md) 验证统一边界与三种记录方案，再确认正式实现；Replay/Fork 及 Load/Unload 组合验证后续展开。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

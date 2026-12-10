@@ -64,7 +64,7 @@
 
 ## DEC-006 — Context 提交与路由分离
 
-**状态：已确认。**
+**状态：已确认；Node 完成与 Edge 失败归属由 DEC-022 补充。**
 
 决策：OutputBinding 的编辑先局部保存，成功后发布；随后 Condition 读取已提交 Context。若 Condition 失败，不回滚已成功提交的 Binding。失败 Binding 自身的编辑不提交。
 
@@ -98,7 +98,7 @@
 
 ## DEC-009 — 严格控制准入与真实稳定边界
 
-**状态：已确认。**
+**状态：已确认；Phase 3.2 的 respond 接受边界及 suspended Run 准入按 DEC-019 补充。**
 
 决策：Control Matrix 仅有 Accept、Reject、Override，非法操作明确拒绝；Cancel 可覆盖进行中的 Pause。控制完成返回真实边界，接受控制的 waiter 被取消不撤销已接受操作。Native drive cancellation 与显式 Cancel 共用清理语义，但保留 asyncio 的异常传播。
 
@@ -110,7 +110,7 @@
 
 ## DEC-010 — Failure Policy 与 Control、业务错误与内核缺陷分离
 
-**状态：已确认。**
+**状态：已确认；Edge failure 的独立归属由 DEC-022 补充。**
 
 决策：保留 fail_fast、continue_running_node、continue_running_branch。最终 Node failure 决定剩余合法工作，不改变控制矩阵；依赖派生错误、正常 Skip、取消与真实错误区分。LoopControlError 和真正 Stall 具有独立的 Invocation 级语义；Core 缺陷向调用者传播。
 
@@ -146,7 +146,7 @@
 
 ## DEC-013 — 外部 Resume 合并响应接受与下一次 drive
 
-**状态：已确认。**
+**状态：Phase 3.1 已验收；其中不提供 response-only API 的限制由 DEC-019 替代，Resume 原有组合语义保留。**
 
 决策：非空批次可满足部分挂起；原子验证和接受响应，然后在原 drive 推进或启动唯一 drive，等待实际稳定边界。不单独提供 response-only 操作。
 
@@ -168,19 +168,19 @@
 
 ## DEC-015 — 区分 Attempt 执行预算、Backoff 与外部等待
 
-**状态：核心计时原则已确认；最终校验边界待对齐。**
+**状态：已验收（Phase 3.1）。**
 
 决策：Timeout 累计同一 Attempt 各实际执行 Segment 的经过时间（含普通 await）；Retry 开启新预算。外部挂起/暂停/调度等待不消耗执行预算。Backoff 是两次 Attempt 之间实际经过时间，暂停也算。
 
 原因：Resume 不应重置执行时间，也不能因为用户等待一天而使业务计算预算被消耗。Backoff 本质是尝试之间的间隔，而非执行资源耗用。外部等待 deadline 由外部系统管理。
 
-补充：实现采用本地单调时钟不属于当前 Backoff 缺陷，未来恢复须解决时钟域转换。R1 提议将普通与 Suspension 最终校验统一放在执行预算之外；这项细节仍需最终对齐，见 DESIGN §6.5。不能把实现方改写的需求当作新的批准。
+补充：实现采用本地单调时钟不属于当前 Backoff 缺陷，未来恢复须解决时钟域转换。Phase 3.1 验收采用 R1 的统一计时边界：普通最终 Output 与 Suspension Request/Segment Output 校验均在预算之外。R3/R7 的异常分类保留实际执行 deadline、非 Retry 的 Core 契约错误及内核缺陷/取消传播语义。完整契约见 DESIGN §6.5 和 §10；历史需求中的不对称计时条款由本次验收对齐替代。
 
 依据：[Phase 3.1 需求 §10](requirements/PHASE3.1.md)、[综合审查 R1、R7 与 P2](reviews/PHASE3.1-REVIEW.md)。
 
 ## DEC-016 — 统一 Result 查询与稳定边界快照
 
-**状态：已确认；替代 Phase 2 status-only 观测、空 paused result 与不保留终态 Result 的规则。**
+**状态：已确认；替代 Phase 2 status-only 观测、空 paused result 与不保留终态 Result 的规则。Phase 3.2 由 DEC-020 补充 Watch，respond 不返回稳定边界 Result。**
 
 决策：内部 RuntimeState、公开 InvocationState、InvocationStatus、InvocationResult 分工；只使用 invocation.result 查询，所有控制返回统一 Result。实时只读观测可以更新，稳定边界快照不随未来执行变化。
 
@@ -202,7 +202,7 @@
 
 ## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
 
-**状态：方向已确认；Phase 3 后续、4、5 的具体设计未确认。**
+**状态：方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，其余 Phase 4 与 Phase 5 具体设计仍待确认。**
 
 决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
 
@@ -211,3 +211,95 @@
 未决事项：父子绑定/外部调用和调度边界、Signal/Mailbox/Timer 是否有 Core 原语需要、Runtime Event 与 State Operation 的关系、事件粒度、恢复/Fork 的准确边界及持久化格式。旧 V2 决策并不自动成为新 Core 约束。
 
 依据：[旧 Roadmap 基线](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)、[Phase 3.1 需求 §14](requirements/PHASE3.1.md)。
+
+## DEC-019 — 响应接受与执行驱动解耦，保留 Resume
+
+**状态：已验收（Phase 3.2）；部分替代 DEC-013。**
+
+决策：新增同步 respond，只原子接受合法响应，running 时唤醒已有 drive，pausing/paused/suspended 时不解除暂停或自行启动执行。保留 resume 的接受并驱动/等待语义，包括解除 paused；run 可从 suspended 驱动，包括没有新响应时按正常结算再次返回 suspended。仍只有调用方拥有 drive，不新增公开状态或后台 driver。
+
+原因：允许观察者即时回复并行挂起而无需创建每次 Resume 的等待 Task；允许用户先分批回答再决定执行时机。接受与执行是不同的责任，自动执行仍可由外部组合。保留 Resume 的简单使用路径，避免迫使所有调用者改用多个操作。不采用 respond 自动启动后台 Task 或以无实际收益为由拒绝无响应的 Run。
+
+后果：自然进入 suspended 的条件不变，但停驻后可能持有已接受未消费响应；该逻辑进度在稳定边界及未来 Checkpoint 中必须完整保留。严格批次校验、控制矩阵、异常传播与数据所有权仍适用。详见 DESIGN §8–9。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-020 — Watch 是最新公开状态的只读通知，不是事件历史
+
+**状态：已验收（Phase 3.2）。**
+
+决策：watch 返回 AsyncIterator[InvocationResult]，通知四类公开信息的有效提交；初次读取当前值，允许合并，终态返回最终值并结束。观察与 drive 独立，不缓存历史、不等待消费者、不创建新的执行稳定边界，不依赖 Runtime Event。
+
+原因：并行工作中单个 Unit 的 Suspension 可能在其他分支仍运行时需要立即处理；仅等待 run 返回稳定边界无法覆盖这一场景。统一 Result 通知也能反映回复、失效、部分成果与生命周期变化，无需为 Suspension 增加专用协议。采用异步迭代而非在执行路径调用外部 callback 或让消费者驱动生成器执行；不提供可重放流、公开 revision 或通知分类系统。
+
+后果：外部读取最新状态并自行处理重复观察、消息传输和业务动作；不承诺每个中间状态都可见。保留现有 live Result 与稳定快照的区别。详见 DESIGN §12。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-021 — 跨 Invocation 与外部服务由 Core 之外组合
+
+**状态：已确认（Phase 3.2）；收敛 DEC-011、DEC-018 的后续范围。**
+
+决策：不在 Core 实现 Spawn、AwaitHandle、AwaitWorkflow、CheckStatus、Signal、Mailbox、Timer、Select、父子生命周期管理。外部可通过普通 Python 依赖访问提供服务，用现有执行控制、Suspend/Continuation、respond/resume 和 watch 组合。Signal/Mailbox 在未来 Web Prototype 实现验证；不在本阶段定义外部系统形态，也不增加 RuntimeAPI 外部服务接口。
+
+原因：Core 已具备独立执行、等待和恢复的基础；跨实例身份、消息匹配、定时、关系及生命周期属于外部协调责任。避免为外部服务在内核建立接口体系或重复 V2 System Command 路径。
+
+后果：Core 只需证明组合能力充分；外部管理、网络、持久消息、重放、Checkpoint 和依赖重绑定的具体设计另行讨论。
+
+依据：[Phase 3.2 需求](requirements/PHASE3.2.md)。
+
+## DEC-022 — Node 完成与 Edge/调度结算语义分离
+
+**状态：已验收（Phase 4.1，`4c84005`）；补充 DEC-006、DEC-010。出边整体失败的初版范围约束由负责人后续确认替代。**
+
+决策：Node 在最终业务输出有效、OutputBinding（如有）成功提交后完成。Edge Condition 属于 Edge 而非 Node；其失败不撤销 Source Node 完成或已提交 Context，确认错误独立标识 Edge。后续 Scheduler 错误保持原 Invocation 级归属，不回退已完成 Node。逻辑边界分离不要求物理执行拆分、额外 Task、独立持久状态或新的控制边界。
+
+原因：Node 负责业务计算及 Binding，Edge 负责路由，Scheduler 负责依赖与 Scope。当前实现把 Condition 的 ExecutionFailure 归入 Node failure，混淆了实际职责。未来 Runtime Event 应记录真实完成与失败事实，而不是新增 NodeOutputReady 等补偿事件以掩盖执行语义缺陷。
+
+后果：保留既有三种 FailurePolicy 及 LoopControlError 终止行为，但按独立 Edge 失败应用策略。fail_fast/continue_running_node 在失败后停止剩余出边评估与新准入；continue_running_branch 继续评估其他出边，成功且依赖合法的同源分支继续，失败边按实际影响传播。原整组出边失败行为不再适用于 continue_running_branch。仍遵守 Join、Loop/Scope 及资源所有权规则，不要求逐边物理提交，不新增失败策略。实现不得依赖未来 Runtime Event 或 Recovery，不增加已完成工作历史驻存。
+
+依据：[Phase 4.1 需求](requirements/PHASE4.1.md)；负责人确认的 Node/Edge 结算分离设计。后续确认：多出边部分成功、部分失败时，后继激活应遵循 FailurePolicy，而不是统一否决所有出边；替代初版保留整组路由失败的约束。
+
+## DEC-023 — Runtime Event 是分级、即时交付的独立执行日志
+
+**状态：已验收（Phase 4.2/4.2.1，`3cded05`）；收敛 DEC-018 的 Event 方向，补充 DEC-020/022。**
+
+决策：在直接执行 Core 上增加可选同步 RuntimeEventSink，Level 为 Basic/Standard/Full，不配置即关闭。Basic 覆盖 Graph 实际运行事实及必要等待；Standard 补充实际调用、Hook 和内部计时；Full 仅补充业务 Data。统一公共身份、timestamp、Timing、非业务 Payload 与直接业务 Data；不增加 Event UUID 或 Call ID。合并 Routing 的实际判断和提交，不逐 Edge 记录正常结果；Call 身份表达 Unit/Attempt/Segment，合并挂起与 Call 终点，整批响应只记录一次；不记录 Ready/Blocked/Skip、独立 Loop/Watch、默认聚合或逐 Chunk。OutputBinding 只记录实际提交的修改。
+
+原因：Runtime Event 服务于执行观察，不是每个 Runtime 内部状态的复制。参考 V2 的 OperatorCall、Routing 合并记录，避免 V2 的 Event/Delta 驱动、重复生命周期和全量状态驻存。保留 Basic 是为了大规模 Map 等高频工作可在不记录每个调用的情况下获得有用的 Workflow 视图；Standard 与 Full 区别为业务数据采集。同步即时交付减少 Core 缓存、ACK 和并发机制；Sink 普通失败不影响业务执行，外部自行管理存储及容量。真实计时与日志开销分别表达，不修改执行时钟语义。
+
+后果：日志可能缺失，外部不得以此作为完整恢复记录；同步 Sink 可阻塞实际执行。核心执行、Watch、控制、失败及所有权语义保持不变。未启用时跳过专用采集，启用时仅保留必要在途信息；不为未来 Recovery 预建机制。后续 User Event/Recovery 独立设计。
+
+依据：[Phase 4.2 需求](requirements/PHASE4.2.md) 及负责人逐项确认的记录级别、Event、Timing、Data、交付和所有权方案。
+
+## DEC-024 — User Event 在 Node 上按阶段声明式映射
+
+**状态：已确认并验收（含 Phase 4.3.1）；公开配置及 Sink 接口由 DEC-025 更新。**
+
+决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，不设置 persist。
+
+原因：Operator 可被不同 Node 复用，业务表达应独立于计算；Map 单 Call 输出可即时映射，无关高频 Chunk 不需要调用 Mapper；不为观察延长业务数据生命周期。
+
+后果：独立可选 Sink，按真实结算边界映射，保留执行控制与数据所有权。同步 Mapper/Sink、阶段名称、公开结果结构及异常处理是本轮落地方案，详见 [Phase 4.3](requirements/PHASE4.3.md)，若有契约冲突先确认。
+
+## DEC-025 — 统一 EventSink 与类型化 UserEvents 配置
+
+**状态：已确认并验收（Phase 4.3.1）；替代 DEC-023/024 中双 Sink 公开接口和字典配置形态，不改变事件职责及采集语义。**
+
+决策：Invocation 只注入一个可选 EventSink，提供独立 runtime_event_enabled、user_event_enabled 及两个同步 append 方法；仅 Runtime Event 启用时读取 runtime_level，Level 不含 None/off。提供可选 LoggingEventSink。Node 通过不可变 UserEvents 六字段配置 Mapper，不继续维护字符串字典或双 Sink 兼容接口。Context 仍只提供当前输出/结果及身份。
+
+原因：统一外部交付入口，保留日志和业务消息的独立消费策略；具名配置字段支持 IDE 补全与静态检查，避免用户猜测字符串键。
+
+后果：两类 Event 的 Recorder、序号、采集策略和异常隔离仍独立，无 Sink 或各自关闭时跳过采集。迁移旧 API 的测试与示例，保留所有合法业务执行和控制语义，不引入持久化或新的执行边界。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
+
+## DEC-026 — 统一 Operator Segment 粒度的 Invocation 逻辑提交
+
+**状态：基本语义已确认（2026-12-09），具体实现与记录策略待原型验证。**
+
+决策：Recovery、Checkpoint、Fork 使用同一组合法 Commit Point，最小业务执行粒度沿用 Pause/Suspension 的 Operator Segment；状态范围是整个 Invocation，而非当前完成的 Node。并行分支不需要全局停驻；未提交在途工作恢复为逻辑待执行工作，已提交事实不重复执行。只保存继续正确执行所需的状态及累计公开结果，能够无损重建的派生数据不保存。原子响应批次、真实结算及必要生命周期边界同样属于提交；普通同步 Hook/Prepare/Chunk 不强制各自产生提交。允许独立的必要结算提交，不改变已有执行顺序。
+
+原因：复用现有执行与控制模型，避免多套恢复粒度、全局暂停或保存 Python 调用栈；同时保证大 Map 的已提交 Unit 进度及并行分支的真实逻辑进度可恢复。
+
+后果：逻辑 Commit 与 Snapshot 频率、物理写入批次分离。Recovery 不依赖 Event 日志或全量历史，Core 不承担外部存储及跨 Invocation 管理；不承诺外部副作用 exactly-once。记录方式不预选，先用真实 Core 原型对照 Full Snapshot、State Operation、Hybrid；实验分支不直接合入 core，待报告、审查、负责人选择后再决定合并/移植范围。Timeout、Backoff、记录失败、版本及 Event 序号等细节仍待确认，不因原型假设而成为正式契约。
+
+依据：[DESIGN §12.4](DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。

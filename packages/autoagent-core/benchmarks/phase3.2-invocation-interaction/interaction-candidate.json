@@ -1,0 +1,457 @@
+{
+  "environment": {
+    "revision": "0a436a8+src-diff-sha256:168af0401bb684d5d39663fefbb3e47dd42b1403b11b4abd99735c1f6d95714b",
+    "core_source": "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "packages/autoagent-core/benchmarks/phase3.2-invocation-interaction/run_interaction.py",
+      "--revision",
+      "0a436a8+src-diff-sha256:168af0401bb684d5d39663fefbb3e47dd42b1403b11b4abd99735c1f6d95714b",
+      "--output",
+      "packages/autoagent-core/benchmarks/phase3.2-invocation-interaction/interaction-candidate.json"
+    ],
+    "script_sha256": "8b9654997b0e0f69c2eeebef27b12d2716ad50e512b03476a82016fff49b84d9",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "warmups": 1,
+    "repeats": 5
+  },
+  "parameters": {
+    "rounds": 1000,
+    "parallel_units": 2000,
+    "parallel_map_capacity": 8,
+    "slow_rounds": 1000,
+    "slow_request_bytes": 131072,
+    "response_bytes": 16777216,
+    "closed_watches": 512
+  },
+  "timings": {
+    "boundary-resume": {
+      "samples_ms": [
+        37.81,
+        37.595,
+        37.656,
+        37.823,
+        38.007
+      ],
+      "median_ms": 37.81,
+      "work": [
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        }
+      ]
+    },
+    "parallel-poll-resume": {
+      "samples_ms": [
+        22.019,
+        21.785,
+        21.562,
+        22.152,
+        21.846
+      ],
+      "median_ms": 21.846,
+      "work": [
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        }
+      ]
+    },
+    "boundary-respond-run": {
+      "samples_ms": [
+        38.388,
+        38.246,
+        41.041,
+        41.167,
+        39.139
+      ],
+      "median_ms": 39.139,
+      "work": [
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        },
+        {
+          "responses": 1000
+        }
+      ]
+    },
+    "parallel-poll-respond": {
+      "samples_ms": [
+        28.154,
+        21.638,
+        21.483,
+        21.501,
+        22.201
+      ],
+      "median_ms": 21.638,
+      "work": [
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 6,
+          "watch_yields": 0
+        }
+      ]
+    },
+    "parallel-watch-respond": {
+      "samples_ms": [
+        21.808,
+        21.835,
+        21.557,
+        21.505,
+        23.904
+      ],
+      "median_ms": 21.808,
+      "work": [
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 0,
+          "watch_yields": 5
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 0,
+          "watch_yields": 5
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 0,
+          "watch_yields": 5
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 0,
+          "watch_yields": 5
+        },
+        {
+          "responses": 2000,
+          "batches": 3,
+          "poll_turns": 0,
+          "watch_yields": 5
+        }
+      ]
+    }
+  },
+  "residency": {
+    "consumed_suspended_response": [
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 1622,
+          "peak_bytes": 16786983
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 1208,
+          "peak_bytes": 16786569
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 1208,
+          "peak_bytes": 16786569
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 1208,
+          "peak_bytes": 16786569
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 1208,
+          "peak_bytes": 16786569
+        }
+      }
+    ],
+    "cancelled_paused_response": [
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 784,
+          "peak_bytes": 16779881
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 784,
+          "peak_bytes": 16779881
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 784,
+          "peak_bytes": 16779881
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778721,
+          "peak_bytes": 16779753
+        },
+        "released": {
+          "current_bytes": 944,
+          "peak_bytes": 16780041
+        }
+      },
+      {
+        "before": {
+          "current_bytes": 0,
+          "peak_bytes": 46
+        },
+        "staged": {
+          "current_bytes": 16778561,
+          "peak_bytes": 16779601
+        },
+        "released": {
+          "current_bytes": 784,
+          "peak_bytes": 16779881
+        }
+      }
+    ],
+    "slow_watch": [
+      {
+        "10": {
+          "current_bytes": 135363,
+          "peak_bytes": 274911
+        },
+        "500": {
+          "current_bytes": 135934,
+          "peak_bytes": 289562
+        },
+        "999": {
+          "current_bytes": 136370,
+          "peak_bytes": 289854
+        },
+        "terminal": {
+          "current_bytes": 2380,
+          "peak_bytes": 289854
+        }
+      },
+      {
+        "10": {
+          "current_bytes": 135347,
+          "peak_bytes": 274775
+        },
+        "500": {
+          "current_bytes": 135918,
+          "peak_bytes": 289546
+        },
+        "999": {
+          "current_bytes": 136354,
+          "peak_bytes": 289838
+        },
+        "terminal": {
+          "current_bytes": 2380,
+          "peak_bytes": 289838
+        }
+      },
+      {
+        "10": {
+          "current_bytes": 135339,
+          "peak_bytes": 274767
+        },
+        "500": {
+          "current_bytes": 135910,
+          "peak_bytes": 289538
+        },
+        "999": {
+          "current_bytes": 136346,
+          "peak_bytes": 289830
+        },
+        "terminal": {
+          "current_bytes": 2380,
+          "peak_bytes": 289830
+        }
+      },
+      {
+        "10": {
+          "current_bytes": 135331,
+          "peak_bytes": 274759
+        },
+        "500": {
+          "current_bytes": 135902,
+          "peak_bytes": 289530
+        },
+        "999": {
+          "current_bytes": 136338,
+          "peak_bytes": 289822
+        },
+        "terminal": {
+          "current_bytes": 2380,
+          "peak_bytes": 289822
+        }
+      },
+      {
+        "10": {
+          "current_bytes": 135323,
+          "peak_bytes": 274751
+        },
+        "500": {
+          "current_bytes": 135894,
+          "peak_bytes": 289522
+        },
+        "999": {
+          "current_bytes": 136330,
+          "peak_bytes": 289814
+        },
+        "terminal": {
+          "current_bytes": 2380,
+          "peak_bytes": 289814
+        }
+      }
+    ],
+    "closed_observers": {
+      "closed_watches": 512,
+      "live_watches_before_invocation_finishes": 0
+    }
+  }
+}

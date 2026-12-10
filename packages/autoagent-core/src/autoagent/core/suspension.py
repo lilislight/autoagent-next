@@ -11,6 +11,10 @@ from .errors import ContractError
 from .values import JsonValue
 
 
+class _RuntimeAPIError(ContractError):
+    """A contract violation reported by Core's segment capability."""
+
+
 @dataclass(frozen=True, slots=True)
 class Suspension:
     """Annotate an operator return that can suspend its current attempt."""
@@ -21,41 +25,54 @@ class Suspension:
     _output: Any
 
 
-_current: ContextVar[RuntimeAPI | None] = ContextVar("autoagent_segment", default=None)
+@dataclass(slots=True)
+class _SlotAccess:
+    owner: asyncio.Task[Any] | None
+    streaming: bool | None = None
+    api: RuntimeAPI | None = None
+
+    def check_owner(self) -> None:
+        if self.owner is not None:
+            try:
+                if self.owner is asyncio.current_task():
+                    return
+            except RuntimeError:
+                # A copied context can reach a thread without an event loop.
+                pass
+        raise _RuntimeAPIError("Runtime API belongs to a different operator segment.")
+
+
+_current: ContextVar[_SlotAccess | None] = ContextVar("autoagent_segment", default=None)
 
 
 class RuntimeAPI:
     """Capabilities scoped to the operator segment currently executing."""
 
-    __slots__ = ("_owner", "_streaming")
+    __slots__ = ("_streaming",)
 
     def __init__(self, *, streaming: bool) -> None:
-        self._owner = asyncio.current_task()
         self._streaming = streaming
 
     @classmethod
     def current(cls) -> RuntimeAPI:
-        api = _current.get()
-        if api is None:
-            raise ContractError("Runtime API requires an active operator segment.")
-        api._check_owner()
-        return api
+        access = _current.get()
+        if access is None or access.streaming is None:
+            raise _RuntimeAPIError("Runtime API requires an active operator segment.")
+        access.check_owner()
+        if access.api is None:
+            access.api = RuntimeAPI(streaming=access.streaming)
+        return access.api
 
     def suspend(
         self, *, request: JsonValue, output: Any, continuation: str | None = None
     ) -> Suspension:
         """Return a suspension for the current handler to propagate to Core."""
-        self._check_owner()
+        access = _current.get()
+        if access is None or access.api is not self:
+            raise _RuntimeAPIError(
+                "Runtime API belongs to a different operator segment."
+            )
+        access.check_owner()
         if self._streaming:
-            raise ContractError("A streaming segment cannot suspend.")
+            raise _RuntimeAPIError("A streaming segment cannot suspend.")
         return Suspension(self, continuation, request, output)
-
-    def _check_owner(self) -> None:
-        if _current.get() is self and self._owner is not None:
-            try:
-                if self._owner is asyncio.current_task():
-                    return
-            except RuntimeError:
-                # A copied context can reach a thread without an event loop.
-                pass
-        raise ContractError("Runtime API belongs to a different operator segment.")

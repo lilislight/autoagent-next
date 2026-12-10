@@ -11,6 +11,7 @@ from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
+    ConditionContext,
     ContractError,
     Edge,
     Invocation,
@@ -37,8 +38,10 @@ def single(node: Node) -> Workflow:
     return Workflow("single", (node,), ())
 
 
-@pytest.mark.parametrize("failure_phase", ["output_contract", "output_binding"])
-async def test_operator_output_and_binding_failures_do_not_retry(
+@pytest.mark.parametrize(
+    "failure_phase", ["operator", "output_contract", "output_binding"]
+)
+async def test_final_node_failure_blocks_routing_and_preserves_retry_rules(
     failure_phase: str,
 ) -> None:
     calls = []
@@ -46,6 +49,8 @@ async def test_operator_output_and_binding_failures_do_not_retry(
 
     def work(value: int) -> int:
         calls.append(value)
+        if failure_phase == "operator":
+            raise ValueError("operator failed")
         return (
             cast(int, "invalid output") if failure_phase == "output_contract" else value
         )
@@ -57,16 +62,28 @@ async def test_operator_output_and_binding_failures_do_not_retry(
     node = Node(
         "work", Operator("work", work), output_binding=bind, retry=RetryPolicy(3)
     )
-    result = await Invocation(single(node), input=1).run()
+
+    def unexpected(ctx: ConditionContext) -> bool:
+        pytest.fail("A Node failure cannot evaluate outgoing Conditions.")
+
+    workflow = Workflow(
+        "failed-node",
+        (node, Node("end", Operator("end", work))),
+        (Edge("after", "work", "end", unexpected),),
+    )
+    result = await Invocation(workflow, input=1).run()
     assert result.state.status == "failed"
-    assert result.errors[0].phase == failure_phase
-    assert calls == [1]
+    [error] = result.errors
+    assert error.phase == failure_phase and error.edge_id is None
+    assert calls == ([1, 1, 1] if failure_phase == "operator" else [1])
     if failure_phase == "output_contract":
         assert result.errors[0].type == "ContractError"
         assert bound == []
-    else:
+    elif failure_phase == "output_binding":
         assert result.errors[0].type == "ValueError"
         assert bound == [1]
+    else:
+        assert error.type == "ValueError" and bound == []
 
 
 async def test_retry_attempts_are_isolated_for_pydantic_inputs() -> None:
@@ -354,7 +371,18 @@ async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -
     node = Node(
         "map", Operator("work", work), map=Map(1, aggregate), retry=RetryPolicy(3)
     )
-    result = await Invocation(single(node), input=[1, 2]).run()
+
+    def unexpected(ctx: ConditionContext) -> bool:
+        pytest.fail("A failed Map cannot evaluate outgoing Conditions.")
+
+    result = await Invocation(
+        Workflow(
+            "failed-map",
+            (node, Node("end", Operator("end", work))),
+            (Edge("after", "map", "end", unexpected),),
+        ),
+        input=[1, 2],
+    ).run()
     assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (
         failure_phase,
@@ -362,6 +390,57 @@ async def test_map_aggregation_failures_do_not_retry_units(failure_phase: str) -
     )
     assert calls == [1, 2]
     assert aggregations == [(2, 4)]
+    assert result.errors[0].edge_id is None
+
+
+@pytest.mark.parametrize("values", [[], [1, 2]])
+async def test_map_settles_its_final_aggregate_before_condition(
+    values: list[int],
+) -> None:
+    steps = []
+
+    def work(value: int) -> int:
+        steps.append(("unit", value))
+        return value * 2
+
+    def aggregate(ctx: AggregationContext) -> int:
+        steps.append(("aggregate", ctx.outputs))
+        return sum(ctx.outputs)
+
+    def bind(ctx: OutputBindingContext) -> None:
+        steps.append(("binding", ctx.output))
+        ctx.context["sum"] = ctx.output
+
+    def condition(ctx: ConditionContext) -> bool:
+        occurrence = state.occurrences["map", ()]
+        assert occurrence.status == "completed"
+        assert ctx.output == ctx.context["sum"] == sum(values) * 2
+        raise ValueError("map routing failed")
+
+    workflow = Workflow(
+        "map-settlement",
+        (
+            Node(
+                "map",
+                Operator("work", work),
+                map=Map(1, aggregate),
+                output_binding=bind,
+            ),
+            Node("end", Operator("end", work)),
+        ),
+        (Edge("after", "map", "end", condition),),
+    )
+    invocation = Invocation(workflow, input=values)
+    state = invocation._state
+    result = await invocation.run()
+    assert result.state.status == "failed" and result.outputs == {}
+    [error] = result.errors
+    assert error.phase == "condition" and error.edge_id == "after"
+    assert steps == [
+        *(("unit", value) for value in values),
+        ("aggregate", tuple(value * 2 for value in values)),
+        ("binding", sum(values) * 2),
+    ]
 
 
 def deferred_hook(factory: Callable[[], Any]) -> Callable[[Any], Any]:
@@ -404,6 +483,7 @@ async def test_sync_hook_rejects_deferred_return_without_runtime_warning(
     gc.collect()
     assert result.state.status == "failed"
     assert (result.errors[0].phase, result.errors[0].type) == (phase, "ContractError")
+    assert result.errors[0].edge_id == ("choose" if phase == "condition" else None)
     assert result.errors[0].message == "Workflow hooks must return synchronously."
     assert not any(issubclass(warning.category, RuntimeWarning) for warning in recwarn)
 

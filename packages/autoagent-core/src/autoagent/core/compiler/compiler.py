@@ -38,6 +38,7 @@ from ..contract import OperatorContract, ValueContract, callable_signature
 from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..suspension import Suspension
+from ..user_events import UserEventPhase, UserEvents
 from ..values import JsonValue
 from ..workflow import Workflow
 from .graph import analyze_loops
@@ -51,6 +52,7 @@ _UNIONS = {Union, UnionType}
 _JSON_ANNOTATIONS = (JsonValue, PydanticJsonValue)
 _JSON_SCALARS = (type(None), bool, int, float, str)
 _NO_EXTRA_ITEMS = getattr(typing_extensions, "NoExtraItems", None)
+_USER_EVENT_PHASES = get_args(UserEventPhase)
 
 
 class WorkflowCompiler:
@@ -196,12 +198,13 @@ class WorkflowCompiler:
                                 "Aggregation requires a return annotation."
                             )
                         final = ValueContract(returned)
+                user_events = _user_event_mappers(node.user_events)
             except ContractError as exc:
                 raise WorkflowCompileError(
                     f"Node {node.id!r}: {exc}", code="NODE_CONTRACT_INVALID"
                 ) from exc
             compiled[node.id] = NodeIR(
-                node, contract, unit_output, final, entry, continuations
+                node, contract, unit_output, final, entry, continuations, user_events
             )
 
         for target_id, predecessors in incoming.items():
@@ -241,6 +244,20 @@ class WorkflowCompiler:
 def _identifier(value: str, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
+
+
+def _user_event_mappers(mappers: UserEvents | None) -> UserEvents | None:
+    if mappers is None:
+        return None
+    if not isinstance(mappers, UserEvents):
+        raise ContractError("Node user_events must be a UserEvents configuration.")
+    compiled = {}
+    for phase in _USER_EVENT_PHASES:
+        mapper = getattr(mappers, phase)
+        if mapper is not None:
+            _hook(mapper, 1, f"UserEventMapper[{phase}]")
+            compiled[phase] = mapper
+    return UserEvents(**compiled) if compiled else None
 
 
 def _hook(handler: Any, arity: int, label: str, *, default: Any = Any) -> Any:
@@ -300,7 +317,14 @@ def _operator(
         if chunk is not None:
             chunks.append(chunk)
 
-    if chunks and results:
+    if (
+        chunks
+        and results
+        and (
+            explicit is None
+            or any(_strip(annotation) not in (_MISSING, Any) for annotation in results)
+        )
+    ):
         raise ContractError(
             "A streaming operator must finish with a streaming handler."
         )
@@ -339,7 +363,9 @@ def _infer_contract(annotations: list[Any], label: str) -> ValueContract:
         )
     contract = ValueContract(annotations[0])
     if any(annotation != contract.annotation for annotation in annotations[1:]):
-        raise ContractError(f"{label} annotations require a common explicit contract.")
+        raise ContractError(
+            f"{label} annotations must agree. Reuse a shared type alias or supply a common explicit contract."
+        )
     return contract
 
 

@@ -41,6 +41,7 @@ def complete(
     state: RuntimeState,
     occurrence_id: OccurrenceKey,
     selected_edge_ids: set[str],
+    failed_edge_ids: set[str] | None = None,
 ) -> SchedulerDelta:
     initial = deque(
         EdgeResolution(
@@ -50,6 +51,7 @@ def complete(
             Activation(edge.id, occurrence_id)
             if edge.id in selected_edge_ids
             else None,
+            failed=failed_edge_ids is not None and edge.id in failed_edge_ids,
         )
         for edge in workflow.outgoing(occurrence_id[0])
     )

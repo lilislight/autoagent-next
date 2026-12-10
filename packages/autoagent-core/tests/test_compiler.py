@@ -2,10 +2,10 @@
 
 from collections.abc import AsyncIterator, Iterator
 from itertools import pairwise
-from typing import Any, NotRequired
+from typing import Annotated, Any, NotRequired
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic import JsonValue as PydanticJsonValue
 from typing_extensions import TypedDict
 
@@ -20,8 +20,11 @@ from autoagent.core import (
     Operator,
     OperatorContract,
     OutputBindingContext,
+    RetryPolicy,
+    RuntimeAPI,
     Stream,
     StreamContext,
+    Suspension,
     ValueContract,
     Workflow,
     WorkflowCompileError,
@@ -462,3 +465,63 @@ def test_deep_workflow_compiles_iteratively(looped: bool) -> None:
     assert ir.exit_node_ids == (ids[-1],)
     if looped:
         assert ir.loop_regions[0].node_ids == set(ids[1:-1])
+
+
+async def test_explicit_contract_defers_invalid_suspension_target_to_runtime() -> None:
+    calls = []
+
+    def entry(value: int) -> Suspension:
+        calls.append(value)
+        return RuntimeAPI.current().suspend(request=value, output=value)
+
+    compiled = WorkflowCompiler().compile(
+        single(
+            Operator(
+                "wait", entry, OperatorContract(ValueContract(int), ValueContract(int))
+            ),
+            retry=RetryPolicy(3),
+        )
+    )
+    result = await Invocation(compiled, input=4).run()
+    assert result.state.status == "failed" and result.state.suspensions == {}
+    assert [error.phase for error in result.errors] == ["suspension_contract"]
+    assert calls == [4]
+
+
+def test_shared_annotated_alias_or_explicit_contract_resolves_terminal_annotations() -> (
+    None
+):
+    positive = Annotated[int, Field(gt=0)]
+
+    def entry(value: int) -> positive | Suspension:
+        return value
+
+    def shared(value: int, response: int) -> positive:
+        return value + response
+
+    def separate(value: int, response: int) -> Annotated[int, Field(gt=0)]:
+        return value + response
+
+    compiler = WorkflowCompiler()
+    declarations = {"finish": separate}
+    with pytest.raises(WorkflowCompileError, match="Reuse a shared type alias"):
+        compiler.compile(
+            single(Operator("separate", entry, continuations=declarations))
+        )
+    inferred = compiler.compile(
+        single(Operator("shared", entry, continuations={"finish": shared}))
+    )
+    explicit = compiler.compile(
+        single(
+            Operator(
+                "explicit",
+                entry,
+                OperatorContract(ValueContract(int), ValueContract(positive)),
+                declarations,
+            )
+        )
+    )
+    for ir in (inferred, explicit):
+        assert ir.node("work").output_contract.validate(1) == 1
+        with pytest.raises(ValueError):
+            ir.node("work").output_contract.validate(0)
