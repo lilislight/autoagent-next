@@ -1,8 +1,8 @@
 # Phase 3 实现与验证报告 — 工具与权限策略（`tools`）
 
-> 状态：已完成 Phase 3 实现及四轮复审修复（R1、R6–R9、R10–R13、R14–R16、R17–R22），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
+> 状态：已完成 Phase 3 实现及五轮复审修复（R1、R6–R9、R10–R13、R14–R16、R17–R22、R23–R25），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
 >
-> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `bd7147f`（第二轮修复与精简）→ `1e52b4a`（第三轮修复）→ 本轮（第四轮 R17–R22 针对性修复）
+> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `bd7147f`（第二轮修复与精简）→ `1e52b4a`（第三轮修复）→ `94dff63`（第四轮 R17–R22 修复）→ 本轮（第五轮 R23–R25 Provider 针对性修复）
 >
 > 依据文档：`DESIGN.md` §4.3 / §4.6 / §5 / §6、`DECISIONS.md` AD-005–007、`docs/requirements/PHASE3.md`、`docs/reviews/PHASE3-DESIGN-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md`。
 
@@ -21,10 +21,10 @@ packages/autoagent-agent/
 │   │   ├── items.py             # 移除 LLMToolResult.structured_content 与 metadata
 │   │   └── (已删除) tool.py      # 删除旧 models.ToolOutput
 │   ├── providers/
-│   │   ├── _openai_common.py    # R19 OpenAI Strict JSON Schema 完整校验与最小安全转换（462 行）
-│   │   ├── http.py              # R20 Base URL 校验、路径拼接与 Query 合并（562 行）
-│   │   ├── openai_chat.py       # _encode_tool_result 仅消费 content；R18 匿名便携音频回放；R19 strict 上下文（1,136 行）
-│   │   └── openai_responses.py  # _encode_tool_result 仅消费 content；R18/R19/R21/R22 修复（798 行）
+│   │   ├── _openai_common.py    # R19/R25 保守精简的 OpenAI Strict Schema 校验与 additionalProperties 补全（386 行）
+│   │   ├── http.py              # R20/R24 Base URL 校验、raw_path 百分号编码保留拼接与 Query 合并（565 行）
+│   │   ├── openai_chat.py       # _encode_tool_result 仅消费 content；R18/R19/R23 修复（1,144 行）
+│   │   └── openai_responses.py  # _encode_tool_result 仅消费 content；R18/R19/R21/R22/R23 修复（803 行）
 │   └── tools/
 │       ├── __init__.py          # 公开 API 导出（61 行）
 │       ├── _json.py             # 严格 JSON 解析、懒投影事实与无回显 JSON Schema 校验（324 行）
@@ -192,32 +192,67 @@ packages/autoagent-agent/
 
 ---
 
+## 2.8 第五轮针对性修复（R23–R25，仅限 Provider 层）
+
+本轮严格收口于 `providers/`，未触及已通过审查的 `tools/` 模块与 `models/` 模块。
+
+### R23 — Strict Schema 校验绕过被 `provider_options` 覆盖的字段
+
+- **根因**：`openai_chat.py::build_request` 与 `openai_responses.py::build_request` 先编码 `tools` 与 `response_format`/`text`（并触发 `prepare_strict_json_schema`），最后才合并 `provider_options`，导致即使用户已通过 `provider_options` 提供了合法的原生 `tools`/`response_format`/`text` 覆盖配置，仍会因被覆盖的旧字段触发 `ProviderUnsupportedError`。
+- **修复**：
+  - 两个 Adapter 的 `build_request` 提前调用已有的 `collect_provider_options(request.provider_options, protocol=self.protocol, provider_id=provider_id)`（完整保留协议级 < 连接级的既有覆盖优先级）。
+  - 若 `"tools" in overrides`，跳过 `request.tools` 的编码与 Strict Schema 校验；若 `"response_format" in overrides`（Chat）或 `"text" in overrides`（Responses），跳过 `text_format` 的编码与 Strict Schema 校验；随后执行浅合并 `body = {**body, **overrides, "stream": stream}`。
+  - 原生覆盖内容直接透传，不受通用 Strict Schema 转换器限制；非匹配协议/连接或仅覆盖单个字段时，其余未覆盖字段仍按正常规则编码与校验。
+- **回归**：`test_providers_review_regressions.py::test_r23_provider_options_override_bypasses_strict_schema_validation`，参数化覆盖 Chat Completions 与 Responses 两个 Adapter 的全量覆盖、协议级/连接级覆盖优先级、非匹配作用域不误绕过及单字段部分覆盖。
+
+### R24 — HTTP URL 拼接保留百分号编码
+
+- **根因**：`providers/http.py::_HTTPConnection.build_request` 使用 `base.path` 与 `target.path` 字符串拼接路径，而 HTTPX 的 `.path` 属性会对 `%2F` 等百分号编码解码，导致 `/v1/a%2Fb` + `foo%2Fbar` 被破坏为 `/v1/a/b/foo/bar`。
+- **修复**：改用 HTTPX 原生编码路径属性 `copy_with(query=None).raw_path` 与 `base.copy_with(raw_path=joined_raw_path, query=None)` 进行字节级路径拼接，不自行实现 URL 编解码，同时完整保留 R20 的 `base_url` 校验与 `client.params < base_url query < path query < spec.query` 合并优先级。
+- **回归**：`test_providers_review_regressions.py::test_r24_http_url_joining_preserves_percent_encoding`，经 `httpx.MockTransport` 覆盖带 `%2F` 的 `base_url` + 相对/前导斜杠/空路径 + Query 覆盖、含 `%2F`/`%25` 的绝对 URL 路径及外部 `httpx.AsyncClient(base_url=..., params=...)`，同时断言最终 URL 字符串与 `request.url.raw_path` 字节精确一致。
+
+### R25 — 简化 Strict Schema 转换并明确最终转换边界
+
+- **根因**：第四轮在 `_openai_common.py` 中新增了 `_allows_null`、局部 `$ref` 递归追踪及可选 nullable 自动提升至 `required` 的逻辑（Strict Schema 相关代码增至 185 行）；但 JSON Schema 无法区分普通可选 nullable 与 Pydantic `Field(default_factory=...)` 等行为，字段缺失与显式 `null` 并非等价，静默提升至 `required` 会改变原有参数语义。
+- **修复与精简**：
+  - 删除 `_allows_null`、`$defs`/`definitions` 查找表构建、`$ref` 循环跟踪及可选 nullable 自动提升/删 `default` 逻辑，`_openai_common.py` 整体由 462 行精简至 386 行（净减 76 行；Strict Schema 相关代码由 185 行降至 109 行）。
+  - **最终 Strict Schema 转换与校验边界（仅作用于 OpenAI Adapter 的 `strict=True` 路径）**：
+    1. **唯一自动转换（无损）**：在保持输入 Schema 不可变的前提下，为所有对象节点递归补全缺失的 `"additionalProperties": False`（覆盖 `properties`、`$defs`/`definitions`、`items`、`anyOf`/`oneOf`/`allOf`/`prefixItems`）。
+    2. **明确拒绝（抛出 `ProviderUnsupportedError`）**：
+       - 非对象根 Schema（要求根 `type == "object"`）；
+       - 任何显式设置非 `False` 的 `additionalProperties`（如 `True` 或 `dict[str, T]` / typed `**kwargs` 生成的字典 Schema）；
+       - 任何非空 `properties` 中存在未列入 `required` 的属性（包括普通默认值、可选 nullable `T | None = None`、`Field(default_factory=...)` 等，不将可空字段视同缺失）。
+    3. **合法使用路径**：必填可空字段（如 `note: str | None` 无默认值，Pydantic 原生列入 `required`）、空对象（`{"type": "object"}` / `properties: {}`）、`strict=False`，以及通过 `provider_options` 提供的原生覆盖配置均完整支持。
+- **回归**：更新 `test_r6_strict_schema_adds_additional_properties_false_without_mutating_input`（使用必填可空字段 `note: str | None`）与 `test_r19_r25_openai_strict_schema_conservative_boundary`，覆盖 `default_factory`、`T | None = None`、必填 nullable `T | None`、嵌套 `$defs` Schema、`strict=False` 与输入不可变性，配合 R23 覆盖原生 `provider_options` 覆盖。
+
+---
+
 ## 3. 实现精简与源码行数变化分析
 
 ### 3.1 源码行数变化（`wc -l`，含空行与注释）
 
-**Tools 模块（`packages/autoagent-agent/src/autoagent/agent/tools/`）**
+**Tools 模块（`packages/autoagent-agent/src/autoagent/agent/tools/`，第五轮未改动）**
 
-| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 第二轮精简（`bd7147f`） | 第三轮修复（`1e52b4a`） | 第四轮修复（本轮） | 较第三轮变化 |
+| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 第二轮精简（`bd7147f`） | 第三轮修复（`1e52b4a`） | 第四/五轮（当前） | 较第四轮变化 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `tool.py` | 725 | 901 | 798 | 798 | **798** | 0 |
-| `_json.py` | 80 | 234 | 245 | 302 | **324** | +22 |
+| `_json.py` | 80 | 234 | 245 | 302 | **324** | 0 |
 | `policy.py` | 483 | 489 | 480 | 471 | **471** | 0 |
 | `toolset.py` | 86 | 86 | 86 | 86 | **86** | 0 |
 | `__init__.py` | 61 | 61 | 61 | 61 | **61** | 0 |
-| **合计** | **1,435** | **1,771** | **1,670** | **1,718** | **1,740** | **+22** |
+| **合计** | **1,435** | **1,771** | **1,670** | **1,718** | **1,740** | **0** |
 
-**第四轮涉及修改的 Providers 文件（相对 `1e52b4a`）**
+**第四/五轮涉及修改的 Providers 文件**
 
-| 文件 | 第三轮基线（`1e52b4a`） | 第四轮修复（本轮） | 变化 |
-| --- | ---: | ---: | ---: |
-| `providers/_openai_common.py` | 295 | **462** | +167 |
-| `providers/http.py` | 532 | **562** | +30 |
-| `providers/openai_chat.py` | 1,121 | **1,136** | +15 |
-| `providers/openai_responses.py` | 748 | **798** | +50 |
-| **上述 4 文件合计** | **2,696** | **2,958** | **+262** |
+| 文件 | 第三轮基线（`1e52b4a`） | 第四轮修复（`94dff63`） | 第五轮修复（本轮） | 较第四轮变化 |
+| --- | ---: | ---: | ---: | ---: |
+| `providers/_openai_common.py` | 295 | 462 | **386** | **-76** |
+| `providers/http.py` | 532 | 562 | **565** | +3 |
+| `providers/openai_chat.py` | 1,121 | 1,136 | **1,144** | +8 |
+| `providers/openai_responses.py` | 748 | 798 | **803** | +5 |
+| **上述 4 文件合计** | **2,696** | **2,958** | **2,898** | **-60** |
 
-> 说明：第四轮未触及 `models/`、`providers/base.py`、`providers/errors.py`、`providers/sse.py`、`providers/openai_embeddings.py` 与 `packages/autoagent-core/`；Tools 模块仅在 `_json.py` 新增标量归一化（+22 行）与 `tool.py` 1 行 `operation` 归一化，仍低于第一轮修复后的 1,771 行（-31 行）。
+> 说明：第五轮未触及 `tools/`、`models/`、`providers/base.py`、`providers/errors.py`、`providers/sse.py`、`providers/openai_embeddings.py` 与 `packages/autoagent-core/`；Providers 4 个修改文件净精简 60 行（`_openai_common.py` Strict Schema 区域由 185 行精简至 109 行，净减 76 行）。
 
 ### 3.2 删除与合并的机制及所依托的原生能力
 
@@ -270,9 +305,9 @@ packages/autoagent-agent/
 | 验证命令 | 结果 | 说明 |
 | --- | --- | --- |
 | `uv sync --all-packages` | 通过（exit 0） | 锁文件与环境一致 |
-| `uv run pytest packages/autoagent-agent/tests` | 通过（148 passed, 0 warnings） | 新增 R17–R22 全部回归，保留 R1–R16 全部回归 |
-| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（148 passed, 0 warnings） | 独立包依赖隔离验证通过 |
-| `uv run pytest` | 通过（477 passed, 0 warnings） | `autoagent-agent` 148 项 + `autoagent-core` 329 项全部通过 |
+| `uv run pytest packages/autoagent-agent/tests` | 通过（151 passed, 0 warnings） | 新增 R23–R25 全部回归，保留 R1–R22 全部回归 |
+| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（151 passed, 0 warnings） | 独立包依赖隔离验证通过 |
+| `uv run pytest` | 通过（480 passed, 0 warnings） | `autoagent-agent` 151 项 + `autoagent-core` 329 项全部通过 |
 | `uv run ruff check .` | 通过（All checks passed!） | 全仓库 0 lint 问题 |
 | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples` | 通过（40 files already formatted） | 本轮源码、测试与示例全部格式合规 |
 | `uv run ruff format --check .` | 退出码 1（6 处既有只读文档差异） | 见下方披露，未改动任何只读文档 |
@@ -292,4 +327,4 @@ packages/autoagent-agent/
 5. **内部保留名参数叠加多段 `AliasPath`（极端边界）**：普通参数及带字符串别名/`AliasChoices` 的 `_` 前缀参数均能精确对齐 validation schema 与 `facts["args"]`；若对 `_` 前缀参数单独使用多段 `AliasPath("a", "b")`（无任何字符串选择），Pydantic validation schema 与 `project_policy_fact` 均会落在内部生成字段名上，属 Pydantic 自身 `AliasPath` schema 限制，实务中罕见。
 6. **stdlib Dataclass 局部前向注解（极端边界）**：在 `from __future__ import annotations` 下，若普通 stdlib `@dataclasses.dataclass`（非 `@pydantic_dataclass`）的字段别名写在指向函数局部变量的前向注解中，`get_type_hints(cls)` 无法解析局部变量而回退字段名；使用模块级定义或 `@pydantic_dataclass` 均可完全规避。
 7. **外部 `httpx.AsyncClient(base_url=...)` 带 Query 的上游限制（R20）**：若调用方自行构造外部 `httpx.AsyncClient(base_url="https://.../v1?api-version=...")` 且未向 Provider 传入 `base_url`，HTTPX 上游 `_enforce_trailing_slash` 会在客户端初始化时给 query 末尾追加 `/`；外部 Client 的推荐用法是将默认查询参数写在 `httpx.AsyncClient(base_url=..., params=...)` 或直接通过 `HTTPProvider(base_url=...)` 传入。
-8. **OpenAI Strict Schema 转换范围边界（R19）**：`prepare_strict_json_schema` 遵循最小转换与不建立通用 JSON Schema 校验框架的原则，覆盖对象根、嵌套对象、`additionalProperties` 冲突、`required` 与 nullable 最小提升及局部 `#/$defs/` / `#/definitions/` 引用解析；不尝试静态求解任意外部 `$ref`、`allOf`/`not` 组合约束或厂商专有关键字子集，仍可通过 `strict=False` 或 `provider_options` 直接透传底层协议配置。
+8. **OpenAI Strict Schema 转换范围边界（R19/R25 最终边界）**：`prepare_strict_json_schema` 仅对 `strict=True` 的对象节点无损补全 `"additionalProperties": False`，并校验根对象、`additionalProperties` 冲突与 `properties`/`required` 完整对齐；绝不将未列入 `required` 的可选字段（含可空字段与 `default_factory`）自动提升为必填，也不尝试静态求解外部 `$ref`、`allOf`/`not` 或厂商专有关键字子集。如需可选参数或自定义严格 Schema，请声明必填可空字段（`T | None`）、使用 `strict=False`，或通过 `provider_options` 直接覆盖原生请求体字段（R23 已保证不再被通用校验器拦截）。

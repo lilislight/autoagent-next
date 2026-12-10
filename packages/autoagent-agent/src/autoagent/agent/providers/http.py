@@ -256,11 +256,14 @@ class _HTTPConnection:
                 if self._base_url_obj is not None
                 else self.client.base_url
             )
-            rel_path = target.path.lstrip("/")
-            joined_path = (
-                f"{base.path.rstrip('/')}/{rel_path}" if rel_path else base.path
+            base_raw_path = base.copy_with(query=None).raw_path
+            rel_raw_path = target.copy_with(query=None).raw_path.lstrip(b"/")
+            joined_raw_path = (
+                base_raw_path.rstrip(b"/") + b"/" + rel_raw_path
+                if rel_raw_path
+                else base_raw_path
             )
-            url = base.copy_with(path=joined_path, query=None)
+            url = base.copy_with(raw_path=joined_raw_path, query=None)
             params = base.params.merge(target.params)
         if spec.query:
             params = params.merge(spec.query)

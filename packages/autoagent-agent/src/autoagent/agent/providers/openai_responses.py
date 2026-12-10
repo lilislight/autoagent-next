@@ -47,7 +47,6 @@ from autoagent.agent.providers.base import (
     HTTPRequestSpec,
     collect_provider_options,
     extract_request_id,
-    merge_provider_options,
 )
 from autoagent.agent.providers.errors import (
     ProviderError,
@@ -100,6 +99,9 @@ class OpenAIResponsesAdapter:
     def build_request(
         self, request: LLMRequest, *, stream: bool, provider_id: str | None = None
     ) -> HTTPRequestSpec:
+        overrides = collect_provider_options(
+            request.provider_options, protocol=self.protocol, provider_id=provider_id
+        )
         body: dict[str, Any] = {
             "model": request.model,
             "input": self._encode_input(request, provider_id),
@@ -108,7 +110,7 @@ class OpenAIResponsesAdapter:
             body["instructions"] = request.instructions
         elif request.instructions:
             body["instructions"] = "".join(p.text for p in request.instructions)
-        if request.tools:
+        if request.tools and "tools" not in overrides:
             body["tools"] = [
                 {
                     "type": "function",
@@ -144,14 +146,10 @@ class OpenAIResponsesAdapter:
         if effort is not None:
             body["reasoning"] = {"effort": effort}
 
-        self._encode_output_options(body, request, provider_id)
-        body = merge_provider_options(
-            body,
-            request.provider_options,
-            protocol=self.protocol,
-            provider_id=provider_id,
+        self._encode_output_options(
+            body, request, provider_id, skip_text="text" in overrides
         )
-        body["stream"] = stream
+        body = {**body, **overrides, "stream": stream}
         return HTTPRequestSpec(
             method="POST",
             path=self._path,
@@ -553,7 +551,12 @@ class OpenAIResponsesAdapter:
         return obj
 
     def _encode_output_options(
-        self, body: dict[str, Any], request: LLMRequest, provider_id: str | None
+        self,
+        body: dict[str, Any],
+        request: LLMRequest,
+        provider_id: str | None,
+        *,
+        skip_text: bool = False,
     ) -> None:
         opts = request.output_options
         if (
@@ -565,6 +568,8 @@ class OpenAIResponsesAdapter:
                 "OpenAI Responses adapter only supports text output_options directly",
                 provider_id,
             )
+        if skip_text:
+            return
         fmt = opts.text_format
         if isinstance(fmt, LLMJsonFormat):
             body["text"] = {"format": {"type": "json_object"}}

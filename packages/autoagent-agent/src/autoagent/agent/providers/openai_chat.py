@@ -50,7 +50,6 @@ from autoagent.agent.providers.base import (
     HTTPRequestSpec,
     collect_provider_options,
     extract_request_id,
-    merge_provider_options,
 )
 from autoagent.agent.providers.errors import (
     ProviderError,
@@ -188,11 +187,14 @@ class OpenAIChatCompletionsAdapter:
     def build_request(
         self, request: LLMRequest, *, stream: bool, provider_id: str | None = None
     ) -> HTTPRequestSpec:
+        overrides = collect_provider_options(
+            request.provider_options, protocol=self.protocol, provider_id=provider_id
+        )
         body: dict[str, Any] = {
             "model": request.model,
             "messages": self._encode_messages(request, provider_id=provider_id),
         }
-        if request.tools:
+        if request.tools and "tools" not in overrides:
             body["tools"] = [
                 {
                     "type": "function",
@@ -226,17 +228,16 @@ class OpenAIChatCompletionsAdapter:
         if effort is not None:
             body["reasoning_effort"] = effort
 
-        self._encode_output_options(body, request, provider_id=provider_id)
+        self._encode_output_options(
+            body,
+            request,
+            provider_id=provider_id,
+            skip_response_format="response_format" in overrides,
+        )
         if stream and self._include_usage:
             body["stream_options"] = {"include_usage": True}
 
-        body = merge_provider_options(
-            body,
-            request.provider_options,
-            protocol=self.protocol,
-            provider_id=provider_id,
-        )
-        body["stream"] = stream
+        body = {**body, **overrides, "stream": stream}
         return HTTPRequestSpec(
             method="POST",
             path=self._path,
@@ -1102,7 +1103,12 @@ class OpenAIChatCompletionsAdapter:
         return {"role": "tool", "tool_call_id": item.call_id, "content": content}
 
     def _encode_output_options(
-        self, body: dict[str, Any], request: LLMRequest, *, provider_id: str | None
+        self,
+        body: dict[str, Any],
+        request: LLMRequest,
+        *,
+        provider_id: str | None,
+        skip_response_format: bool = False,
     ) -> None:
         opts = request.output_options
         if "image" in opts.modalities or opts.image is not None:
@@ -1114,6 +1120,8 @@ class OpenAIChatCompletionsAdapter:
         if opts.audio is not None:
             body["audio"] = dict(opts.audio)
 
+        if skip_response_format:
+            return
         fmt = opts.text_format
         if isinstance(fmt, LLMJsonFormat):
             body["response_format"] = {"type": "json_object"}

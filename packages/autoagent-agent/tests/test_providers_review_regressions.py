@@ -572,7 +572,7 @@ class _StructuredPayload(BaseModel):
     title: str
     nested: _NestedItem
     items: list[_NestedItem]
-    note: str | None = None
+    note: str | None
 
 
 @pytest.mark.parametrize(
@@ -631,7 +631,6 @@ def test_r6_strict_schema_adds_additional_properties_false_without_mutating_inpu
 
     assert sent_schema["additionalProperties"] is False
     assert set(sent_schema["required"]) == {"title", "nested", "items", "note"}
-    assert "default" not in sent_schema["properties"]["note"]
     assert sent_schema["$defs"]["_NestedItem"]["additionalProperties"] is False
     assert sent_strict_tool["additionalProperties"] is False
     assert sent_strict_tool["properties"]["cfg"]["additionalProperties"] is False
@@ -1744,10 +1743,12 @@ async def test_r18_responses_anonymous_reasoning_replay_normal_and_streaming() -
     "adapter_cls",
     [OpenAIChatCompletionsAdapter, OpenAIResponsesAdapter],
 )
-def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nullable(
+def test_r19_r25_openai_strict_schema_conservative_boundary(
     adapter_cls: type[OpenAIChatCompletionsAdapter] | type[OpenAIResponsesAdapter],
 ) -> None:
-    """R19: OpenAI strict=True enforces required & additionalProperties:false without silently altering semantics."""
+    """R19/R25: OpenAI strict=True only injects additionalProperties:false and rejects optional/nullable/default_factory fields not in required."""
+    from pydantic import Field
+
     from autoagent.agent.tools import FunctionTool
 
     adapter = adapter_cls()
@@ -1757,66 +1758,103 @@ def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nulla
         title: str
         count: int = 1
 
+    class _WithOptionalNull(BaseModel):
+        title: str
+        note: str | None = None
+
+    class _WithDefaultFactory(BaseModel):
+        title: str
+        tags: list[str] | None = Field(default_factory=lambda: ["fallback"])
+
     class _WithDict(BaseModel):
         meta: dict[str, int]
+
+    class _NestedStrict(BaseModel):
+        label: str
+        note: str | None
+
+    class _OuterStrict(BaseModel):
+        item: _NestedStrict
+        items: list[_NestedStrict]
 
     def fn_with_default(query: str, limit: int = 5) -> str:
         return f"{query}:{limit}"
 
+    def fn_with_optional_null(query: str, note: str | None = None) -> str:
+        return f"{query}:{note}"
+
     def fn_with_typed_kwargs(base: int, **weights: int) -> dict[str, int]:
         return {"base": base, **weights}
 
-    def fn_strict_ok(query: str, note: str | None = None) -> str:
+    def fn_strict_ok(query: str, note: str | None) -> str:
         return f"{query}:{note}"
 
-    # 1. FunctionTool with nullable optional (note: str | None = None) converts safely!
+    # 1. Required nullable fields & nested required schemas succeed without mutating inputs.
     ok_tool = FunctionTool(fn_strict_ok, strict=True)
     orig_ok_params = copy.deepcopy(ok_tool.definition.parameters)
+    fmt_nested = LLMJsonSchemaFormat.from_type(_OuterStrict, strict=True)
+    orig_nested = copy.deepcopy(fmt_nested.json_schema)
+
     spec_ok = adapter.build_request(
-        _req("go", tools=(ok_tool.definition,)), stream=False
+        _req(
+            "go",
+            tools=(
+                ok_tool.definition,
+                LLMToolDefinition(
+                    name="empty",
+                    parameters={"type": "object", "properties": {}},
+                    strict=True,
+                ),
+            ),
+            output_options=LLMOutputOptions(text_format=fmt_nested),
+        ),
+        stream=False,
     )
     sent_ok = (
         spec_ok.json_body["tools"][0]["function"]["parameters"]
         if is_chat
         else spec_ok.json_body["tools"][0]["parameters"]
     )
+    sent_empty = (
+        spec_ok.json_body["tools"][1]["function"]["parameters"]
+        if is_chat
+        else spec_ok.json_body["tools"][1]["parameters"]
+    )
+    sent_nested = (
+        spec_ok.json_body["response_format"]["json_schema"]["schema"]
+        if is_chat
+        else spec_ok.json_body["text"]["format"]["schema"]
+    )
     assert sent_ok["additionalProperties"] is False
     assert set(sent_ok["required"]) == {"query", "note"}
-    assert "default" not in sent_ok["properties"]["note"]
+    assert sent_empty["additionalProperties"] is False
+    assert sent_nested["additionalProperties"] is False
+    assert sent_nested["$defs"]["_NestedStrict"]["additionalProperties"] is False
     assert ok_tool.definition.parameters == orig_ok_params
+    assert fmt_nested.json_schema == orig_nested
 
-    # Nullable $ref in $defs also promotes safely!
-    ref_nullable_schema = {
-        "$defs": {"OptStr": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
-        "type": "object",
-        "properties": {"tag": {"$ref": "#/$defs/OptStr"}},
-    }
-    spec_ref = adapter.build_request(
-        _req(
-            "go",
-            output_options=LLMOutputOptions(
-                text_format=LLMJsonSchemaFormat(
-                    name="ref_ok", json_schema=ref_nullable_schema, strict=True
-                )
-            ),
-        ),
-        stream=False,
-    )
-    sent_ref = (
-        spec_ref.json_body["response_format"]["json_schema"]["schema"]
-        if is_chat
-        else spec_ref.json_body["text"]["format"]["schema"]
-    )
-    assert sent_ref["additionalProperties"] is False
-    assert sent_ref["required"] == ["tag"]
-
-    # 2. Incompatible schemas MUST raise ProviderUnsupportedError under strict=True!
+    # 2. Incompatible schemas (including optional nullable & default_factory) MUST raise under strict=True.
     incompatible_schemas = [
         LLMJsonSchemaFormat.from_type(_WithDefault, strict=True).json_schema,
+        LLMJsonSchemaFormat.from_type(_WithOptionalNull, strict=True).json_schema,
+        LLMJsonSchemaFormat.from_type(_WithDefaultFactory, strict=True).json_schema,
         LLMJsonSchemaFormat.from_type(_WithDict, strict=True).json_schema,
         FunctionTool(fn_with_default, strict=True).definition.parameters,
+        FunctionTool(fn_with_optional_null, strict=True).definition.parameters,
         FunctionTool(fn_with_typed_kwargs, strict=True).definition.parameters,
         {"type": "object", "properties": {"opt": {"type": "string"}}},
+        {
+            "$defs": {"OptStr": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+            "type": "object",
+            "properties": {"tag": {"$ref": "#/$defs/OptStr"}},
+        },
+        {
+            "type": "object",
+            "properties": {
+                "child": {"type": "object", "properties": {"x": {"type": "integer"}}}
+            },
+            "required": ["child"],
+        },
         {
             "type": "object",
             "properties": {"a": {"type": "string"}},
@@ -1824,6 +1862,7 @@ def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nulla
             "additionalProperties": True,
         },
         {"type": "array", "items": {"type": "string"}},
+        {"type": ["object", "null"], "properties": {}},
     ]
     for bad_schema in incompatible_schemas:
         with pytest.raises(ProviderUnsupportedError):
@@ -1850,7 +1889,7 @@ def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nulla
                 ),
                 stream=False,
             )
-        # Same schema succeeds when strict=False!
+        # Same schema succeeds when strict=False.
         adapter.build_request(
             _req(
                 "go",
@@ -1867,6 +1906,245 @@ def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nulla
             ),
             stream=False,
         )
+
+
+@pytest.mark.parametrize(
+    "adapter_cls",
+    [OpenAIChatCompletionsAdapter, OpenAIResponsesAdapter],
+)
+def test_r23_provider_options_override_bypasses_strict_schema_validation(
+    adapter_cls: type[OpenAIChatCompletionsAdapter] | type[OpenAIResponsesAdapter],
+) -> None:
+    """R23: Fields replaced by provider_options skip strict schema conversion/validation and honor priority."""
+    adapter = adapter_cls()
+    is_chat = isinstance(adapter, OpenAIChatCompletionsAdapter)
+    fmt_key = "response_format" if is_chat else "text"
+
+    incompatible_schema = {
+        "type": "object",
+        "properties": {"opt": {"type": "string"}},
+    }
+    bad_tool = LLMToolDefinition(
+        name="bad_tool", parameters=incompatible_schema, strict=True
+    )
+    bad_fmt = LLMJsonSchemaFormat(
+        name="bad_fmt", json_schema=incompatible_schema, strict=True
+    )
+
+    proto_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "proto_native",
+                "strict": True,
+                "parameters": {"type": "object", "additionalProperties": True},
+            },
+        }
+        if is_chat
+        else {"type": "web_search_preview"}
+    ]
+    conn_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "conn_native",
+                "strict": True,
+                "parameters": {
+                    "type": "object",
+                    "properties": {"x": {"type": "string"}},
+                },
+            },
+        }
+        if is_chat
+        else {
+            "type": "function",
+            "name": "conn_native",
+            "strict": True,
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}},
+        }
+    ]
+    proto_fmt = (
+        {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "proto_raw",
+                "strict": True,
+                "schema": {"type": "object", "additionalProperties": True},
+            },
+        }
+        if is_chat
+        else {
+            "format": {
+                "type": "json_schema",
+                "name": "proto_raw",
+                "strict": True,
+                "schema": {"type": "object", "additionalProperties": True},
+            }
+        }
+    )
+    conn_fmt = (
+        {"type": "json_object"} if is_chat else {"format": {"type": "json_object"}}
+    )
+
+    # 1. Protocol-level and connection-level overrides skip strict validation & follow priority.
+    req_override = _req(
+        "go",
+        tools=(bad_tool,),
+        output_options=LLMOutputOptions(text_format=bad_fmt),
+        provider_options=(
+            LLMProviderOptions(
+                protocol=adapter.protocol,
+                values={"tools": proto_tools, fmt_key: proto_fmt},
+            ),
+            LLMProviderOptions(
+                protocol=adapter.protocol,
+                provider_id="conn-a",
+                values={"tools": conn_tools, fmt_key: conn_fmt},
+            ),
+        ),
+    )
+    spec_conn = adapter.build_request(req_override, stream=False, provider_id="conn-a")
+    assert spec_conn.json_body["tools"] == conn_tools
+    assert spec_conn.json_body[fmt_key] == conn_fmt
+
+    spec_other = adapter.build_request(
+        req_override, stream=False, provider_id="conn-other"
+    )
+    assert spec_other.json_body["tools"] == proto_tools
+    assert spec_other.json_body[fmt_key] == proto_fmt
+
+    # 2. Non-matching protocol/provider_id does NOT bypass validation.
+    req_wrong_scope = _req(
+        "go",
+        tools=(bad_tool,),
+        provider_options=(
+            LLMProviderOptions(
+                protocol="other.protocol",
+                values={"tools": proto_tools},
+            ),
+            LLMProviderOptions(
+                protocol=adapter.protocol,
+                provider_id="conn-only",
+                values={"tools": conn_tools},
+            ),
+        ),
+    )
+    with pytest.raises(ProviderUnsupportedError):
+        adapter.build_request(req_wrong_scope, stream=False, provider_id="conn-other")
+
+    # 3. Partial override: overriding tools only still validates text_format, and vice versa.
+    with pytest.raises(ProviderUnsupportedError):
+        adapter.build_request(
+            _req(
+                "go",
+                tools=(bad_tool,),
+                output_options=LLMOutputOptions(text_format=bad_fmt),
+                provider_options=(
+                    LLMProviderOptions(
+                        protocol=adapter.protocol, values={"tools": proto_tools}
+                    ),
+                ),
+            ),
+            stream=False,
+        )
+    with pytest.raises(ProviderUnsupportedError):
+        adapter.build_request(
+            _req(
+                "go",
+                tools=(bad_tool,),
+                output_options=LLMOutputOptions(text_format=bad_fmt),
+                provider_options=(
+                    LLMProviderOptions(
+                        protocol=adapter.protocol, values={fmt_key: proto_fmt}
+                    ),
+                ),
+            ),
+            stream=False,
+        )
+
+
+async def test_r24_http_url_joining_preserves_percent_encoding() -> None:
+    """R24: HTTP URL path joining uses HTTPX raw_path and preserves percent-encoding like %2F."""
+    captured: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((str(request.url), request.url.raw_path))
+        return _chat_resp(content="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        # 1. Base URL with %2F + query, relative path with %2F + request query override
+        p1 = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(
+                path="foo%2Fbar", query={"tier": "req", "x": "1"}
+            ),
+            base_url="https://api.example.com/v1/a%2Fb?api-version=2025-01&tier=base",
+            client=client,
+        )
+        await p1.ainvoke(_req("hi"))
+
+        # 2. Leading-slash path with %2F and inline query + query override
+        p2 = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(
+                path="/foo%2Fbar?tier=path&p=2", query={"p": "override"}
+            ),
+            base_url="https://api.example.com/v1/a%2Fb/?api-version=2025-01&tier=base",
+            client=client,
+        )
+        await p2.ainvoke(_req("hi"))
+
+        # 3. Empty path preserves encoded base path and query
+        p3 = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(path=""),
+            base_url="https://api.example.com/v1/a%2Fb?api-version=2025-01",
+            client=client,
+        )
+        await p3.ainvoke(_req("hi"))
+
+        # 4. Absolute URL path preserves %2F and %25 and merges query
+        p4 = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(
+                path="https://other.example.com/v2/c%2Fd/e%25f?a=1&b=2",
+                query={"b": "3"},
+            ),
+            base_url="https://ignored.example.com/v1/x%2Fy",
+            client=client,
+        )
+        await p4.ainvoke(_req("hi"))
+
+    # 5. External client with encoded base_url and client params
+    async with httpx.AsyncClient(
+        base_url="https://api.example.com/v1/a%2Fb",
+        params={"k": "client", "keep": "1"},
+        transport=httpx.MockTransport(handler),
+    ) as ext_client:
+        p5 = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(path="/foo%2Fbar", query={"k": "req"}),
+            client=ext_client,
+        )
+        await p5.ainvoke(_req("hi"))
+
+    assert captured == [
+        (
+            "https://api.example.com/v1/a%2Fb/foo%2Fbar?api-version=2025-01&tier=req&x=1",
+            b"/v1/a%2Fb/foo%2Fbar?api-version=2025-01&tier=req&x=1",
+        ),
+        (
+            "https://api.example.com/v1/a%2Fb/foo%2Fbar?api-version=2025-01&tier=path&p=override",
+            b"/v1/a%2Fb/foo%2Fbar?api-version=2025-01&tier=path&p=override",
+        ),
+        (
+            "https://api.example.com/v1/a%2Fb?api-version=2025-01",
+            b"/v1/a%2Fb?api-version=2025-01",
+        ),
+        (
+            "https://other.example.com/v2/c%2Fd/e%25f?a=1&b=3",
+            b"/v2/c%2Fd/e%25f?a=1&b=3",
+        ),
+        (
+            "https://api.example.com/v1/a%2Fb/foo%2Fbar?k=req&keep=1",
+            b"/v1/a%2Fb/foo%2Fbar?k=req&keep=1",
+        ),
+    ]
 
 
 async def test_r20_http_base_url_query_merging_and_validation() -> None:

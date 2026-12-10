@@ -281,69 +281,28 @@ def prepare_strict_json_schema(
     protocol: str = "openai",
     provider_id: str | None = None,
 ) -> dict[str, Any]:
-    """Prepare a strict OpenAI JSON Schema or raise ProviderUnsupportedError if incompatible.
+    """Prepare an OpenAI strict JSON Schema or raise ProviderUnsupportedError.
 
-    Applies minimal safe transformations without mutating ``schema``:
-    - Requires an object root schema.
-    - Ensures every object sets ``additionalProperties: false``, rejecting explicit
-      ``additionalProperties: true`` or schema dicts (e.g. open/typed dictionaries).
-    - Ensures every object's ``required`` lists all ``properties``, safely promoting
-      optional nullable fields (without non-null defaults) and rejecting optional
-      non-nullable fields or non-null defaults that would change semantics.
+    Only applies the minimal lossless transformation of setting
+    ``additionalProperties: false`` on object nodes (without mutating ``schema``).
+    Rejects non-object roots, open/typed-dict ``additionalProperties``, and any
+    object with properties omitted from ``required`` (including nullable or
+    ``default_factory`` fields, where omission is not equivalent to ``null``).
     """
-    if not isinstance(schema, dict):
-        raise ProviderUnsupportedError(
-            "OpenAI strict schema must be a JSON object schema",
-            provider_id=provider_id,
-            protocol=protocol,
-        )
-    root_type = schema.get("type")
-    if root_type != "object" and not (
-        isinstance(root_type, list) and "object" in root_type
-    ):
+    if not isinstance(schema, dict) or schema.get("type") != "object":
         raise ProviderUnsupportedError(
             "OpenAI strict mode requires a root object schema ('type': 'object')",
             provider_id=provider_id,
             protocol=protocol,
         )
-    defs: dict[str, Any] = {}
-    for key in ("$defs", "definitions"):
-        raw_defs = schema.get(key)
-        if isinstance(raw_defs, dict):
-            defs.update(raw_defs)
     return _prepare_schema_node(
-        schema, defs=defs, protocol=protocol, provider_id=provider_id, path="$"
+        schema, protocol=protocol, provider_id=provider_id, path="$"
     )
-
-
-def _allows_null(
-    node: Any, defs: Mapping[str, Any], seen: frozenset[str] = frozenset()
-) -> bool:
-    if not isinstance(node, dict):
-        return False
-    ref = node.get("$ref")
-    if isinstance(ref, str) and ref not in seen:
-        for prefix in ("#/$defs/", "#/definitions/"):
-            if ref.startswith(prefix):
-                target = defs.get(ref.removeprefix(prefix))
-                if _allows_null(target, defs, seen | {ref}):
-                    return True
-    node_type = node.get("type")
-    if node_type == "null" or (isinstance(node_type, list) and "null" in node_type):
-        return True
-    for key in ("anyOf", "oneOf"):
-        branches = node.get(key)
-        if isinstance(branches, list) and any(
-            _allows_null(branch, defs, seen) for branch in branches
-        ):
-            return True
-    return False
 
 
 def _prepare_schema_node(
     node: Any,
     *,
-    defs: Mapping[str, Any],
     protocol: str,
     provider_id: str | None,
     path: str,
@@ -351,13 +310,9 @@ def _prepare_schema_node(
     if isinstance(node, list):
         return [
             _prepare_schema_node(
-                item,
-                defs=defs,
-                protocol=protocol,
-                provider_id=provider_id,
-                path=f"{path}[{idx}]",
+                item, protocol=protocol, provider_id=provider_id, path=f"{path}[{i}]"
             )
-            for idx, item in enumerate(node)
+            for i, item in enumerate(node)
         ]
     if not isinstance(node, dict):
         return node
@@ -368,7 +323,6 @@ def _prepare_schema_node(
             result[key] = {
                 k: _prepare_schema_node(
                     v,
-                    defs=defs,
                     protocol=protocol,
                     provider_id=provider_id,
                     path=f"{path}.{key}.{k}",
@@ -377,11 +331,7 @@ def _prepare_schema_node(
             }
         elif key == "items" and isinstance(value, (dict, list)):
             result[key] = _prepare_schema_node(
-                value,
-                defs=defs,
-                protocol=protocol,
-                provider_id=provider_id,
-                path=f"{path}.items",
+                value, protocol=protocol, provider_id=provider_id, path=f"{path}.items"
             )
         elif key in {"anyOf", "oneOf", "allOf", "prefixItems"} and isinstance(
             value, list
@@ -389,12 +339,11 @@ def _prepare_schema_node(
             result[key] = [
                 _prepare_schema_node(
                     v,
-                    defs=defs,
                     protocol=protocol,
                     provider_id=provider_id,
-                    path=f"{path}.{key}[{idx}]",
+                    path=f"{path}.{key}[{i}]",
                 )
-                for idx, v in enumerate(value)
+                for i, v in enumerate(value)
             ]
         else:
             result[key] = value
@@ -419,44 +368,19 @@ def _prepare_schema_node(
         props = result.get("properties")
         if isinstance(props, dict) and props:
             raw_required = result.get("required")
-            if raw_required is None:
-                required: list[str] = []
-            elif isinstance(raw_required, list) and all(
+            if not isinstance(raw_required, list) or not all(
                 isinstance(item, str) for item in raw_required
             ):
-                required = list(raw_required)
+                missing = list(props)
             else:
+                req_set = set(raw_required)
+                missing = [name for name in props if name not in req_set]
+            if missing:
                 raise ProviderUnsupportedError(
-                    f"OpenAI strict schema at {path} has non-string 'required' entries",
+                    f"OpenAI strict schema at {path} requires every property in 'required' "
+                    f"(missing: {', '.join(missing)}); declare nullable fields as required, "
+                    "set strict=False, or override via provider_options",
                     provider_id=provider_id,
                     protocol=protocol,
                 )
-            req_set = set(required)
-            for prop_name, prop_schema in props.items():
-                if prop_name in req_set:
-                    continue
-                if (
-                    isinstance(prop_schema, dict)
-                    and "default" in prop_schema
-                    and prop_schema["default"] is not None
-                ):
-                    raise ProviderUnsupportedError(
-                        f"OpenAI strict schema cannot preserve non-null default on optional "
-                        f"property {path}.{prop_name!r}; set strict=False or make it required",
-                        provider_id=provider_id,
-                        protocol=protocol,
-                    )
-                if not _allows_null(prop_schema, defs):
-                    raise ProviderUnsupportedError(
-                        f"OpenAI strict schema requires all properties in 'required', but "
-                        f"optional property {path}.{prop_name!r} is not nullable; set "
-                        "strict=False or make it required/nullable",
-                        provider_id=provider_id,
-                        protocol=protocol,
-                    )
-                if isinstance(prop_schema, dict) and prop_schema.get("default") is None:
-                    prop_schema.pop("default", None)
-                required.append(prop_name)
-                req_set.add(prop_name)
-            result["required"] = required
     return result
