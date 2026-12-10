@@ -52,7 +52,7 @@
 
 ## DEC-005 — 受控业务值与所有权，而非频繁序列化
 
-**状态：已确认。**
+**状态：历史决策；由 DEC-027 替代数据限制、复制与冻结策略；按需编码原则保留。**
 
 决策：选择有限、可安全记录/恢复的业务值模型与显式 ValueContract；可信内部共享不可变快照，对 Handler/外部提供独立值；只有需要记录时才编码。
 
@@ -64,7 +64,7 @@
 
 ## DEC-006 — Context 提交与路由分离
 
-**状态：已确认；Node 完成与 Edge 失败归属由 DEC-022 补充。**
+**状态：已确认；Node 完成与 Edge 失败归属由 DEC-022 补充；编辑机制由 DEC-028 替代，原子提交和路由分离保留。**
 
 决策：OutputBinding 的编辑先局部保存，成功后发布；随后 Condition 读取已提交 Context。若 Condition 失败，不回滚已成功提交的 Binding。失败 Binding 自身的编辑不提交。
 
@@ -196,7 +196,7 @@
 
 具体例子：允许显式契约的长期重复挂起；不强制所有 Operator 正常终止；不因无 Continuation 禁用 RuntimeAPI；缺失注解不等于静态证明非法；不能为修复 Core 契约错误而禁止所有用户 ContractError 重试。
 
-原因：内核的通用性来源于已定义的组合语义，修 Bug 或优化时不应反过来将合法行为判为错误。真正违反已约定的类型、所有权、控制和安全边界仍须拒绝。
+原因：内核的通用性来源于已定义的组合语义，修 Bug 或优化时不应反过来将合法行为判为错误。历史表述中的业务类型及所有权误用拦截由 DEC-027/029 更新；执行协议及安全边界仍须维护。
 
 依据：[根目录 AGENTS.md](../../../AGENTS.md)、[语义保护审查](reviews/PHASE3.1-SEMANTICS-REVIEW.md)。
 
@@ -303,3 +303,29 @@
 后果：逻辑 Commit 与 Snapshot 频率、物理写入批次分离。Recovery 不依赖 Event 日志或全量历史，Core 不承担外部存储及跨 Invocation 管理；不承诺外部副作用 exactly-once。记录方式不预选，先用真实 Core 原型对照 Full Snapshot、State Operation、Hybrid；实验分支不直接合入 core，待报告、审查、负责人选择后再决定合并/移植范围。Timeout、Backoff、记录失败、版本及 Event 序号等细节仍待确认，不因原型假设而成为正式契约。
 
 依据：[DESIGN §12.4](DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。
+
+## DEC-027 — Native Data、语义只读与所有权转移
+
+**状态：负责人已确认目标契约（2026-12-10），分阶段待实现。**
+
+决策：以原生 Python/Pydantic 对象为业务数据表示；Input、Hook 业务值、Result/Request/Event 语义只读。Operator/Continuation/映射/聚合输出、每次 yield、外部 Input/Response、Context 初始值和 Patch 新值等提交后转移所有权，用户不得修改原引用或共享可变子对象。Reducer 局部 State 可写。删除 Frozen 包装及普遍性防御复制；Retry 复用固定只读输入。保留 Core 自身需要的结构隔离、合法并发正确性、结果与事件时间点语义及消费者驱动释放。
+
+原因：Core 是可信开发者 SDK。旧包装影响正常 Python/Pydantic 用法并带来转换成本。独立 Native Value 实验分支方案 C 方向已获认可；Review 核对原始数据 35/35 配置更快（降幅中位数 47.3%），但实验尚有契约回归与未覆盖场景，未独立重跑测试；仅为证据，不合并、不直接移植。新设计进一步改变所有权契约，应重新实现及验证。
+
+## DEC-028 — Live Context 与显式原子 Patch
+
+**状态：负责人已确认，待实现。**
+
+决策：取消 per-Node/Attempt Context snapshot 及递归 COW；所有 Hook 读取 Live Context，语义只读。OutputBinding 返回顶层 Set/Delete Patch 或 None，由 Runtime 在完整验证 Patch 协议后同步原子提交。直接修改 Context 是用户 Bug；不允许为嵌套编辑自动复制。保持 DEC-022 的 Node/Edge 结算关系；Condition 失败不回滚已提交 Binding。Patch 可作为状态变化事实记录，历史 Event 不得引用会被 Runtime 修改的 live 顶层结构。
+
+原因：显式写意图兼顾原子性、简洁性和后续状态记录，不为任意原地修改建设编辑事务系统。频繁大列表追加的成本后续按真实需求评估，不预置 DSL。
+
+## DEC-029 — 执行、类型元数据与序列化解耦
+
+**状态：负责人已确认，待实现。**
+
+决策：不限制 Runtime 业务类型，不重复或防御性校验用户数据，不检查上下游业务类型兼容性；保留单业务输入及双参数 Continuation、类型元数据及必要执行协议。移除 ValueContract 及执行层 Codec；UI Schema 外部按需生成；编码/解码归入 State & Recovery，缺少能力时明确失败，不提前禁止普通执行。原生任意对象能执行不等于承诺其可恢复或资源管理。
+
+原因：数据描述、执行正确性和可序列化性是独立职责，避免 Core 重建 Python/Pydantic 类型系统。全局防御性审查须区分必要协议校验与只为用户误用的保护；未批准的执行语义变更报告 Owner，不擅自删除或新增。
+
+交付：按 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 五阶段重新实现、逐阶段审查验收，历史 Recovery 原型保持其旧基线，正式 Recovery 在新数据模型上重新对齐。

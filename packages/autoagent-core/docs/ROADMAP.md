@@ -23,7 +23,12 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
 | 4.3 | User Event | 已验收：1c573ae |
 | 4.3.1 | EventSink 统一、配置与审查修复 | 已验收：1c573ae |
-| 4.4.0 | Recovery Prototype & Benchmark | 需求已确认，待独立分支实验 |
+| 4.3.2 | Live Context & Context Patch | 需求已确认，待实现 |
+| 4.3.3 | Native Data Model | 规划已确认，待 4.3.2 验收 |
+| 4.3.4 | Data Ownership & Zero Defensive Copy | 规划已确认，待 4.3.3 验收 |
+| 4.3.5 | Contract & Type System Simplification | 规划已确认，待 4.3.4 验收 |
+| 4.3.6 | Defensive Logic Audit & Cleanup | 规划已确认，待 4.3.5 验收 |
+| 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验；正式选型待简化后复测 |
 | 4.4 | State & Recovery | 原型审查后确定正式实现 |
 | 4.5 | Replay & Fork | 规划中 |
 | 4.6 | Lifecycle & Stabilization | 规划中 |
@@ -141,6 +146,16 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 资料：[Phase 4.3.1 需求](requirements/PHASE4.3.1.md) · [实现及 R1–R5 修复报告](reports/REPORT-PHASE4.3.1.md) · DEC-025。
 
+### Core Simplification — Phase 4.3.2–4.3.6
+
+负责人已确认新数据模型原则，目标契约见 DESIGN §2.1/§11、DEC-027–029。此前 Native Value 原型 C 方向获认可，但实验分支仅供参考，不直接合并。按下列顺序从最新已验收 core 重新实现，各阶段单独 commit、报告、Review、Owner 验收；不得连续实施未验收阶段。具体需求、清理清单、迁移边界与验证见 [分阶段需求](requirements/PHASE4.3.2-4.3.6.md)。
+
+- **4.3.2 — Live Context & Context Patch**：消除历史版本及递归 COW；OutputBinding 只返回原子 Set/Delete Patch；保留现阶段其他业务数据校验与隔离。
+- **4.3.3 — Native Data Model**：删除三种业务 Frozen 包装；正常 Python/Pydantic 行为；暂保留旧验证与所有权隔离，独立比较表示成本。
+- **4.3.4 — Data Ownership & Zero Defensive Copy**：全链路语义只读、所有权转移；保留必要框架结构复制，稳定 Result/Event 与数据释放。
+- **4.3.5 — Contract & Type System Simplification**：去除 ValueContract、业务校验/类型白名单/兼容性判断及执行层 Codec，保留调用协议、类型元数据；不建设 Recovery Codec。
+- **4.3.6 — Defensive Logic Audit & Cleanup**：全 Core 防御性逻辑、公开导出/依赖、测试和遗留路径清理；最终功能、性能和集成验证。
+
 ### Phase 4.4 — State & Recovery
 
 合并原先拟分别讨论的 Recoverable State / Checkpoint 与 State Recording / Recovery。目标：定义最小可恢复状态、统一 Commit Point、运行中一致记录与跨进程恢复。先实验，后决定正式方案。
@@ -149,7 +164,7 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 状态：**需求已确认，待实现（独立实验分支）**。从包含本需求的最新 `core` 创建 `core-recovery-prototype`，实现共享真实 Runtime 与相同恢复边界的 Full Snapshot、State Operation、Hybrid，验证恢复正确性、Off 开销、写入及恢复成本。提交原始测量与报告并 push 实验分支，不直接修改或合并 core；由负责人审查后决定正式方案和合并范围。详见 [原型需求](requirements/PHASE4.4.0.md) · DEC-026。
 
-正式 Phase 4.4 的生产接口、记录方式与可靠性策略在原型验收后确认，不把三套实验模式都默认为正式功能。
+旧基线原型按原需求继续独立完成，不中途变更其基线或混合实验变量。正式 Phase 4.4 必须等待 4.3.6 验收，基于新数据模型复核最小状态、Patch、类型元数据和编码失败语义，进行可比复测后确定生产接口、记录方式与可靠性策略；不把三套实验模式都默认为正式功能。
 
 ### Phase 4.5 — Replay & Fork（规划中）
 
@@ -167,6 +182,6 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 ## 8. 下一步
 
-Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。下一步仅启动 [Phase 4.4.0 原型与对照测试](requirements/PHASE4.4.0.md)，在独立分支完成并交审查；不直接开始生产 Recovery 或 Phase 5。
+Phase 4.2（含 4.2.1）及 Phase 4.3（含 4.3.1）已验收结束。下一步仅启动 [Phase 4.3.2](requirements/PHASE4.3.2-4.3.6.md)；后续简化阶段逐一验收再启动。已安排的 Phase 4.4.0 旧基线原型继续独立进行，不直接合入 core；正式 Recovery 与 Phase 5 暂不启动。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
