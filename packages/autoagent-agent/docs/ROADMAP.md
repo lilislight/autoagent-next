@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收 |
 | 2 | Provider 适配层（`providers`） | 否（可并行推进） | 已验收 |
-| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 实现完成，最终复审通过，待负责人验收 |
+| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 已验收 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
 
@@ -47,8 +47,8 @@
 - **目标**：精简工具输出契约；建立统一 Tool、FunctionTool、纯 ToolSet、声明式/函数式 Policy、实例级动态绑定、可选 Operation，以及有效参数与权限执行组合。
 - **约束**：独立于未完成 Core；不引入 ToolContext、审批模式、实际文件/命令/MCP 工具、宿主或编排。通过可执行 examples 验证公开接口组合，参考固定 V2 源码；仅定向变更已批准的 Models/Provider 工具结果接口。
 - **顺序**：3.1 输出契约迁移；3.2 Tool/FunctionTool；3.3 ToolSet；3.4 Policy/Condition；3.5 Operation、绑定与调用组合。可作为一次完整 Phase 3 实现和验收，不要求分别建立框架。
-- **状态**：设计已确认（2026-12-09）；实现及五轮针对性修复完成，最终收口复审通过（2026-12-10，代码基线 `2eea8df`），建议验收，待负责人正式确认。不再安排无具体需求的重复修复或精简。
-- **资料**：[正式需求](requirements/PHASE3.md) · [设计评审](reviews/PHASE3-DESIGN-REVIEW.md) · [设计决策](DECISIONS.md) · [实现报告](reports/REPORT-PHASE3-TOOLS.md) · [第一轮复审](reviews/PHASE3-IMPLEMENTATION-REVIEW.md) · [第二轮复审](reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md) · [最终收口评审](reviews/PHASE3-FINAL-REVIEW.md)。
+- **状态**：已验收（2026-12-10，代码基线 `2eea8df`，最终复审提交 `7f0bdaa`，经负责人明确确认）。保留已知能力边界，不再安排无具体需求的重复修复或精简。
+- **资料**：[正式需求](requirements/PHASE3.md) · [设计评审](reviews/PHASE3-DESIGN-REVIEW.md) · [设计决策](DECISIONS.md) · [实现报告](reports/REPORT-PHASE3-TOOLS.md) · [第一轮复审](reviews/PHASE3-IMPLEMENTATION-REVIEW.md) · [第二轮复审](reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md) · [最终收口评审](reviews/PHASE3-FINAL-REVIEW.md) · [最终验收记录](reviews/PHASE3-FINAL-ACCEPTANCE.md)。
 
 ### Phase 4 — Core 集成与 Agent 编排（待定义）
 
@@ -60,6 +60,6 @@
 
 ## 5. 下一步
 
-1. 依据 [Phase 3 最终收口评审](reviews/PHASE3-FINAL-REVIEW.md) 由负责人确认验收；保持当前基础实现，不再安排无具体需求的重复精简、修复或协议扩展。
-2. Phase 3 验收后，结合 core 实际进度讨论 Phase 4 的最小可执行 Agent 编排，使用真实组合验证 Models、Provider 与 Tools；具体设计另行确认。
-3. 已知能力边界保留在收口评审中，后续实际集成中发现的明确缺陷或具体兼容性需求按增量流程处理。
+1. Phase 1–3 已验收，保持当前基础实现，不再安排无具体需求的重复精简、修复或协议扩展。
+2. 结合 core 实际进度讨论 Phase 4 的最小可执行 Agent 编排，使用真实组合验证 Models、Provider 与 Tools；具体设计另行确认。
+3. 已知能力边界保留在 [最终收口评审](reviews/PHASE3-FINAL-REVIEW.md) 与 [最终验收记录](reviews/PHASE3-FINAL-ACCEPTANCE.md) 中，后续实际集成中发现的明确缺陷或具体兼容性需求按增量流程处理。
