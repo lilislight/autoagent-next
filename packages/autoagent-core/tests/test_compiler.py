@@ -185,14 +185,55 @@ def test_hooks_must_be_synchronous_non_generators(hook: Any, role: str) -> None:
     assert caught.value.code == "HOOK_INVALID"
 
 
-def test_binding_return_annotation_accepts_context_patch_or_none_only() -> None:
+async def test_binding_return_annotation_accepts_context_patch_or_none_only() -> None:
+    from typing import Optional
+
+    class CustomPatch(ContextPatch):
+        pass
+
     def returns_int(ctx: OutputBindingContext) -> int:
         return 1
+
+    def returns_dict(ctx: OutputBindingContext) -> dict[str, Any]:
+        return {}
+
+    def returns_patch_or_int(ctx: OutputBindingContext) -> ContextPatch | int:
+        return 1
+
+    def returns_str_or_none(ctx: OutputBindingContext) -> str | None:
+        return None
 
     def returns_patch(ctx: OutputBindingContext) -> ContextPatch:
         return ContextPatch()
 
     def returns_optional(ctx: OutputBindingContext) -> ContextPatch | None:
+        return None
+
+    def returns_any(ctx: OutputBindingContext) -> Any:
+        return None
+
+    def returns_any_or_none(ctx: OutputBindingContext) -> Any | None:
+        return None
+
+    def returns_optional_any(ctx: OutputBindingContext) -> Optional[Any]:  # noqa: UP045
+        return None
+
+    def returns_subclass(ctx: OutputBindingContext) -> CustomPatch:
+        return CustomPatch(set={"sub": ctx.output})
+
+    def returns_optional_subclass(
+        ctx: OutputBindingContext,
+    ) -> Optional[CustomPatch]:  # noqa: UP045
+        return CustomPatch(set={"sub": ctx.output})
+
+    def returns_annotated_subclass(
+        ctx: OutputBindingContext,
+    ) -> Annotated[CustomPatch | None, "meta"]:
+        return CustomPatch(set={"sub": ctx.output})
+
+    def returns_annotated_any_or_none(
+        ctx: OutputBindingContext,
+    ) -> Annotated[Any, "meta"] | None:
         return None
 
     def returns_none(ctx: OutputBindingContext) -> None:
@@ -201,16 +242,50 @@ def test_binding_return_annotation_accepts_context_patch_or_none_only() -> None:
     def unannotated(ctx: OutputBindingContext):
         return None
 
-    with pytest.raises(
-        WorkflowCompileError, match="OutputBinding must return ContextPatch or None"
+    for invalid in (
+        returns_int,
+        returns_dict,
+        returns_patch_or_int,
+        returns_str_or_none,
     ):
-        WorkflowCompiler().compile(
-            single(Operator("identity", identity), output_binding=returns_int)
-        )
-    for valid in (returns_patch, returns_optional, returns_none, unannotated):
+        with pytest.raises(
+            WorkflowCompileError,
+            match="OutputBinding must return ContextPatch or None",
+        ):
+            WorkflowCompiler().compile(
+                single(Operator("identity", identity), output_binding=invalid)
+            )
+    for valid in (
+        returns_patch,
+        returns_optional,
+        returns_any,
+        returns_any_or_none,
+        returns_optional_any,
+        returns_subclass,
+        returns_optional_subclass,
+        returns_annotated_subclass,
+        returns_annotated_any_or_none,
+        returns_none,
+        unannotated,
+    ):
         WorkflowCompiler().compile(
             single(Operator("identity", identity), output_binding=valid)
         )
+
+    # Confirm a ContextPatch subclass executes end-to-end as well.
+    def read_sub(ctx: InputMappingContext) -> int:
+        return ctx.context["sub"]
+
+    wf = Workflow(
+        "subclass-patch",
+        (
+            Node("a", Operator("identity", identity), output_binding=returns_subclass),
+            Node("b", Operator("identity", identity), input_mapping=read_sub),
+        ),
+        (Edge("ab", "a", "b"),),
+    )
+    res = await Invocation(wf, input=42).run()
+    assert res.state.status == "completed" and res.outputs == {"b": 42}
 
 
 def test_condition_must_return_bool() -> None:

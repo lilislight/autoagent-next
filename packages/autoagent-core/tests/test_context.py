@@ -312,30 +312,103 @@ class UnsupportedDTO(BaseModel):
     value: int
 
 
+class FailingSetMapping(dict[str, Any]):
+    def items(self):  # type: ignore[override]
+        yield ("new", 42)
+        raise RuntimeError("set iteration failed")
+
+
+def failing_delete_iter():
+    yield "drop"
+    raise RuntimeError("delete iteration failed")
+
+
 @pytest.mark.parametrize(
-    "bad_patch",
+    "case_name",
     [
-        {"a": 1},
-        123,
-        ContextPatch(set={"k": 1}, delete=("k",)),
-        ContextPatch(set={1: "bad"}),  # type: ignore[dict-item]
-        ContextPatch(set={"ok": 1, "bad": UnsupportedDTO(value=1)}),
-        ContextPatch(set={"ok": 1, "bad": float("nan")}),
-        ContextPatch(set="not-a-mapping"),  # type: ignore[arg-type]
-        ContextPatch(delete="k"),
-        ContextPatch(delete=b"k"),  # type: ignore[arg-type]
-        ContextPatch(delete={"k": 1}),  # type: ignore[arg-type]
-        ContextPatch(delete=(1,)),  # type: ignore[arg-type]
-        ContextPatch(set={"ok": 1}, delete=("drop", "ok")),
+        "dict_return",
+        "int_return",
+        "same_key_conflict",
+        "non_str_set_key",
+        "model_in_set",
+        "nan_in_set",
+        "non_mapping_set",
+        "str_delete",
+        "bytes_delete",
+        "dict_delete",
+        "non_str_delete_item",
+        "delete_then_conflict",
+        "set_iter_exception",
+        "delete_iter_exception",
+        "binding_raises",
     ],
 )
 async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
-    bad_patch: Any,
+    case_name: str,
 ) -> None:
+    bad_failed = asyncio.Event()
+    order: list[str] = []
+
+    class WatchFailure:
+        runtime_event_enabled = True
+        user_event_enabled = False
+        runtime_level: RuntimeEventLevel = "basic"
+
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            if (
+                event.event_type == "NodeFailed"
+                and event.payload.get("node_id") == "bad"
+            ):
+                order.append("bad_failed")
+                bad_failed.set()
+
+        def append_user_event(self, event: UserEvent) -> None:
+            pytest.fail("User Event collection is disabled.")
+
     def bad_bind(ctx: OutputBindingContext) -> Any:
-        return bad_patch
+        if case_name == "binding_raises":
+            raise ValueError("binding exploded")
+        cases: dict[str, Any] = {
+            "dict_return": {"new": 1},
+            "int_return": 123,
+            "same_key_conflict": ContextPatch(set={"k": 1}, delete=("k",)),
+            "non_str_set_key": ContextPatch(set={"new": 1, 1: "bad"}),  # type: ignore[dict-item]
+            "model_in_set": ContextPatch(
+                set={"new": 1, "bad": UnsupportedDTO(value=1)}
+            ),
+            "nan_in_set": ContextPatch(set={"new": 1, "bad": float("nan")}),
+            "non_mapping_set": ContextPatch(set="not-a-mapping"),  # type: ignore[arg-type]
+            "str_delete": ContextPatch(set={"new": 1}, delete="drop"),
+            "bytes_delete": ContextPatch(set={"new": 1}, delete=b"drop"),  # type: ignore[arg-type]
+            "dict_delete": ContextPatch(set={"new": 1}, delete={"drop": 1}),  # type: ignore[arg-type]
+            "non_str_delete_item": ContextPatch(
+                set={"new": 1},
+                delete=("drop", 1),  # type: ignore[arg-type]
+            ),
+            "delete_then_conflict": ContextPatch(
+                set={"new": 1}, delete=("drop", "new")
+            ),
+            "set_iter_exception": ContextPatch(
+                set=FailingSetMapping({"new": 42}), delete=("drop",)
+            ),
+            "delete_iter_exception": ContextPatch(
+                set={"new": 1}, delete=failing_delete_iter()
+            ),
+        }
+        return cases[case_name]
+
+    async def wait_for_bad_failure(value: int) -> int:
+        await bad_failed.wait()
+        return value
+
+    def peer_condition(ctx: ConditionContext) -> bool:
+        order.append("peer_condition")
+        assert dict(ctx.context) == {"drop": "stay", "orig": 1}
+        assert "new" not in ctx.context and "k" not in ctx.context
+        return True
 
     def peer_read(ctx: InputMappingContext) -> dict[str, Any]:
+        order.append("peer_read")
         return dict(ctx.context)
 
     def peer_op(value: dict[str, Any]) -> dict[str, Any]:
@@ -346,22 +419,157 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
         (
             Node("start", Operator("id", identity)),
             Node("bad", Operator("id", identity), output_binding=bad_bind),
+            Node("peer_gate", Operator("gate", wait_for_bad_failure)),
             Node("peer", Operator("peer", peer_op), input_mapping=peer_read),
         ),
         (
             Edge("e_bad", "start", "bad"),
-            Edge("e_peer", "start", "peer"),
+            Edge("e_gate", "start", "peer_gate"),
+            Edge("e_peer", "peer_gate", "peer", condition=peer_condition),
         ),
         failure_policy="continue_running_branch",
     )
-    inv = Invocation(workflow, input=1, context={"drop": "stay", "orig": 1})
-    state = inv._state
-    result = await inv.run()
+    result = await Invocation(
+        workflow,
+        input=1,
+        context={"drop": "stay", "orig": 1},
+        event_sink=WatchFailure(),
+    ).run()
     assert result.state.status == "failed"
+    assert len(result.errors) == 1
+    assert result.errors[0].node_id == "bad"
     assert result.errors[0].phase == "output_binding"
-    assert state is not None
-    # Neither set nor delete from the invalid patch was applied.
+    assert order == ["bad_failed", "peer_condition", "peer_read"]
     assert result.outputs["peer"] == {"drop": "stay", "orig": 1}
+
+
+async def test_invalid_patch_fail_fast_stops_peer_and_preserves_context() -> None:
+    peer_started = asyncio.Event()
+    observed_after_failure: list[dict[str, Any]] = []
+
+    class CaptureOnFail:
+        runtime_event_enabled = True
+        user_event_enabled = False
+        runtime_level: RuntimeEventLevel = "basic"
+
+        def append_runtime_event(self, event: RuntimeEvent) -> None:
+            if (
+                event.event_type == "NodeFailed"
+                and event.payload.get("node_id") == "bad"
+            ):
+                observed_after_failure.append(dict(state.context))
+
+        def append_user_event(self, event: UserEvent) -> None:
+            pytest.fail("User Event collection is disabled.")
+
+    async def slow_peer(value: int) -> int:
+        peer_started.set()
+        await asyncio.Event().wait()
+        return value
+
+    async def bad_op(value: int) -> int:
+        await peer_started.wait()
+        return value
+
+    def bad_bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"new": 1}, delete=("drop", "new"))
+
+    wf = Workflow(
+        "atomic-fail-fast",
+        (
+            Node("start", Operator("id", identity)),
+            Node("bad", Operator("bad", bad_op), output_binding=bad_bind),
+            Node("peer", Operator("peer", slow_peer)),
+        ),
+        (Edge("eb", "start", "bad"), Edge("ep", "start", "peer")),
+        failure_policy="fail_fast",
+    )
+    inv = Invocation(
+        wf, input=1, context={"drop": "stay", "orig": 1}, event_sink=CaptureOnFail()
+    )
+    state = inv._state
+    assert state is not None
+    res = await inv.run()
+    assert res.state.status == "failed" and res.outputs == {}
+    assert res.errors[0].phase == "output_binding"
+    assert observed_after_failure == [{"drop": "stay", "orig": 1}]
+
+
+async def test_dynamic_mapping_capture_avoids_id_reuse_and_keeps_shared_refs() -> None:
+    from collections.abc import Mapping as MappingABC
+    from types import MappingProxyType
+
+    class DynamicMapping(MappingABC[str, Any]):
+        def __init__(self, prefix: str, count: int) -> None:
+            self._prefix = prefix
+            self._count = count
+
+        def __getitem__(self, key: str) -> Any:
+            idx = int(key.removeprefix(self._prefix))
+            return [idx, {"id": idx}]
+
+        def __iter__(self):
+            return (f"{self._prefix}{i}" for i in range(self._count))
+
+        def __len__(self) -> int:
+            return self._count
+
+    class DynamicDict(dict[str, Any]):
+        def __init__(self, count: int) -> None:
+            super().__init__()
+            self._count = count
+
+        def __iter__(self):
+            return (f"p{i}" for i in range(self._count))
+
+        def items(self):  # type: ignore[override]
+            for i in range(self._count):
+                yield f"p{i}", [i * 10]
+
+    shared = [7, 8]
+
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        # Verify initial dynamic mapping captured distinct values without memo collision.
+        for i in range(8):
+            assert list(ctx.context[f"init{i}"]) == [i, {"id": i}]
+        return ContextPatch(
+            set=DynamicMapping("patch", 8),
+        )
+
+    def bind_nested(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(
+            set={
+                "proxy": MappingProxyType(DynamicDict(8)),
+                "shared_a": shared,
+                "shared_b": shared,
+            }
+        )
+
+    def verify(ctx: InputMappingContext) -> dict[str, Any]:
+        for i in range(8):
+            assert list(ctx.context[f"patch{i}"]) == [i, {"id": i}]
+            assert list(ctx.context["proxy"][f"p{i}"]) == [i * 10]
+        # Legitimate shared reference still reuses the same frozen object.
+        assert ctx.context["shared_a"] is ctx.context["shared_b"]
+        assert list(ctx.context["shared_a"]) == [7, 8]
+        return {"ok": 1}
+
+    def echo_dict(value: dict[str, Any]) -> dict[str, Any]:
+        return value
+
+    op = Operator("id", identity)
+    wf = Workflow(
+        "dynamic-mapping-capture",
+        (
+            Node("a", op, output_binding=bind),
+            Node("b", op, output_binding=bind_nested),
+            Node("c", Operator("echo", echo_dict), input_mapping=verify),
+        ),
+        (Edge("ab", "a", "b"), Edge("bc", "b", "c")),
+    )
+    result = await Invocation(wf, input=1, context=DynamicMapping("init", 8)).run()
+    assert result.state.status == "completed", result.errors
+    assert result.outputs == {"c": {"ok": 1}}
 
 
 async def test_condition_failure_does_not_rollback_committed_patch() -> None:

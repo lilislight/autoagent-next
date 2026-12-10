@@ -154,7 +154,7 @@ grep -rnE "_MappingEdit|_ListEdit|_editable|_DELETED|edit_context|commit_context
 
 - 基准脚本：[run_phase432_bench.py](../../benchmarks/phase4.3.2-live-context-patch/run_phase432_bench.py)
 - 原始结果：[baseline-2c5c3e8.json](../../benchmarks/phase4.3.2-live-context-patch/baseline-2c5c3e8.json)（基线 `2c5c3e8`，`uses_context_patch=False`）、[candidate-6befee6.json](../../benchmarks/phase4.3.2-live-context-patch/candidate-6befee6.json)（候选 `6befee6`，`uses_context_patch=True`）
-- 运行环境：Python `3.12.16`、`pydantic 2.14.4`、Linux x86_64（16 逻辑 CPU）、同虚拟环境顺序执行、每项 1 次预热 + 5 次正式重复测量；同时记录 Python 堆分配（`tracemalloc` 峰值与释放后驻存）与进程物理内存（`VmRSS` / `ru_maxrss`）。
+- 运行环境：Python `3.12.16`、`pydantic 2.14.4`、Linux x86_64（4 逻辑 CPU）、同虚拟环境顺序执行、每项 1 次预热 + 5 次正式重复测量；同时记录 Python 堆分配（`tracemalloc` 峰值与释放后驻存）与进程物理内存（`VmRSS` / `ru_maxrss`）。
 
 ### 5.2 全量 26 项对照表
 
@@ -226,3 +226,46 @@ uv run --no-sync python packages/autoagent-core/benchmarks/phase4.3.2-live-conte
   --warmups 1 --repeats 5 \
   --output packages/autoagent-core/benchmarks/phase4.3.2-live-context-patch/candidate-6befee6.json
 ```
+
+---
+
+## 8. Review Fix 记录（基线 `37c5133` -> 本次修复提交）
+
+### 8.1 R1（P1）— 修复 Mapping 捕获过程中 `memo` 的对象 ID 复用风险
+
+- **问题复现**：在基线 `37c5133` 上构造动态生成新 `list` 的合法 `Mapping`（`DynamicMapping(5)`，每次 `__getitem__` 返回新 `[int(key)]`），直接调用 `prepare_context(DynamicMapping(5))` 与 `prepare_context_patch(DynamicMapping(5), ())`，复现出错误结果 `{'0': [0], '1': [1], '2': [0], '3': [1], '4': [0]}`。原因在于前一次迭代产生的临时源对象释放后，CPython 立即复用了其内存地址 `id()`，导致 `memo[id(value)]` 错误命中前一项的缓存结果。
+- **修复实现**（[values.py](../../src/autoagent/core/values.py)）：将 `_freeze()`、`prepare_context()`、`prepare_context_patch()` 中的 `memo` 类型从 `dict[int, Any]` 改为 `dict[int, tuple[Any, Any]]`，以 `memo[identity] = (value, result)` 在单次捕获期间保活原始源对象；捕获返回后 `memo` 随即销毁，不延长任何外部对象生命周期。嵌套 `MappingProxyType` 路径经 `_freeze()` 自动受同一机制保护；循环引用检测（`active`）与合法共享引用复用（`memo` 命中）全部保留。
+- **回归测试**（[test_context.py](../../tests/test_context.py)）：新增 `test_dynamic_mapping_capture_avoids_id_reuse_and_keeps_shared_refs`，覆盖初始 Context 的动态 `Mapping`、`ContextPatch.set` 的动态 `Mapping`、嵌套 `MappingProxyType(DynamicDict)` 以及合法重复共享引用（`is` 复用）。
+
+### 8.2 R2（P2）— 修复 `OutputBinding` 返回注解的误拒绝
+
+- **问题原因**：原 `_is_output_binding_return()` 在处理 `Union` 时额外附加了 `and member is not Any`（导致拒绝 `Any | None` / `Optional[Any]`），且仅按精确相等匹配 `ContextPatch`（导致拒绝合法 `ContextPatch` 子类，与 Runtime `issubclass(type(result), ContextPatch)` 协议不一致）。
+- **修复实现**（[compiler.py](../../src/autoagent/core/compiler/compiler.py)）：统一支持 `Any`、`None`/`type(None)`、`ContextPatch` 及其子类（`isinstance(annotation, type) and issubclass(annotation, ContextPatch)`），以及递归支持对应的 `Union`/`UnionType`/`Optional`/`Annotated` 组合；仍拒绝 `int`、`dict[str, Any]`、`ContextPatch | int`、`str | None` 等明确不合法返回注解。
+- **回归测试**（[test_compiler.py](../../tests/test_compiler.py)）：扩展 `test_binding_return_annotation_accepts_context_patch_or_none_only`，覆盖上述所有合法注解与非法注解，并端到端执行返回 `ContextPatch` 子类的 Workflow。
+
+### 8.3 R3（P2）— 修复 Patch 原子性测试的确定性同步时序
+
+- **问题原因**：原 `test_invalid_patch_is_rejected_atomically_without_partial_commit` 中 `bad` 与 `peer` 并行运行，没有保证 `peer` 的读取严格晚于 `bad` 的 `OutputBinding` 失败。
+- **修复实现**（[test_context.py](../../tests/test_context.py)）：改为通过 `RuntimeEvent(level="basic")` Sink 监听 `bad` 的 `NodeFailed` 事件并触发 `asyncio.Event`，由 `peer_gate` 等待该事件后再路由至 `peer`（同时检查 `Condition` 与 `InputMapping` 中的 Context，并断言事件顺序 `["bad_failed", "peer_condition", "peer_read"]`），完全不依赖 `asyncio.sleep`。覆盖非法 `set`、非法 `delete`、同键 `set`/`delete` 冲突、`set`/`delete` 迭代中途异常、`OutputBinding` 自身异常，以及新增 `test_invalid_patch_fail_fast_stops_peer_and_preserves_context` 覆盖 `fail_fast` 策略。
+
+### 8.4 Benchmark 环境修正与 `retry_suspend_respond` ABAB 复测
+
+- **报告环境字段修正**：核实原始 JSON 中 `environment.logical_cpus` 为 `4`，已将 §5.1 中的 `16 逻辑 CPU` 修正为 `4 逻辑 CPU`。
+- **针对性 ABAB 交替复测**（保留历史原始 JSON 不覆盖，新增脚本 [retest_retry_suspend.py](../../benchmarks/phase4.3.2-live-context-patch/retest_retry_suspend.py) 与结果 [retest-retry-suspend.json](../../benchmarks/phase4.3.2-live-context-patch/retest-retry-suspend.json)）：在基线 `2c5c3e8` 与修复后候选之间执行 ABAB 四轮交替测量（每轮 2 预热 + 9 重复，每侧汇总 18 样本）：
+
+| 规模 / 事件级别 | 基线中位数 (ms) | 候选中位数 (ms) | 变化 | 基线各轮中位数 (ms) | 候选各轮中位数 (ms) |
+| --- | ---: | ---: | ---: | --- | --- |
+| `rounds_500 / off` | 9.646 | 9.615 | **-0.31%** | [9.582, 9.673] | [9.824, 9.581] |
+| `rounds_500 / standard` | 24.448 | 24.470 | **+0.09%** | [24.548, 24.306] | [24.341, 24.529] |
+| `rounds_2000 / off` | 36.996 | 36.999 | **+0.01%** | [36.993, 36.999] | [37.127, 36.924] |
+| `rounds_2000 / standard` | 96.416 | 96.562 | **+0.15%** | [95.898, 96.929] | [96.178, 96.912] |
+
+复测证实 `retry_suspend_respond` 在 500 与 2000 规模下均无真实性能退化（-0.31% 至 +0.15%）。
+
+### 8.5 Review Fix 后实际验证结果
+
+- Core 全量测试：`uv run --no-sync pytest packages/autoagent-core/tests -q` -> **698 passed**（3.61s）
+- 隔离包测试：`uv run --isolated --package autoagent-core --with pytest --with pytest-asyncio pytest packages/autoagent-core/tests -q` -> **698 passed**（3.72s）
+- Workspace 全量测试：`uv run --no-sync pytest -q` -> **698 passed**
+- `uv run --no-sync ruff check .` 全部通过；变更 Python 文件 `ruff format --check` 全部通过；`uv build --package autoagent-core` 构建成功。
+

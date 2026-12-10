@@ -247,13 +247,12 @@ def _is_output_binding_return(annotation: Any) -> bool:
     origin = get_origin(annotation)
     if origin is Annotated:
         return _is_output_binding_return(get_args(annotation)[0])
-    if annotation in (Any, None, type(None), ContextPatch):
+    if annotation in (Any, None, type(None)):
+        return True
+    if isinstance(annotation, type) and issubclass(annotation, ContextPatch):
         return True
     if origin in (Union, UnionType):
-        return all(
-            _is_output_binding_return(member) and member is not Any
-            for member in get_args(annotation)
-        )
+        return all(_is_output_binding_return(member) for member in get_args(annotation))
     return False
 
 

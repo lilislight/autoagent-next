@@ -158,7 +158,12 @@ def freeze(value: Any, *, typed: bool = False) -> Any:
     return _freeze(value, typed, set(), {})
 
 
-def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> Any:
+def _freeze(
+    value: Any,
+    typed: bool,
+    active: set[int],
+    memo: dict[int, tuple[Any, Any]],
+) -> Any:
     kind = type(value)
     if kind is str or kind is int or kind is bool or value is None:
         return value
@@ -178,8 +183,9 @@ def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> 
     identity = id(value)
     if identity in active:
         raise ContractError("Workflow values cannot contain reference cycles.")
-    if identity in memo:
-        return memo[identity]
+    cached = memo.get(identity)
+    if cached is not None:
+        return cached[1]
     active.add(identity)
     try:
 
@@ -219,7 +225,9 @@ def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> 
         else:
             name = type.__getattribute__(kind, "__name__")
             raise ContractError(f"{name} is not a supported workflow value.")
-        memo[identity] = result
+        # Keep the source object alive for the capture duration so CPython
+        # cannot reuse its id() for later dynamically created temporary values.
+        memo[identity] = (value, result)
         return result
     finally:
         active.remove(identity)
@@ -281,7 +289,7 @@ def prepare_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(context, Mapping):
         raise ContractError("Invocation context must be a mapping.")
     active = {id(context)}
-    memo: dict[int, Any] = {}
+    memo: dict[int, tuple[Any, Any]] = {}
     items = (
         _proxy_items(context) if type(context) is MappingProxyType else context.items()
     )
@@ -302,7 +310,7 @@ def prepare_context_patch(
     prepared_set: dict[str, Any] = {}
     if sets:
         active = {id(sets)}
-        memo: dict[int, Any] = {}
+        memo: dict[int, tuple[Any, Any]] = {}
         items = _proxy_items(sets) if type(sets) is MappingProxyType else sets.items()
         for key, value in items:
             if type(key) is not str:
