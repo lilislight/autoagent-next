@@ -1,8 +1,8 @@
 # Phase 3 实现与验证报告 — 工具与权限策略（`tools`）
 
-> 状态：已完成 Phase 3 实现及三轮复审修复（R1、R6–R9、R10–R13、R14–R16），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
+> 状态：已完成 Phase 3 实现及四轮复审修复（R1、R6–R9、R10–R13、R14–R16、R17–R22），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
 >
-> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `bd7147f`（第二轮修复与精简）→ 本轮（R14–R16 针对性修复）
+> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `bd7147f`（第二轮修复与精简）→ `1e52b4a`（第三轮修复）→ 本轮（第四轮 R17–R22 针对性修复）
 >
 > 依据文档：`DESIGN.md` §4.3 / §4.6 / §5 / §6、`DECISIONS.md` AD-005–007、`docs/requirements/PHASE3.md`、`docs/reviews/PHASE3-DESIGN-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md`。
 
@@ -21,11 +21,13 @@ packages/autoagent-agent/
 │   │   ├── items.py             # 移除 LLMToolResult.structured_content 与 metadata
 │   │   └── (已删除) tool.py      # 删除旧 models.ToolOutput
 │   ├── providers/
-│   │   ├── openai_chat.py       # _encode_tool_result 仅消费 content
-│   │   └── openai_responses.py  # _encode_tool_result 仅消费 content
+│   │   ├── _openai_common.py    # R19 OpenAI Strict JSON Schema 完整校验与最小安全转换（462 行）
+│   │   ├── http.py              # R20 Base URL 校验、路径拼接与 Query 合并（562 行）
+│   │   ├── openai_chat.py       # _encode_tool_result 仅消费 content；R18 匿名便携音频回放；R19 strict 上下文（1,136 行）
+│   │   └── openai_responses.py  # _encode_tool_result 仅消费 content；R18/R19/R21/R22 修复（798 行）
 │   └── tools/
 │       ├── __init__.py          # 公开 API 导出（61 行）
-│       ├── _json.py             # 严格 JSON 解析、懒投影事实与无回显 JSON Schema 校验（302 行）
+│       ├── _json.py             # 严格 JSON 解析、懒投影事实与无回显 JSON Schema 校验（324 行）
 │       ├── policy.py            # ToolDecision、ToolOperation、Condition（regex 25ms 超时）、ToolPolicy（471 行）
 │       ├── tool.py              # Tool Protocol、FunctionTool、@tool、PreparedToolCall 与组合函数（798 行）
 │       └── toolset.py           # 纯可变工具集合 ToolSet（86 行）
@@ -39,6 +41,7 @@ packages/autoagent-agent/
 └── tests/
     ├── test_models_content_and_items.py
     ├── test_providers_openai_chat.py
+    ├── test_providers_review_regressions.py
     ├── test_tools_function_and_outputs.py
     ├── test_tools_toolset.py
     ├── test_tools_policy.py
@@ -47,8 +50,8 @@ packages/autoagent-agent/
 
 ### 1.2 依赖与公开 API 影响
 
-- **依赖变动**：本轮第二轮修复**未新增、未删减**任何依赖，保持第一轮确认的 `regex>=2024.11.6`（限时正则/glob 匹配）与 `jsonschema>=4.23,<5`（外部独立 Tool 默认 Schema 校验，懒导入且禁止远程 `$ref`）。
-- **公开 API 影响**：公开符号、签名及已批准行为契约完全保持不变；`PreparedToolCall.arguments` 改为按需惰性投影属性，对外部显式传入 `arguments=...` 的自定义 `Tool.prepare()` 完全向后兼容。
+- **依赖变动**：第二、三、四轮修复**均未新增、未删减**任何依赖，保持第一轮确认的 `regex>=2024.11.6`（限时正则/glob 匹配）与 `jsonschema>=4.23,<5`（外部独立 Tool 默认 Schema 校验，懒导入且禁止远程 `$ref`）。
+- **公开 API 影响**：公开符号、签名、Models 与 Tools 契约保持不变；`PreparedToolCall.arguments` 为按需惰性投影属性；本轮 Provider 行为细化对既有 Phase 2 契约的影响详见 §2.7。
 
 ---
 
@@ -116,20 +119,105 @@ packages/autoagent-agent/
 
 ---
 
+## 2.6 第四轮针对性修复（R17–R22）
+
+### R17 — `IntEnum` 与标量子类权限判断绕过
+
+- **根因**：`tools/_json.py::project_policy_fact` 与 `clone_json_value` 直接透传 `isinstance(value, (bool, int, float, str))`，导致 `IntEnum`、`StrEnum` 以及自定义 `int`/`float`/`str` 子类在 `facts["args"]`、`facts["context"]`、`facts["operation"]` 中保留子类运行时类型。由于 `policy.py` 严格使用 `type(actual) not in (int, float)` 与 `_same_json` 区分 `bool` 和 `int`/`float`（R2 既定语义），`IntEnum` 无法命中合法数值规则。
+- **修复**：
+  - 在 `tools/_json.py` 新增 `_normalize_scalar`（处理 `enum.Enum` 解包以及 `bool`/`int`/`float`/`str` 子类向原生 `bool`/`int`/`float`/`str` 归一化，保持 `bool` 与数值互斥、非有限浮点拒绝以及 `1` 与 `1.0` 区分），并在 `clone_json_value` 和 `project_policy_fact` 统一调用。
+  - 在 `tools/tool.py::evaluate_tool_policy` 中对 `facts["operation"]` 同步经过 `clone_json_value(operation.model_dump(mode="json"))`，确保 `args`、`context`、`operation` 三条事实边界全部产出原生 JSON 标量，不放宽 `policy.py` 类型判断。
+- **回归**：`test_tools_composition_and_operations.py::test_r17_enum_and_scalar_subclasses_normalized_across_all_fact_roots`，通过真实 `prepare -> evaluate -> execute` 链路覆盖 `IntEnum`、`StrEnum`、自定义 `int`/`float`/`str` 子类在 `args`、`context`、`operation` 中的数值/等值/范围匹配，同时确认 `bool` 仍不匹配 `0`/`1`、`1` 与 `1.0` 语义不变。
+
+### R18 — Responses 匿名连接无法回放普通 Reasoning（及双 Adapter 同类排查）
+
+- **根因**：`providers/openai_responses.py::_decode_item` 对所有 `type == "reasoning"` 项无条件附加 `LLMNativeData(protocol=..., provider_id=provider_id or "", ...)`；当连接 `provider_id=None`（匿名连接）时，下一轮 `_encode_reasoning` 触发 `assert_native_belongs_to_connection` 拒绝 `provider_id=""` 的原生数据，导致普通明文推理无法在匿名连接上多轮回放。同期排查 `openai_chat.py` 中的 `AudioContent` 存在同类问题（无 `audio.id` 且无扩展字段的便携音频在匿名连接上也附加了 `native`）；双 Adapter 的 `LLMToolCall` 经查仅在存在厂商扩展键时才附加 `native`，无该问题。
+- **修复**：
+  - `providers/openai_responses.py`：引入 `_STD_REASONING_KEYS`；仅当 `provider_id is not None`、或存在 `encrypted_content`、或存在额外厂商键、或 `summary`/`content` 包含无法由通用 `LLMReasoning(summary, text)` 完整表达的非标准条目时才附加 `native`。匿名连接的普通便携推理 `native=None`，可正常回放；`_encode_reasoning` 同时在 `item.summary` 与 `item.text` 共存时完整输出 `summary` 与 `content`。
+  - `providers/openai_chat.py`：引入 `_STD_AUDIO_KEYS`；匿名连接中不含 `audio.id` 且无额外厂商字段的便携 `AudioContent` 设置 `native=None`，而包含服务端 `audio.id`、额外厂商键或命名连接的音频继续保留 `native` 及身份校验。
+  - 保留 `encrypted_content`、`ProviderSource`、厂商扩展字段、未知 `LLMProviderItem` 的跨连接限制与 `LLMNativeData` 公共契约。
+- **回归**：`test_providers_review_regressions.py::test_r18_responses_anonymous_reasoning_replay_normal_and_streaming`，覆盖 Responses 普通与流式普通推理匿名回放、带 `encrypted_content` 推理跨连接拒绝与同命名连接回放、未知扩展键保留，以及 Chat 匿名便携音频回放 vs 带 `audio.id` 跨连接限制。
+
+### R19 — OpenAI Strict JSON Schema 完整性
+
+- **根因**：`providers/_openai_common.py::prepare_strict_json_schema` 此前仅递归补充 `additionalProperties: false`，未校验 OpenAI 官方 Strict Mode / Structured Outputs 要求（对象根、全部 `properties` 必须出现在 `required`、不允许 `additionalProperties: true` 或字典映射 Schema、不支持非 `None` 默认值或非 nullable 可选属性），导致不兼容 Schema 在本地被静默放行并可能被服务端 400 拒绝。
+- **修复**：
+  - 在 `_openai_common.py` 中强化 `prepare_strict_json_schema`（仅作用于 OpenAI Adapter 层的 `strict=True` 路径，不修改 `FunctionTool` 或通用 Models）：
+    - 校验根 Schema 必须为 `object`（支持局部 `#/$defs/` / `#/definitions/` 解析）；
+    - 对所有 `object` 节点检查既有 `additionalProperties`：仅允许未声明或显式为 `False`，对 `additionalProperties: true` 或对象/类型映射（如 `dict[str, T]` / typed `**kwargs`）明确抛出 `ProviderUnsupportedError`；
+    - 对不在 `required` 中的属性：若其 Schema 允许 `null`（`_allows_null`，支持 `type: "null"` / `type: [..., "null"]` / `anyOf` / `oneOf` 及局部 `$ref`）且不存在非 `None` 的 `default`，则安全最小转换——将其加入 `required` 并移除 `"default": None`；否则（非 nullable 可选属性，或携带非 `None` 默认值如 `limit: int = 10`）明确抛出 `ProviderUnsupportedError`，绝不静默改写参数语义；
+    - 保留输入 Schema 不可变性、`strict=False`、以及 `provider_options` 原始覆盖能力；
+    - 在 `openai_chat.py` 与 `openai_responses.py` 调用 `encode_tool_function` / `encode_json_schema_format` 时传递 `protocol` 与 `provider_id`，保证错误上下文完整。
+- **回归**：更新 `test_r6_strict_schema_adds_additional_properties_false_without_mutating_input`（补充 nullable 可选字段提升至 `required` 断言），并新增 `test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nullable`，覆盖嵌套对象、`$defs`、nullable 提升、非空默认值、可选非 nullable、open dict、`dict[str, T]` / typed `**kwargs`、非对象根、Tool Definition 与 Structured Output Schema、`strict=False` 与输入不可变性。
+
+### R20 — HTTP Base URL 校验、路径拼接与 Query 合并
+
+- **根因**：`providers/http.py::_HTTPConnection` 使用 `f"{base_url.rstrip('/')}/{path.lstrip('/')}"` 字符串拼接，当 `base_url` 自带查询参数（如 Azure OpenAI `https://example.openai.azure.com/openai/deployments/gpt-4?api-version=2025-01-01`）时会拼出 `...?api-version=2025-01-01/chat/completions` 的非法 URL；且未拦截空白/非法 `base_url`。
+- **修复**：
+  - 新增 `_parse_base_url`：去除首尾空白校验非空，基于 `httpx.URL` 校验必须是合法 `http`/`https` 且含 `host`，无效配置立即抛出 `ValueError`。
+  - 重写 `_HTTPConnection.build_request`：利用 `httpx.URL` 与 `httpx.QueryParams` 原生操作拼接路径（保留 `base_url` 路径前缀并兼容绝对 URL 与相对路径），按 `client.params` < `base_url` query < `spec.path` query < `spec.query` 的优先级合并查询参数，并将剥离 query 的 `url.copy_with(query=None)` 与合并后的 `params` 传入 `self.client.build_request`（避免 HTTPX 在 `params=None` 时用 `client.params` 覆盖 URL 中的 query）。
+- **回归**：`test_providers_review_regressions.py::test_r20_http_base_url_query_merging_and_validation`，经 `httpx.MockTransport` 覆盖带 query 的 `base_url` 路径拼接、请求级 `spec.query` 覆盖同名参数、自定义相对路径带 query、绝对 URL 不继承 `base_url` 路径/query、外部 `httpx.AsyncClient(base_url=..., params=...)` 复用与合并，以及空白/缺 scheme/缺 host 等无效 `base_url` 拒绝。
+
+### R21 — Responses 流式 `content_index` 拒绝 `bool`
+
+- **根因**：`providers/openai_responses.py::parse_stream` 仅判断 `isinstance(raw_idx, int)`，因 Python 中 `bool` 是 `int` 子类，会接受 `content_index: true/false`。
+- **修复**：收紧为 `isinstance(raw_idx, int) and not isinstance(raw_idx, bool)`，与 `openai_chat.py` 等既有校验保持一致。
+- **回归**：`test_providers_review_regressions.py::test_r21_responses_stream_content_index_rejects_bool` 验证 `content_index: true` / `false` 在文本增量与完成事件中均抛出 `ProviderProtocolError`。
+
+### R22 — 空元组 `instructions=()` 在双 Adapter 间行为一致
+
+- **根因**：`providers/openai_responses.py::build_request` 对 `request.instructions = ()` 使用 `"\n\n".join(())` 发送 `"instructions": ""`，而 `OpenAIChatCompletionsAdapter` 对空元组不生成任何 system 消息。
+- **修复**：调整为 `if isinstance(request.instructions, str): body["instructions"] = request.instructions` / `elif request.instructions: body["instructions"] = "\n\n".join(request.instructions)`，使空元组 `()` 不发送 `instructions` 字段，与 Chat Completions 一致，同时完整保留 `None`（省略）、`""`（显式空串）与非空文本/元组的既有语义。
+- **回归**：`test_providers_review_regressions.py::test_r22_empty_tuple_instructions_consistent_between_chat_and_responses`，对照验证 `None`、`()`、`""`、`"Be brief."`、`("A", "B")` 在 Chat 与 Responses 的编码语义一致。
+
+---
+
+## 2.7 本轮 Provider 修复对已有 Phase 2 契约的影响
+
+本轮 R18–R22 涉及 `providers/` 模块，已逐项核对与 Phase 2 已验收契约的关系：
+
+1. **R19（`strict=True` 契约收紧，最主要影响）**：
+   - Phase 2 原实现（R6）对 `strict=True` 仅递归补充 `additionalProperties: false`，允许包含非 `None` 默认值（如 `count: int = 1`）、非 nullable 可选属性或开放字典的 Schema 通过本地编码，实务中会被 OpenAI Strict Mode 服务端拒绝。
+   - 本轮严格对齐 OpenAI 官方 Strict Mode / Structured Outputs 规范：可无损表达的 nullable 可选属性（无非空默认值）最小提升至 `required` 并去掉 `"default": None`；其余不兼容 Schema 提前在本地抛出 `ProviderUnsupportedError`，不再静默透传或篡改语义。
+   - **已有回归调整**：同步更新原 Phase 2 测试 `test_r6_strict_schema_adds_additional_properties_false_without_mutating_input` 中原含非严格字段（`count: int = 1` 及未列 `required` 的非 nullable `cfg`/`flag`）的正向夹具，并保留其原有的 `additionalProperties: false` 与输入不可变性断言；不兼容场景全面移入 `test_r19_...` 正负对照测试。
+   - `strict=False`（默认）、`provider_options` 原始覆盖、`FunctionTool` Schema 生成与通用 Models 契约**均未改变**。
+2. **R18（匿名连接便携项回放放宽）**：
+   - `provider_id=None` 下，Responses 的普通 `LLMReasoning` 与 Chat 的普通 `AudioContent`（无 `audio.id` / 无扩展键）不再附加空 `provider_id=""` 的 `LLMNativeData`，从而可正常多轮回放；命名连接（`provider_id` 非空）、`encrypted_content`、`ProviderSource`、服务端 `audio.id`、厂商扩展字段及跨连接拒绝契约**完全保持不变**，`LLMNativeData` 类型定义未变。
+3. **R20（`base_url` 构造期校验与查询参数拼接修复）**：
+   - 空白字符串、缺失 scheme/host 等明显非法 `base_url` 现于构造 `HTTPProvider` / `HTTPEmbeddingProvider` 时直接抛出 `ValueError`（此前会延后到请求阶段失败或拼接出非法地址）；带 Query 的合法 `base_url` 由原先错误拼接修正为正确的路径与 Query 合并；绝对 URL、自定义 Path、外部 `httpx.AsyncClient` 等既有契约保持不变。
+4. **R21（流式协议校验对齐）**：
+   - Responses 流式事件中非法布尔 `content_index` 现抛出 `ProviderProtocolError`，与 Phase 2 中 Chat Adapter 对整型字段排除 `bool` 的既有契约对齐。
+5. **R22（空元组 `instructions` 跨 Adapter 对齐）**：
+   - Responses 收到 `instructions=()` 时不再发送 `"instructions": ""`，与 Chat Completions 行为统一；`None`、`""` 与非空文本/元组行为保持不变。
+
+---
+
 ## 3. 实现精简与源码行数变化分析
 
 ### 3.1 源码行数变化（`wc -l`，含空行与注释）
 
-| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 第二轮精简（`bd7147f`） | 第三轮修复（本轮） | 较第二轮变化 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `tool.py` | 725 | 901 | 798 | **798** | 0 |
-| `_json.py` | 80 | 234 | 245 | **302** | +57 |
-| `policy.py` | 483 | 489 | 480 | **471** | **-9** |
-| `toolset.py` | 86 | 86 | 86 | **86** | 0 |
-| `__init__.py` | 61 | 61 | 61 | **61** | 0 |
-| **合计** | **1,435** | **1,771** | **1,670** | **1,718** | **+48** |
+**Tools 模块（`packages/autoagent-agent/src/autoagent/agent/tools/`）**
 
-> 说明：第三轮仅小范围修改 `_json.py`、`policy.py` 与 `tool.py`（`PreparedToolCall.__repr__`），整体较第二轮净增 48 行，仍低于第一轮修复后的 1,771 行（-53 行）。
+| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 第二轮精简（`bd7147f`） | 第三轮修复（`1e52b4a`） | 第四轮修复（本轮） | 较第三轮变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tool.py` | 725 | 901 | 798 | 798 | **798** | 0 |
+| `_json.py` | 80 | 234 | 245 | 302 | **324** | +22 |
+| `policy.py` | 483 | 489 | 480 | 471 | **471** | 0 |
+| `toolset.py` | 86 | 86 | 86 | 86 | **86** | 0 |
+| `__init__.py` | 61 | 61 | 61 | 61 | **61** | 0 |
+| **合计** | **1,435** | **1,771** | **1,670** | **1,718** | **1,740** | **+22** |
+
+**第四轮涉及修改的 Providers 文件（相对 `1e52b4a`）**
+
+| 文件 | 第三轮基线（`1e52b4a`） | 第四轮修复（本轮） | 变化 |
+| --- | ---: | ---: | ---: |
+| `providers/_openai_common.py` | 295 | **462** | +167 |
+| `providers/http.py` | 532 | **562** | +30 |
+| `providers/openai_chat.py` | 1,121 | **1,136** | +15 |
+| `providers/openai_responses.py` | 748 | **798** | +50 |
+| **上述 4 文件合计** | **2,696** | **2,958** | **+262** |
+
+> 说明：第四轮未触及 `models/`、`providers/base.py`、`providers/errors.py`、`providers/sse.py`、`providers/openai_embeddings.py` 与 `packages/autoagent-core/`；Tools 模块仅在 `_json.py` 新增标量归一化（+22 行）与 `tool.py` 1 行 `operation` 归一化，仍低于第一轮修复后的 1,771 行（-31 行）。
 
 ### 3.2 删除与合并的机制及所依托的原生能力
 
@@ -182,13 +270,13 @@ packages/autoagent-agent/
 | 验证命令 | 结果 | 说明 |
 | --- | --- | --- |
 | `uv sync --all-packages` | 通过（exit 0） | 锁文件与环境一致 |
-| `uv run pytest packages/autoagent-agent/tests` | 通过（141 passed, 0 warnings） | 新增 R14–R16 全部回归，保留 R1–R13 全部回归 |
-| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（141 passed, 0 warnings） | 独立包依赖隔离验证通过 |
-| `uv run pytest` | 通过（470 passed, 0 warnings） | `autoagent-agent` 141 项 + `autoagent-core` 329 项全部通过 |
+| `uv run pytest packages/autoagent-agent/tests` | 通过（148 passed, 0 warnings） | 新增 R17–R22 全部回归，保留 R1–R16 全部回归 |
+| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（148 passed, 0 warnings） | 独立包依赖隔离验证通过 |
+| `uv run pytest` | 通过（477 passed, 0 warnings） | `autoagent-agent` 148 项 + `autoagent-core` 329 项全部通过 |
 | `uv run ruff check .` | 通过（All checks passed!） | 全仓库 0 lint 问题 |
 | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples` | 通过（40 files already formatted） | 本轮源码、测试与示例全部格式合规 |
 | `uv run ruff format --check .` | 退出码 1（6 处既有只读文档差异） | 见下方披露，未改动任何只读文档 |
-| `uv build --package autoagent-agent` | 通过（sdist + wheel） | 构建产物正常 |
+| `uv build --package autoagent-agent` | 通过（sdist + wheel） | 构建产物正常（验证后已清理 `dist/`） |
 | 6 个可执行 `examples/*.py`（`-W error`） | 全部通过（exit 0） | 0 警告、全部断言通过 |
 
 > **已有无关格式问题披露**：`uv run ruff format --check .` 报告的 6 个文件均为只读文档内的 Markdown 代码块格式差异（`packages/autoagent-agent/docs/requirements/PHASE3.md`、`packages/autoagent-agent/docs/reviews/PHASE1-REVIEW.md`、`packages/autoagent-agent/docs/reviews/PHASE3-IMPLEMENTATION-REVIEW.md`、`packages/autoagent-agent/docs/reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md`、`packages/autoagent-core/docs/DESIGN.md`、`packages/autoagent-core/docs/reviews/PHASE3.1-SEMANTICS-REVIEW.md`），按仓库规则未做无关清理。
@@ -203,3 +291,5 @@ packages/autoagent-agent/
 4. **R2 与 R5 现状保留**：R2 继续保持 V2 `_same_json` 区分 `1` 与 `1.0` 的语义；R5 继续保留 `from __future__ import annotations` 局部前向注解的调用栈 `f_locals` fallback。
 5. **内部保留名参数叠加多段 `AliasPath`（极端边界）**：普通参数及带字符串别名/`AliasChoices` 的 `_` 前缀参数均能精确对齐 validation schema 与 `facts["args"]`；若对 `_` 前缀参数单独使用多段 `AliasPath("a", "b")`（无任何字符串选择），Pydantic validation schema 与 `project_policy_fact` 均会落在内部生成字段名上，属 Pydantic 自身 `AliasPath` schema 限制，实务中罕见。
 6. **stdlib Dataclass 局部前向注解（极端边界）**：在 `from __future__ import annotations` 下，若普通 stdlib `@dataclasses.dataclass`（非 `@pydantic_dataclass`）的字段别名写在指向函数局部变量的前向注解中，`get_type_hints(cls)` 无法解析局部变量而回退字段名；使用模块级定义或 `@pydantic_dataclass` 均可完全规避。
+7. **外部 `httpx.AsyncClient(base_url=...)` 带 Query 的上游限制（R20）**：若调用方自行构造外部 `httpx.AsyncClient(base_url="https://.../v1?api-version=...")` 且未向 Provider 传入 `base_url`，HTTPX 上游 `_enforce_trailing_slash` 会在客户端初始化时给 query 末尾追加 `/`；外部 Client 的推荐用法是将默认查询参数写在 `httpx.AsyncClient(base_url=..., params=...)` 或直接通过 `HTTPProvider(base_url=...)` 传入。
+8. **OpenAI Strict Schema 转换范围边界（R19）**：`prepare_strict_json_schema` 遵循最小转换与不建立通用 JSON Schema 校验框架的原则，覆盖对象根、嵌套对象、`additionalProperties` 冲突、`required` 与 nullable 最小提升及局部 `#/$defs/` / `#/definitions/` 引用解析；不尝试静态求解任意外部 `$ref`、`allOf`/`not` 组合约束或厂商专有关键字子集，仍可通过 `strict=False` 或 `provider_options` 直接透传底层协议配置。

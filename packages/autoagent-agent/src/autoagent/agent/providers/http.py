@@ -134,6 +134,19 @@ def _decode_error_body(raw_body: bytes) -> Any:
         return raw_body.decode("utf-8", errors="replace")
 
 
+def _parse_base_url(raw: str) -> httpx.URL:
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("base_url must be a non-empty http(s) URL")
+    try:
+        parsed = httpx.URL(cleaned)
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"Invalid base_url: {exc}") from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.host:
+        raise ValueError("base_url must include an http(s) scheme and host")
+    return parsed
+
+
 class _HTTPConnection:
     """Internal composition helper sharing HTTPX client lifecycle and error handling."""
 
@@ -148,12 +161,20 @@ class _HTTPConnection:
         timeout: httpx.Timeout | float | None,
         client: httpx.AsyncClient | None,
     ) -> None:
-        if base_url is None and (client is None or not str(client.base_url)):
-            raise ValueError(
-                "Either base_url or a client with base_url must be provided"
-            )
+        if base_url is not None:
+            parsed_base = _parse_base_url(base_url)
+            self._base_url_obj: httpx.URL | None = parsed_base
+            normalized_base: str | None = str(parsed_base)
+        else:
+            if client is None or not str(client.base_url).strip():
+                raise ValueError(
+                    "Either base_url or a client with base_url must be provided"
+                )
+            _parse_base_url(str(client.base_url))
+            self._base_url_obj = None
+            normalized_base = None
         self.protocol = protocol
-        self.base_url = base_url
+        self.base_url = normalized_base
         self.api_key = api_key
         self.provider_id = provider_id
         self.headers = dict(headers) if headers is not None else {}
@@ -225,15 +246,24 @@ class _HTTPConnection:
         raise error from cause
 
     def build_request(self, spec: HTTPRequestSpec) -> httpx.Request:
-        if spec.path.startswith(("http://", "https://")):
-            url = spec.path
+        target = httpx.URL(spec.path)
+        if target.scheme in {"http", "https"} and target.host:
+            url = target.copy_with(query=None)
+            params = target.params
         else:
             base = (
-                self.base_url
-                if self.base_url is not None
-                else str(self.client.base_url)
+                self._base_url_obj
+                if self._base_url_obj is not None
+                else self.client.base_url
             )
-            url = f"{base.rstrip('/')}/{spec.path.lstrip('/')}"
+            rel_path = target.path.lstrip("/")
+            joined_path = (
+                f"{base.path.rstrip('/')}/{rel_path}" if rel_path else base.path
+            )
+            url = base.copy_with(path=joined_path, query=None)
+            params = base.params.merge(target.params)
+        if spec.query:
+            params = params.merge(spec.query)
 
         headers = httpx.Headers({"Content-Type": "application/json"})
         for key, value in spec.headers.items():
@@ -249,7 +279,7 @@ class _HTTPConnection:
 
         kwargs: dict[str, Any] = {
             "headers": headers,
-            "params": spec.query or None,
+            "params": params or None,
             "json": spec.json_body,
         }
         if self.timeout is not None:

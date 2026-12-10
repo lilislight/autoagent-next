@@ -57,6 +57,7 @@ from autoagent.agent.providers.errors import (
 from autoagent.agent.providers.sse import SSEEvent
 
 _STD_FC_KEYS = frozenset({"id", "type", "call_id", "name", "arguments", "status"})
+_STD_REASONING_KEYS = frozenset({"id", "type", "summary", "content", "status"})
 
 _DELTA_EVENT_MAP: dict[str, tuple[LLMStreamDeltaKind, str | None]] = {
     "response.output_text.delta": ("text", "content_index"),
@@ -103,15 +104,19 @@ class OpenAIResponsesAdapter:
             "model": request.model,
             "input": self._encode_input(request, provider_id),
         }
-        if request.instructions is not None:
-            body["instructions"] = (
-                request.instructions
-                if isinstance(request.instructions, str)
-                else "".join(p.text for p in request.instructions)
-            )
+        if isinstance(request.instructions, str):
+            body["instructions"] = request.instructions
+        elif request.instructions:
+            body["instructions"] = "".join(p.text for p in request.instructions)
         if request.tools:
             body["tools"] = [
-                {"type": "function", **encode_tool_function(t)} for t in request.tools
+                {
+                    "type": "function",
+                    **encode_tool_function(
+                        t, protocol=self.protocol, provider_id=provider_id
+                    ),
+                }
+                for t in request.tools
             ]
         if request.tool_choice is not None:
             body["tool_choice"] = (
@@ -306,7 +311,12 @@ class OpenAIResponsesAdapter:
                         item_key=self._event_item_key(payload),
                         kind=kind,
                         delta=delta,
-                        content_index=raw_idx if isinstance(raw_idx, int) else None,
+                        content_index=(
+                            raw_idx
+                            if isinstance(raw_idx, int)
+                            and not isinstance(raw_idx, bool)
+                            else None
+                        ),
                     )
             elif event_type == "response.output_item.done":
                 raw_item = payload.get("item")
@@ -527,9 +537,15 @@ class OpenAIResponsesAdapter:
                 provider_id,
             )
         summary = [{"type": "summary_text", "text": t} for t in item.summary]
-        if not summary and item.text is not None:
-            summary = [{"type": "summary_text", "text": item.text}]
-        obj: dict[str, Any] = {"type": "reasoning", "summary": summary}
+        obj: dict[str, Any] = {"type": "reasoning"}
+        if summary:
+            obj["summary"] = summary
+            if item.text is not None:
+                obj["content"] = [{"type": "reasoning_text", "text": item.text}]
+        elif item.text is not None:
+            obj["summary"] = [{"type": "summary_text", "text": item.text}]
+        else:
+            obj["summary"] = []
         if item.id is not None:
             obj["id"] = item.id
         if item.encrypted_content is not None:
@@ -554,7 +570,12 @@ class OpenAIResponsesAdapter:
             body["text"] = {"format": {"type": "json_object"}}
         elif isinstance(fmt, LLMJsonSchemaFormat):
             body["text"] = {
-                "format": {"type": "json_schema", **encode_json_schema_format(fmt)}
+                "format": {
+                    "type": "json_schema",
+                    **encode_json_schema_format(
+                        fmt, protocol=self.protocol, provider_id=provider_id
+                    ),
+                }
             }
 
     def _decode_item(
@@ -681,20 +702,49 @@ class OpenAIResponsesAdapter:
                 if isinstance(raw_content, list)
                 else []
             )
+            encrypted_content = (
+                raw["encrypted_content"]
+                if isinstance(raw.get("encrypted_content"), str)
+                else None
+            )
+            has_non_std_summary = not isinstance(raw_summary, list) or any(
+                not isinstance(e, dict)
+                or e.get("type") != "summary_text"
+                or not isinstance(e.get("text"), str)
+                or any(k not in {"type", "text"} for k in e)
+                for e in raw_summary
+            )
+            has_non_std_content = raw_content is not None and (
+                not isinstance(raw_content, list)
+                or any(
+                    not isinstance(e, dict)
+                    or e.get("type") != "reasoning_text"
+                    or not isinstance(e.get("text"), str)
+                    or any(k not in {"type", "text"} for k in e)
+                    for e in raw_content
+                )
+            )
+            needs_native = (
+                provider_id is not None
+                or encrypted_content is not None
+                or any(k not in _STD_REASONING_KEYS for k in raw)
+                or has_non_std_summary
+                or has_non_std_content
+            )
             return (
                 LLMReasoning(
                     text="".join(chunks) if chunks else None,
                     summary=summary,
-                    encrypted_content=(
-                        raw["encrypted_content"]
-                        if isinstance(raw.get("encrypted_content"), str)
-                        else None
-                    ),
+                    encrypted_content=encrypted_content,
                     id=item_id,
-                    native=LLMNativeData(
-                        provider_id=native_pid,
-                        protocol=self.protocol,
-                        payload=dict(raw),
+                    native=(
+                        LLMNativeData(
+                            provider_id=native_pid,
+                            protocol=self.protocol,
+                            payload=dict(raw),
+                        )
+                        if needs_native
+                        else None
                     ),
                 ),
                 [],

@@ -565,7 +565,7 @@ def test_r5_anonymous_connection_blocks_connection_scoped_replay() -> None:
 
 class _NestedItem(BaseModel):
     key: str
-    count: int = 1
+    count: int
 
 
 class _StructuredPayload(BaseModel):
@@ -592,8 +592,13 @@ def test_r6_strict_schema_adds_additional_properties_false_without_mutating_inpu
     tool_params = {
         "type": "object",
         "properties": {
-            "cfg": {"type": "object", "properties": {"flag": {"type": "boolean"}}}
+            "cfg": {
+                "type": "object",
+                "properties": {"flag": {"type": "boolean"}},
+                "required": ["flag"],
+            }
         },
+        "required": ["cfg"],
     }
     orig_tool = copy.deepcopy(tool_params)
 
@@ -625,6 +630,8 @@ def test_r6_strict_schema_adds_additional_properties_false_without_mutating_inpu
     )
 
     assert sent_schema["additionalProperties"] is False
+    assert set(sent_schema["required"]) == {"title", "nested", "items", "note"}
+    assert "default" not in sent_schema["properties"]["note"]
     assert sent_schema["$defs"]["_NestedItem"]["additionalProperties"] is False
     assert sent_strict_tool["additionalProperties"] is False
     assert sent_strict_tool["properties"]["cfg"]["additionalProperties"] is False
@@ -1539,3 +1546,462 @@ async def test_r16_and_section3_valid_post_finish_model_fallback_audio_and_bad_s
             client=client,
         )
         assert (await emb_provider.ainvoke(emb_req)).model == "override-emb"
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Round-4 regressions: R18, R19, R20, R21, R22
+# ---------------------------------------------------------------------------
+
+
+async def test_r18_responses_anonymous_reasoning_replay_normal_and_streaming() -> None:
+    """R18: Ordinary Responses reasoning replays on anonymous connections (normal & streaming);
+    encrypted/vendor reasoning and cross-connection native payloads still require explicit provider_id.
+    """
+    sent_bodies: list[dict[str, Any]] = []
+    plain_reasoning = {
+        "id": "rs_plain",
+        "type": "reasoning",
+        "summary": [{"type": "summary_text", "text": "Step 1"}],
+        "content": [{"type": "reasoning_text", "text": "Detailed thought"}],
+    }
+    plain_resp_payload = {
+        "id": "resp_1",
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [
+            plain_reasoning,
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "Answer"}],
+            },
+        ],
+    }
+    sse_plain = _sse(
+        [
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": plain_reasoning,
+            },
+            {"type": "response.completed", "response": plain_resp_payload},
+        ]
+    )
+    encrypted_resp = {
+        "id": "resp_enc",
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [
+            {
+                "id": "rs_enc",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Hidden"}],
+                "encrypted_content": "gAAAA_opaque",
+            }
+        ],
+    }
+    vendor_resp = {
+        "id": "resp_vendor",
+        "model": "gpt-5",
+        "status": "completed",
+        "output": [
+            {
+                "id": "rs_vendor",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "Custom"}],
+                "vendor_token": "tok_123",
+            }
+        ],
+    }
+
+    responses = [
+        httpx.Response(200, json=plain_resp_payload),  # 1. anon normal
+        httpx.Response(200, json=plain_resp_payload),  # 2. anon normal replay
+        sse_plain,  # 3. anon streaming
+        httpx.Response(200, json=plain_resp_payload),  # 4. anon streaming replay
+        httpx.Response(200, json=encrypted_resp),  # 5. anon encrypted decode
+        httpx.Response(200, json=vendor_resp),  # 6. anon vendor-ext decode
+        httpx.Response(200, json=plain_resp_payload),  # 7. identified decode
+        httpx.Response(200, json=plain_resp_payload),  # 8. identified replay
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return responses.pop(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        anon = HTTPLLMProvider(
+            OpenAIResponsesAdapter(),
+            base_url="https://api.example.com/v1",
+            provider_id=None,
+            client=client,
+        )
+        # 1 & 2: Anonymous normal response -> replay succeeds!
+        r1 = await anon.ainvoke(_req("hi"))
+        assert isinstance(r1.output[0], LLMReasoning)
+        assert r1.output[0].native is None
+        assert r1.output[0].summary == ("Step 1",)
+        assert r1.output[0].text == "Detailed thought"
+        await anon.ainvoke(
+            LLMRequest(
+                model="gpt-5",
+                input=(
+                    *r1.output,
+                    LLMMessage(role="user", content=(TextContent(text="next"),)),
+                ),
+            )
+        )
+        assert sent_bodies[1]["input"][0] == {
+            "type": "reasoning",
+            "id": "rs_plain",
+            "summary": [{"type": "summary_text", "text": "Step 1"}],
+            "content": [{"type": "reasoning_text", "text": "Detailed thought"}],
+        }
+
+        # 3 & 4: Anonymous streaming response -> replay succeeds!
+        _, r_stream = await _collect_stream(anon, _req("hi"))
+        assert isinstance(r_stream.output[0], LLMReasoning)
+        assert r_stream.output[0].native is None
+        await anon.ainvoke(
+            LLMRequest(
+                model="gpt-5",
+                input=(
+                    *r_stream.output,
+                    LLMMessage(role="user", content=(TextContent(text="next"),)),
+                ),
+            )
+        )
+        assert sent_bodies[3]["input"][0]["type"] == "reasoning"
+
+        # 5: Encrypted reasoning on anonymous connection keeps native & rejects anonymous replay.
+        r_enc = await anon.ainvoke(_req("enc"))
+        assert isinstance(r_enc.output[0], LLMReasoning)
+        assert r_enc.output[0].native is not None
+        with pytest.raises(ProviderUnsupportedError):
+            await anon.ainvoke(LLMRequest(model="gpt-5", input=r_enc.output))
+
+        # 6: Vendor-extended reasoning on anonymous connection keeps native & rejects anonymous replay.
+        r_vendor = await anon.ainvoke(_req("vendor"))
+        assert isinstance(r_vendor.output[0], LLMReasoning)
+        assert r_vendor.output[0].native is not None
+        with pytest.raises(ProviderUnsupportedError):
+            await anon.ainvoke(LLMRequest(model="gpt-5", input=r_vendor.output))
+
+        # 7 & 8: Identified connection retains verbatim native & still blocks cross-connection replay.
+        identified = HTTPLLMProvider(
+            OpenAIResponsesAdapter(),
+            base_url="https://api.example.com/v1",
+            provider_id="openai-main",
+            client=client,
+        )
+        other = HTTPLLMProvider(
+            OpenAIResponsesAdapter(),
+            base_url="https://api.example.com/v1",
+            provider_id="openai-other",
+            client=client,
+        )
+        r_id = await identified.ainvoke(_req("id"))
+        assert isinstance(r_id.output[0], LLMReasoning)
+        assert r_id.output[0].native is not None
+        assert r_id.output[0].native.provider_id == "openai-main"
+        await identified.ainvoke(LLMRequest(model="gpt-5", input=r_id.output))
+        with pytest.raises(ProviderUnsupportedError):
+            await other.ainvoke(LLMRequest(model="gpt-5", input=r_id.output))
+
+    # Chat Completions anonymous AudioContent without server id has native=None,
+    # while AudioContent with server id retains native and blocks anonymous replay.
+    chat_adapter = OpenAIChatCompletionsAdapter()
+    portable_audio_resp = chat_adapter.parse_response(
+        _chat_resp(
+            content=None, audio={"data": "V0FW", "transcript": "hi", "format": "wav"}
+        ).json(),
+        request=_req("hi"),
+        provider_id=None,
+    )
+    server_audio_resp = chat_adapter.parse_response(
+        _chat_resp(
+            content=None, audio={"id": "aud_1", "data": "V0FW", "transcript": "hi"}
+        ).json(),
+        request=_req("hi"),
+        provider_id=None,
+    )
+    assert isinstance(portable_audio_resp.output[0], LLMMessage)
+    assert isinstance(portable_audio_resp.output[0].content[0], AudioContent)
+    assert portable_audio_resp.output[0].content[0].native is None
+    assert isinstance(server_audio_resp.output[0], LLMMessage)
+    assert isinstance(server_audio_resp.output[0].content[0], AudioContent)
+    assert server_audio_resp.output[0].content[0].native is not None
+    with pytest.raises(ProviderUnsupportedError):
+        chat_adapter.build_request(
+            LLMRequest(model="gpt-5", input=server_audio_resp.output),
+            stream=False,
+            provider_id=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "adapter_cls",
+    [OpenAIChatCompletionsAdapter, OpenAIResponsesAdapter],
+)
+def test_r19_openai_strict_schema_rejects_incompatible_and_safely_converts_nullable(
+    adapter_cls: type[OpenAIChatCompletionsAdapter] | type[OpenAIResponsesAdapter],
+) -> None:
+    """R19: OpenAI strict=True enforces required & additionalProperties:false without silently altering semantics."""
+    from autoagent.agent.tools import FunctionTool
+
+    adapter = adapter_cls()
+    is_chat = isinstance(adapter, OpenAIChatCompletionsAdapter)
+
+    class _WithDefault(BaseModel):
+        title: str
+        count: int = 1
+
+    class _WithDict(BaseModel):
+        meta: dict[str, int]
+
+    def fn_with_default(query: str, limit: int = 5) -> str:
+        return f"{query}:{limit}"
+
+    def fn_with_typed_kwargs(base: int, **weights: int) -> dict[str, int]:
+        return {"base": base, **weights}
+
+    def fn_strict_ok(query: str, note: str | None = None) -> str:
+        return f"{query}:{note}"
+
+    # 1. FunctionTool with nullable optional (note: str | None = None) converts safely!
+    ok_tool = FunctionTool(fn_strict_ok, strict=True)
+    orig_ok_params = copy.deepcopy(ok_tool.definition.parameters)
+    spec_ok = adapter.build_request(
+        _req("go", tools=(ok_tool.definition,)), stream=False
+    )
+    sent_ok = (
+        spec_ok.json_body["tools"][0]["function"]["parameters"]
+        if is_chat
+        else spec_ok.json_body["tools"][0]["parameters"]
+    )
+    assert sent_ok["additionalProperties"] is False
+    assert set(sent_ok["required"]) == {"query", "note"}
+    assert "default" not in sent_ok["properties"]["note"]
+    assert ok_tool.definition.parameters == orig_ok_params
+
+    # Nullable $ref in $defs also promotes safely!
+    ref_nullable_schema = {
+        "$defs": {"OptStr": {"anyOf": [{"type": "string"}, {"type": "null"}]}},
+        "type": "object",
+        "properties": {"tag": {"$ref": "#/$defs/OptStr"}},
+    }
+    spec_ref = adapter.build_request(
+        _req(
+            "go",
+            output_options=LLMOutputOptions(
+                text_format=LLMJsonSchemaFormat(
+                    name="ref_ok", json_schema=ref_nullable_schema, strict=True
+                )
+            ),
+        ),
+        stream=False,
+    )
+    sent_ref = (
+        spec_ref.json_body["response_format"]["json_schema"]["schema"]
+        if is_chat
+        else spec_ref.json_body["text"]["format"]["schema"]
+    )
+    assert sent_ref["additionalProperties"] is False
+    assert sent_ref["required"] == ["tag"]
+
+    # 2. Incompatible schemas MUST raise ProviderUnsupportedError under strict=True!
+    incompatible_schemas = [
+        LLMJsonSchemaFormat.from_type(_WithDefault, strict=True).json_schema,
+        LLMJsonSchemaFormat.from_type(_WithDict, strict=True).json_schema,
+        FunctionTool(fn_with_default, strict=True).definition.parameters,
+        FunctionTool(fn_with_typed_kwargs, strict=True).definition.parameters,
+        {"type": "object", "properties": {"opt": {"type": "string"}}},
+        {
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "additionalProperties": True,
+        },
+        {"type": "array", "items": {"type": "string"}},
+    ]
+    for bad_schema in incompatible_schemas:
+        with pytest.raises(ProviderUnsupportedError):
+            adapter.build_request(
+                _req(
+                    "go",
+                    tools=(
+                        LLMToolDefinition(
+                            name="bad", parameters=bad_schema, strict=True
+                        ),
+                    ),
+                ),
+                stream=False,
+            )
+        with pytest.raises(ProviderUnsupportedError):
+            adapter.build_request(
+                _req(
+                    "go",
+                    output_options=LLMOutputOptions(
+                        text_format=LLMJsonSchemaFormat(
+                            name="bad", json_schema=bad_schema, strict=True
+                        )
+                    ),
+                ),
+                stream=False,
+            )
+        # Same schema succeeds when strict=False!
+        adapter.build_request(
+            _req(
+                "go",
+                tools=(
+                    LLMToolDefinition(
+                        name="loose", parameters=bad_schema, strict=False
+                    ),
+                ),
+                output_options=LLMOutputOptions(
+                    text_format=LLMJsonSchemaFormat(
+                        name="loose", json_schema=bad_schema, strict=False
+                    )
+                ),
+            ),
+            stream=False,
+        )
+
+
+async def test_r20_http_base_url_query_merging_and_validation() -> None:
+    """R20: Base URL query strings join path properly, merge/override with request query, and reject blank base_url."""
+    for bad_url in ("", "   ", "not-a-url", "ftp://example.com/v1"):
+        with pytest.raises(ValueError):
+            HTTPLLMProvider(OpenAIChatCompletionsAdapter(), base_url=bad_url)
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return _chat_resp(content="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(
+                path="/chat/completions", query={"tier": "override", "extra": "1"}
+            ),
+            base_url="https://api.example.com/openai/deployments/gpt-5?api-version=2025-01&tier=base",
+            client=client,
+        )
+        await provider.ainvoke(_req("hi"))
+
+    async with httpx.AsyncClient(
+        base_url="https://api.example.com/v1",
+        params={"api-version": "2025-01", "tier": "client"},
+        transport=httpx.MockTransport(handler),
+    ) as client_with_base:
+        provider_ext = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(query={"tier": "override", "trace": "on"}),
+            client=client_with_base,
+        )
+        await provider_ext.ainvoke(_req("hi"))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider_abs = HTTPLLMProvider(
+            OpenAIChatCompletionsAdapter(
+                path="https://custom.example.com/v2/chat?a=1&b=2",
+                query={"b": "override", "c": "3"},
+            ),
+            base_url="https://ignored.example.com/v1",
+            client=client,
+        )
+        await provider_abs.ainvoke(_req("hi"))
+
+    assert captured_urls == [
+        "https://api.example.com/openai/deployments/gpt-5/chat/completions?api-version=2025-01&tier=override&extra=1",
+        "https://api.example.com/v1/chat/completions?api-version=2025-01&tier=override&trace=on",
+        "https://custom.example.com/v2/chat?a=1&b=override&c=3",
+    ]
+
+
+async def test_r21_responses_stream_content_index_rejects_bool() -> None:
+    """R21: Responses parse_stream ignores bool content_index / summary_index while keeping int indexes."""
+    sse_resp = _sse(
+        [
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "content_index": True,
+                "delta": "A",
+            },
+            {
+                "type": "response.reasoning_summary_text.delta",
+                "item_id": "rs_1",
+                "summary_index": False,
+                "delta": "B",
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "content_index": 0,
+                "delta": "C",
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "model": "gpt-5",
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "AC"}],
+                        }
+                    ],
+                },
+            },
+        ]
+    )
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return sse_resp
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = HTTPLLMProvider(
+            OpenAIResponsesAdapter(),
+            base_url="https://api.example.com/v1",
+            client=client,
+        )
+        chunks, _ = await _collect_stream(provider, _req("hi"))
+
+    deltas = [c for c in chunks if isinstance(c, LLMStreamDelta)]
+    assert [(d.delta, d.content_index) for d in deltas] == [
+        ("A", None),
+        ("B", None),
+        ("C", 0),
+    ]
+
+
+def test_r22_empty_tuple_instructions_consistent_between_chat_and_responses() -> None:
+    """R22: Empty tuple instructions=() is omitted in both Responses and Chat; '' and text remain intact."""
+    chat = OpenAIChatCompletionsAdapter()
+    responses = OpenAIResponsesAdapter()
+
+    for omitted in (None, ()):
+        req = _req("hi", instructions=omitted)
+        chat_body = chat.build_request(req, stream=False).json_body
+        resp_body = responses.build_request(req, stream=False).json_body
+        assert chat_body is not None and resp_body is not None
+        assert all(m["role"] != "system" for m in chat_body["messages"])
+        assert "instructions" not in resp_body
+
+    req_empty_str = _req("hi", instructions="")
+    chat_empty = chat.build_request(req_empty_str, stream=False).json_body
+    resp_empty = responses.build_request(req_empty_str, stream=False).json_body
+    assert chat_empty is not None and resp_empty is not None
+    assert chat_empty["messages"][0] == {"role": "system", "content": ""}
+    assert resp_empty["instructions"] == ""
+
+    req_tuple = _req(
+        "hi", instructions=(TextContent(text="Be "), TextContent(text="brief."))
+    )
+    resp_tuple = responses.build_request(req_tuple, stream=False).json_body
+    assert resp_tuple is not None and resp_tuple["instructions"] == "Be brief."

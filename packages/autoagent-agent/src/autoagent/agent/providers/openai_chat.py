@@ -94,6 +94,7 @@ _FINISH_REASON_MAP: dict[str, LLMFinishReason] = {
 
 _STD_TC_KEYS = frozenset({"id", "type", "function"})
 _STD_FN_KEYS = frozenset({"name", "arguments"})
+_STD_AUDIO_KEYS = frozenset({"data", "transcript", "format", "mime_type"})
 _GENERATION_DELTA_KEYS = (
     "content",
     "reasoning_content",
@@ -193,7 +194,12 @@ class OpenAIChatCompletionsAdapter:
         }
         if request.tools:
             body["tools"] = [
-                {"type": "function", "function": encode_tool_function(t)}
+                {
+                    "type": "function",
+                    "function": encode_tool_function(
+                        t, protocol=self.protocol, provider_id=provider_id
+                    ),
+                }
                 for t in request.tools
             ]
         if request.tool_choice is not None:
@@ -755,6 +761,9 @@ class OpenAIChatCompletionsAdapter:
 
         raw_audio = message.get("audio")
         if isinstance(raw_audio, dict) and isinstance(raw_audio.get("data"), str):
+            needs_audio_native = provider_id is not None or any(
+                k not in _STD_AUDIO_KEYS for k in raw_audio
+            )
             content_parts.append(
                 AudioContent(
                     source=DataSource(
@@ -766,10 +775,14 @@ class OpenAIChatCompletionsAdapter:
                         if isinstance(raw_audio.get("transcript"), str)
                         else None
                     ),
-                    native=LLMNativeData(
-                        provider_id=native_pid,
-                        protocol=self.protocol,
-                        payload=dict(raw_audio),
+                    native=(
+                        LLMNativeData(
+                            provider_id=native_pid,
+                            protocol=self.protocol,
+                            payload=dict(raw_audio),
+                        )
+                        if needs_audio_native
+                        else None
                     ),
                 )
             )
@@ -1107,7 +1120,9 @@ class OpenAIChatCompletionsAdapter:
         elif isinstance(fmt, LLMJsonSchemaFormat):
             body["response_format"] = {
                 "type": "json_schema",
-                "json_schema": encode_json_schema_format(fmt),
+                "json_schema": encode_json_schema_format(
+                    fmt, protocol=self.protocol, provider_id=provider_id
+                ),
             }
 
     @staticmethod

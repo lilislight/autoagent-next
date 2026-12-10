@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import datetime
+import enum
 import json
 import subprocess
 import sys
@@ -1884,6 +1885,142 @@ async def test_r16_dataclass_aliases_match_schema_and_policy() -> None:
     assert not (await execute_tool_call(t_std, p_std_ok)).is_error
 
     assert executed == [("pyd", 25, "ok", 10), ("std", 15, "go", 2)]
+
+
+async def test_r17_enum_and_scalar_subclasses_normalized_across_all_fact_roots() -> (
+    None
+):
+    """R17: IntEnum/StrEnum and scalar subclasses normalize to native JSON primitives in args, context, and operation."""
+
+    class RiskLevel(enum.IntEnum):
+        LOW = 1
+        HIGH = 10
+
+    class EnvTag(enum.StrEnum):
+        DEV = "dev"
+        PROD = "prod"
+
+    class CustomInt(int):
+        pass
+
+    class CustomFloat(float):
+        pass
+
+    class CustomStr(str):
+        pass
+
+    executed: list[tuple[RiskLevel, EnvTag, bool]] = []
+
+    def resolve_ops(args: dict[str, Any]) -> ToolOperation:
+        return ToolOperation(
+            action="risk.check",
+            attributes={
+                "op_level": RiskLevel.HIGH if args["level"] >= 10 else RiskLevel.LOW,
+                "ratio": CustomFloat(0.95),
+            },
+        )
+
+    def check_risk(
+        level: RiskLevel,
+        env: EnvTag,
+        flag: bool = True,
+    ) -> dict[str, Any]:
+        executed.append((level, env, flag))
+        return {"level": int(level), "env": str(env), "flag": flag}
+
+    policy = ToolPolicy(
+        default="allow",
+        rules=(
+            ToolPolicyRule(
+                id="deny-high-arg",
+                when=FieldCondition(field="args.level", op="gte", value=10),
+                decision="deny",
+                reason="High risk level denied.",
+            ),
+            ToolPolicyRule(
+                id="deny-bool-as-num",
+                when=FieldCondition(field="args.flag", op="gte", value=0),
+                decision="deny",
+                reason="Bool must never match numeric rule.",
+            ),
+            ToolPolicyRule(
+                id="ask-prod-context",
+                when=AllCondition(
+                    all=(
+                        FieldCondition(field="context.tier", op="gte", value=5),
+                        FieldCondition(field="context.score", op="gt", value=9.0),
+                        FieldCondition(field="context.env", op="equals", value="prod"),
+                        FieldCondition(field="context.label", op="equals", value="vip"),
+                    )
+                ),
+                decision="ask",
+                reason="High-tier prod context requires approval.",
+            ),
+            ToolPolicyRule(
+                id="deny-op-level",
+                when=AllCondition(
+                    all=(
+                        FieldCondition(
+                            field="operation.attributes.op_level", op="gte", value=10
+                        ),
+                        FieldCondition(
+                            field="operation.attributes.ratio", op="gt", value=0.5
+                        ),
+                    )
+                ),
+                decision="deny",
+                reason="Operation risk level denied.",
+            ),
+        ),
+    )
+
+    t = FunctionTool(check_risk, policy=policy, operation_resolver=resolve_ops)
+
+    # 1. IntEnum RiskLevel.HIGH (10) triggers numeric gte rule in BOTH args and operation -> deny.
+    p_high = prepare_tool_call(
+        t,
+        LLMToolCall(
+            call_id="r17-1",
+            name="check_risk",
+            arguments='{"level": 10, "env": "dev", "flag": true}',
+        ),
+    )
+    assert p_high.arguments is not None
+    assert type(p_high.arguments["level"]) is int
+    assert type(p_high.arguments["env"]) is str
+    assert type(p_high.arguments["flag"]) is bool
+    d_high = await evaluate_tool_policy(t, p_high)
+    assert d_high.action == "deny" and executed == []
+
+    # 2. Context with IntEnum, CustomFloat, StrEnum, CustomStr triggers numeric & string rules -> ask.
+    p_low = prepare_tool_call(
+        t,
+        LLMToolCall(
+            call_id="r17-2",
+            name="check_risk",
+            arguments='{"level": 1, "env": "dev", "flag": true}',
+        ),
+    )
+    d_ctx = await evaluate_tool_policy(
+        t,
+        p_low,
+        context={
+            "tier": CustomInt(RiskLevel.HIGH),
+            "score": CustomFloat(9.5),
+            "env": EnvTag.PROD,
+            "label": CustomStr("vip"),
+        },
+    )
+    assert d_ctx.action == "ask" and executed == []
+
+    # 3. Low risk in dev context -> bool flag does NOT trigger numeric rule -> allow & handler gets real Enums!
+    d_ok = await evaluate_tool_policy(
+        t, p_low, context={"tier": RiskLevel.LOW, "score": 1.0, "env": EnvTag.DEV}
+    )
+    assert d_ok.action == "allow"
+    res = await execute_tool_call(t, p_low)
+    assert not res.is_error
+    assert executed == [(RiskLevel.LOW, EnvTag.DEV, True)]
 
 
 def test_import_isolation_across_agent_models_and_tools() -> None:

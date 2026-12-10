@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import enum
 import json
 import math
 from collections.abc import Mapping
@@ -94,20 +95,42 @@ def parse_json_object(raw: str) -> dict[str, JsonValue]:
     return decoded
 
 
-def clone_json_value(value: Any) -> Any:
-    """Validate and deeply clone a JSON-compatible value into plain Python containers."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
+_UNSET_SCALAR = object()
+
+
+def _normalize_scalar(value: Any) -> Any:
+    """Normalize Enum and scalar subclasses (e.g. IntEnum, StrEnum) to exact JSON primitives."""
+    if isinstance(value, enum.Enum):
+        return _normalize_scalar(value.value)
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
     if isinstance(value, float):
-        if not math.isfinite(value):
+        f = float(value)
+        if not math.isfinite(f):
             raise ValueError("JSON numbers must be finite.")
-        return value
+        return f
+    if isinstance(value, str):
+        return str(value)
+    return _UNSET_SCALAR
+
+
+def clone_json_value(value: Any) -> Any:
+    """Validate and deeply clone a JSON-compatible value into plain native JSON containers."""
+    scalar = _normalize_scalar(value)
+    if scalar is not _UNSET_SCALAR:
+        return scalar
+    if isinstance(value, enum.Enum):
+        return clone_json_value(value.value)
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise TypeError("JSON object keys must be strings.")
-            out[key] = clone_json_value(item)
+            out[str(key)] = clone_json_value(item)
         return out
     if isinstance(value, (list, tuple)):
         return [clone_json_value(item) for item in value]
@@ -168,12 +191,11 @@ def _project_fields(
 
 def project_policy_fact(value: Any) -> Any:
     """Project validated Python values into faithful JSON facts without display serializers."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("Policy fact numbers must be finite.")
-        return value
+    scalar = _normalize_scalar(value)
+    if scalar is not _UNSET_SCALAR:
+        return scalar
+    if isinstance(value, enum.Enum):
+        return project_policy_fact(value.value)
     if isinstance(value, (Secret, SecretStr, SecretBytes)):
         return project_policy_fact(value.get_secret_value())
     if isinstance(value, RootModel):

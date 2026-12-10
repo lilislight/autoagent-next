@@ -765,7 +765,7 @@ async def evaluate_tool_policy(
             "context": clone_json_value(context_facts) if shared else context_facts,
         }
         if operation is not None:
-            facts["operation"] = operation.model_dump(mode="json")
+            facts["operation"] = clone_json_value(operation.model_dump(mode="json"))
         result = policy(facts)
         if inspect.isawaitable(result):
             result = await result
