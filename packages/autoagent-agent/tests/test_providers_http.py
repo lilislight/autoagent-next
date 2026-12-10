@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
+from pydantic import JsonValue
 
 from autoagent.agent.models import (
     LLMMessage,
@@ -30,7 +31,6 @@ from autoagent.agent.providers import (
     ProviderTimeoutError,
     SSEEvent,
 )
-from autoagent.core import JsonValue
 
 
 class _TrackingStream(httpx.AsyncByteStream):

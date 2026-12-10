@@ -2,11 +2,10 @@
 
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from autoagent.agent.models._base import Model
 from autoagent.agent.models.content import LLMContent
-from autoagent.core import JsonValue
 
 LLMRole = Literal["system", "developer", "user", "assistant"]
 

@@ -7,6 +7,7 @@ from types import TracebackType
 from typing import Any, Protocol, Self
 
 import httpx
+from pydantic import JsonValue
 
 from autoagent.agent.models import LLMRequest, LLMResponse, LLMStreamChunk
 from autoagent.agent.providers.errors import (
@@ -16,7 +17,6 @@ from autoagent.agent.providers.errors import (
     ProviderTimeoutError,
 )
 from autoagent.agent.providers.sse import SSEEvent, iter_sse_events
-from autoagent.core import JsonValue
 
 _REQUEST_ID_HEADERS = ("x-request-id", "openai-request-id", "request-id")
 

@@ -1,10 +1,9 @@
 """Text embedding request and response contracts."""
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from autoagent.agent.models._base import Model
 from autoagent.agent.models.llm import LLMUsage
-from autoagent.core import JsonValue
 
 
 class EmbeddingRequest(Model):

@@ -1,6 +1,6 @@
 """LLM tool definitions, requests, token usage, and responses."""
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, JsonValue, TypeAdapter
 
 from autoagent.agent.models._base import Model
 from autoagent.agent.models.content import (
@@ -15,7 +15,6 @@ from autoagent.agent.models.items import (
     LLMReasoning,
     LLMToolCall,
 )
-from autoagent.core import JsonValue
 
 
 class LLMToolDefinition(Model):

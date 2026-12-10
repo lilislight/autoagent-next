@@ -1,8 +1,10 @@
-"""Unit tests for embedding models, Core ValueContract compatibility, and import isolation."""
+"""Unit tests for embedding models, Pydantic round-trips, and import isolation."""
 
 import json
 import subprocess
 import sys
+
+from pydantic import TypeAdapter
 
 from autoagent.agent.models import (
     AudioContent,
@@ -26,7 +28,6 @@ from autoagent.agent.models import (
     TextContent,
     VideoContent,
 )
-from autoagent.core import ValueContract
 
 
 def test_embedding_request_and_response_round_trip() -> None:
@@ -53,7 +54,7 @@ def test_embedding_request_and_response_round_trip() -> None:
     assert EmbeddingResponse.model_validate_json(resp.model_dump_json()) == resp
 
 
-def test_core_value_contract_capture_materialize_and_serde() -> None:
+def test_models_and_unions_pydantic_json_round_trip() -> None:
     req = LLMRequest(
         model="gpt-5",
         instructions="Follow schema.",
@@ -135,18 +136,17 @@ def test_core_value_contract_capture_materialize_and_serde() -> None:
     ]
 
     for annotation, value in samples:
-        contract = ValueContract(annotation)
-        snapshot = contract.capture(value)
-        materialized = contract.materialize(snapshot)
-        assert materialized == value
-        assert type(materialized) is type(value)
-        assert materialized is not value
+        adapter: TypeAdapter[object] = TypeAdapter(annotation)
+        dumped_py = adapter.dump_python(value, mode="json")
+        restored_py = adapter.validate_python(dumped_py)
+        assert restored_py == value
+        assert type(restored_py) is type(value)
+        assert restored_py is not value
 
-        record = contract.serialize(value)
-        json_wire = json.loads(json.dumps(record, allow_nan=False))
-        restored = contract.deserialize(json_wire)
-        assert restored == value
-        assert type(restored) is type(value)
+        json_wire = json.loads(json.dumps(dumped_py, allow_nan=False))
+        restored_json = adapter.validate_python(json_wire)
+        assert restored_json == value
+        assert type(restored_json) is type(value)
 
 
 def test_import_isolation_and_exports_in_clean_subprocess() -> None:

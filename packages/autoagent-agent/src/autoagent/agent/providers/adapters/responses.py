@@ -5,6 +5,8 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
+from pydantic import JsonValue
+
 from autoagent.agent.models import (
     ImageContent,
     LLMItem,
@@ -24,7 +26,6 @@ from autoagent.agent.models import (
 from autoagent.agent.providers.errors import ProviderAPIError, ProviderProtocolError
 from autoagent.agent.providers.http import HTTPRequestSpec
 from autoagent.agent.providers.sse import SSEEvent
-from autoagent.core import JsonValue
 
 _PROTOCOL = "openai.responses"
 _VALID_ROLES = frozenset({"system", "developer", "user", "assistant"})

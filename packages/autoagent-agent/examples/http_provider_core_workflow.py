@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
+from pydantic import JsonValue
 
 from autoagent.agent.models import (
     LLMMessage,
@@ -26,7 +27,6 @@ from autoagent.agent.providers import (
 from autoagent.core import (
     Edge,
     Invocation,
-    JsonValue,
     Node,
     Operator,
     Stream,
