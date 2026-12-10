@@ -423,7 +423,7 @@ Usage 映射 prompt_tokens → input_tokens、completion_tokens → output_token
 Tools 提供独立的工具定义与执行能力，不绑定特定 Provider、模型、Core Runtime 或 Agent 编排。复用 Phase 1 的 LLMToolDefinition、LLMToolCall、LLMToolResult 与 LLMContent，不新增同义 DTO。
 
 - Phase 3.1：Tool Protocol、FunctionTool 与 @tool，函数参数 Schema、解析校验、执行、结果转换。
-- Phase 3.2：ToolSet，工具集合、动态添加/移除/查找、提供给模型的工具定义。具体契约待设计。
+- Phase 3.2：ToolSet，纯工具集合、动态添加/移除/查找、定义列表、分组与组合；同名工具禁止重复添加，执行时查找当前集合。
 - Phase 3.3：Tool Policy，独立权限判断（allow/ask/deny）。参数事实、默认值与类型转换对权限的影响届时明确；审批、挂起、执行调度由上层 Workflow 编排。
 
 Tool 只负责执行，Policy 只负责决策，ToolSet 只负责集合管理。Phase 3.1 不增加 PreparedToolCall、prepare/execute_prepared、check_permission 或 ToolContext；不为后续权限功能预建中间对象、参数快照或执行接口。外部依赖优先由闭包、绑定方法等普通 Python 机制提供，不引入上下文注入框架。后续策略不得仅凭未经解析的参数与实际生效参数一致的假设作权限判断。
@@ -493,6 +493,48 @@ arguments 是原始 JSON 字符串，解析结果须为 JSON Object（无参函�
 ### 6.6 模块与集成
 
 Phase 3.1 仅新增 tools/__init__.py、base.py、function.py，公开 Tool、FunctionTool、tool。复用现有 Pydantic 与 Models，不增加依赖，不修改 Core 或 Provider。直接将 tool.ainvoke 作为 Core Operator 的执行函数，定义通过 tool.definition 放入 LLMRequest.tools。使用真实 Core Workflow 验证 LLMToolCall → Tool → LLMToolResult 及 Provider 多轮调用；不实现 ReAct Agent、ToolSet、Policy、MCP 或审批流程。详见 [PHASE3.1.md](requirements/PHASE3.1.md)。
+
+### 6.7 ToolSet（Phase 3.2）
+
+ToolSet 为独立、可变的工具集合，持有 Tool 实例，底层使用普通 dict[str, Tool]；不执行工具、不判断权限、不负责调度或生成错误 ToolResult。支持所有满足 Tool Protocol 的实现，不要求继承 FunctionTool。
+
+```python
+class ToolSet:
+    def __init__(self, tools: Iterable[Tool] = ()) -> None: ...
+
+    def add(self, tool: Tool) -> None: ...
+    def remove(self, name: str) -> None: ...
+    def get(self, name: str) -> Tool | None: ...
+
+    @property
+    def definitions(self) -> list[LLMToolDefinition]: ...
+
+    def __iter__(self) -> Iterator[Tool]: ...
+    def __len__(self) -> int: ...
+```
+
+- 工具名称取 tool.definition.name，按原字符串精确匹配，不进行名称改写、命名空间转换或额外名称校验。注册期间名称保持稳定，由工具开发者遵守，不冻结定义或增加运行时一致性检查。
+- 构造与 add 使用相同注册语义：同一个集合内名称重复直接抛 ValueError，即使是同一 Tool 实例也不允许重复添加；拒绝时不覆盖原工具。不同集合可以拥有同名工具，只有组合进入同一集合时才检查冲突。
+- remove 按名称删除，缺失名称抛 KeyError；get 缺失名称返回 None。需要替换工具时，由调用者显式 remove 后 add；不增加 replace/upsert。
+- 迭代返回实际 Tool 实例，顺序为注册顺序；len 返回当前工具数量。definitions 每次从当前集合按注册顺序生成新的 list[LLMToolDefinition]，直接使用 tool.definition，不重新生成 Schema、深拷贝定义或维护第二份索引。已返回的列表不随集合成员变化而增删；其定义对象仍为原生引用。
+- 工具分组以独立 ToolSet 表达，组合通过 Iterable[Tool]、Python 展开语法或 itertools.chain 完成。例如 ToolSet([*filesystem_tools, *terminal_tools])。组合得到成员关系独立的新 ToolSet，复用 Tool 实例；不是对子集合的动态绑定。组合时同名冲突同样抛 ValueError。不新增 ToolGroup、嵌套组树、group_id、namespace、组合 DSL 或专用 merge API。
+- 动态修改立即影响随后对当前 ToolSet 的 get/definitions/迭代访问。LLMRequest.tools 反映构建请求时的定义列表；LLM 返回 ToolCall 后，调用方按 call.name 从执行时的当前集合查找，不冻结之前的集合，不保证曾经提供的工具仍可执行。缺失工具由上层处理；已获取的 Tool 引用不因从集合移除而失效，也不取消在途执行。基础集合不提供跨线程并发保证、锁、版本、事件、审批或快照管理。
+- ToolSet、Tool 实例、函数、Provider 等是运行时资源，不要求直接序列化；后续恢复由外部按业务需要重新绑定。需要保存的调用、结果、定义或工具标识使用已有可序列化 DTO 或明确的业务数据；正常执行不为 Recovery 做额外编码。Phase 3.2 不新增 Codec 或持久化协议。
+
+```python
+filesystem_tools = ToolSet([read_file, write_file])
+search_tools = ToolSet([search_web])
+tools = ToolSet([*filesystem_tools, *search_tools])
+
+request = LLMRequest(model="demo", input=messages, tools=tools.definitions)
+
+# Lookup the current collection when handling a model-emitted call.
+selected = tools.get(call.name)
+if selected is not None:
+    result = await selected.ainvoke(call)
+```
+
+实现仅新增 tools/toolset.py 与更新 tools/__init__.py 的公开导出。使用真实 Core Workflow + 已有 Provider 验证定义列表、动态集合变化与执行时查找；ToolSet 通过闭包/绑定资源提供，不作为恢复数据。参见 [PHASE3.2.md](requirements/PHASE3.2.md)。
 
 ## 7. Core 集成与 Agent 编排
 
