@@ -455,7 +455,15 @@ class Invocation:
         observation = state.observation
         observation.status = status
         if state.recovery is not None and state.recovery.failure is None:
-            state.recovery.commit("boundary")
+            try:
+                state.recovery.commit("boundary")
+            except RecoveryWriteError as exc:
+                # No physical slots are left at a stable boundary.
+                state.discard_execution()
+                state.context = EMPTY_CONTEXT
+                failed = self._finish(state, "failed", error=exc)
+                _publish_boundary(state, failed, error=exc)
+                raise
         if status in ("paused", "suspended"):
             result = InvocationResult(self.id, InvocationState(observation.boundary()))
         else:
@@ -518,9 +526,10 @@ class Invocation:
             _publish_boundary(state, self._finish(state, "cancelled"), native=True)
             raise
         except BaseException as exc:
-            _publish_boundary(
-                state, self._finish(state, "failed", error=exc), error=exc
-            )
+            if self._terminal is None:
+                _publish_boundary(
+                    state, self._finish(state, "failed", error=exc), error=exc
+                )
             raise
         return _publish_boundary(state, result)
 

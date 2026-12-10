@@ -1,0 +1,3678 @@
+{
+  "source_tree": "b57a383eaf207208b1ce9c19ca370cd84b707ded",
+  "source_path": "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/src/autoagent/core/__init__.py",
+  "python": "3.12.16",
+  "pydantic": "2.14.4",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "cpu_count": 4,
+  "command": [
+    "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/run_recovery.py",
+    "--backend",
+    "memory",
+    "--allocation",
+    "--case",
+    "sync_chain,map_1000_16,stream,payload_16MiB,context,suspension_1000",
+    "--repeats",
+    "1",
+    "--restore-samples",
+    "0",
+    "--max-seconds",
+    "9",
+    "--source-tree",
+    "b57a383eaf207208b1ce9c19ca370cd84b707ded",
+    "--output",
+    "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/raw/memory-allocation.json"
+  ],
+  "parameters": {
+    "base": false,
+    "quick": false,
+    "events": false,
+    "allocation": true,
+    "no_replay": false,
+    "case": "sync_chain,map_1000_16,stream,payload_16MiB,context,suspension_1000",
+    "backend": "memory",
+    "modes": "off,full,delta,h10,h100,h1000",
+    "repeats": 1,
+    "restore_samples": 0,
+    "seed": 441,
+    "batch": 32,
+    "max_bytes": 201326592,
+    "max_rows": 3000000,
+    "max_transactions": 6000,
+    "max_seconds": 9.0,
+    "source_tree": "b57a383eaf207208b1ce9c19ca370cd84b707ded",
+    "output": "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/raw/memory-allocation.json"
+  },
+  "sqlite": "WAL, synchronous=FULL; batch group explicitly buffers before transaction",
+  "runner_sha256": {
+    "run_recovery.py": "8f25d877b087995ee4a67469dd394d1968edb668a4bf8103d4d31d7861d7220a",
+    "workloads.py": "319c6a07641d6ba8c74c912f596bc861982bf5119b09d4d78dfd01d2d686f228",
+    "storage.py": "227fb6ab5a4074f88d334132a33fcbe6489ca5547b36c6e78ee257b55e737d29"
+  },
+  "results": {
+    "sync_chain": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 71658401
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 71212739
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 71658401,
+          "median_ns": 71658401,
+          "p95_ns": 71658401,
+          "p99_ns": 71658401,
+          "max_ns": 71658401
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 322858728,
+          "allocation": {
+            "peak_bytes": 123309,
+            "retained_with_history_bytes": 948,
+            "retained_without_history_bytes": 1012
+          }
+        }
+      },
+      "full": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 247138990,
+            "types": {
+              "created": 1,
+              "segment_output": 2000,
+              "node_settled": 2000,
+              "boundary": 1
+            },
+            "records": 4002,
+            "rows": 24006,
+            "record_bytes": 2020719,
+            "largest_record": 513,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4002,
+              "min_ns": 9163,
+              "median_ns": 19265.5,
+              "p95_ns": 20985,
+              "p99_ns": 30104,
+              "max_ns": 66974
+            },
+            "encode": {
+              "count": 4002,
+              "min_ns": 6423,
+              "median_ns": 7138.0,
+              "p95_ns": 8865,
+              "p99_ns": 14013,
+              "max_ns": 55773
+            },
+            "write": {},
+            "commit": {
+              "count": 4002,
+              "min_ns": 17336,
+              "median_ns": 27912.0,
+              "p95_ns": 32313,
+              "p99_ns": 43851,
+              "max_ns": 86780
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 252648100,
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24006,
+          "record_bytes": 2020719,
+          "largest_record": 513,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4002,
+            "min_ns": 9177,
+            "median_ns": 19947.5,
+            "p95_ns": 22679,
+            "p99_ns": 30787,
+            "max_ns": 241037
+          },
+          "encode": {
+            "count": 4002,
+            "min_ns": 6692,
+            "median_ns": 7202.0,
+            "p95_ns": 8370,
+            "p99_ns": 13616,
+            "max_ns": 81904
+          },
+          "write": {},
+          "commit": {
+            "count": 4002,
+            "min_ns": 18338,
+            "median_ns": 28546.5,
+            "p95_ns": 33068,
+            "p99_ns": 43605,
+            "max_ns": 267790
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 247138990,
+          "median_ns": 247138990,
+          "p95_ns": 247138990,
+          "p99_ns": 247138990,
+          "max_ns": 247138990
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 1369072999,
+          "allocation": {
+            "peak_bytes": 2902102,
+            "retained_with_history_bytes": 2339925,
+            "retained_without_history_bytes": 154212
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24006,
+          "record_bytes": 2020719,
+          "largest_record": 513,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 247085509,
+            "types": {
+              "created": 1,
+              "segment_output": 2000,
+              "node_settled": 2000,
+              "boundary": 1
+            },
+            "records": 4002,
+            "rows": 24008,
+            "record_bytes": 2073408,
+            "largest_record": 546,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4002,
+              "min_ns": 8990,
+              "median_ns": 19359.5,
+              "p95_ns": 21502,
+              "p99_ns": 29170,
+              "max_ns": 480016
+            },
+            "encode": {
+              "count": 4002,
+              "min_ns": 6392,
+              "median_ns": 7195.5,
+              "p95_ns": 8317,
+              "p99_ns": 13949,
+              "max_ns": 62205
+            },
+            "write": {},
+            "commit": {
+              "count": 4002,
+              "min_ns": 17688,
+              "median_ns": 28034.5,
+              "p95_ns": 32029,
+              "p99_ns": 42927,
+              "max_ns": 494413
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 261751275,
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24008,
+          "record_bytes": 2073408,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4002,
+            "min_ns": 10023,
+            "median_ns": 19264.5,
+            "p95_ns": 21777,
+            "p99_ns": 35340,
+            "max_ns": 102605
+          },
+          "encode": {
+            "count": 4002,
+            "min_ns": 6337,
+            "median_ns": 7134.0,
+            "p95_ns": 8966,
+            "p99_ns": 15448,
+            "max_ns": 66398
+          },
+          "write": {},
+          "commit": {
+            "count": 4002,
+            "min_ns": 19464,
+            "median_ns": 27868.5,
+            "p95_ns": 32566,
+            "p99_ns": 48599,
+            "max_ns": 158039
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 247085509,
+          "median_ns": 247085509,
+          "p95_ns": 247085509,
+          "p99_ns": 247085509,
+          "max_ns": 247085509
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 1344836575,
+          "allocation": {
+            "peak_bytes": 2801797,
+            "retained_with_history_bytes": 2239782,
+            "retained_without_history_bytes": 1380
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24008,
+          "record_bytes": 2073408,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 252773469,
+            "types": {
+              "created": 1,
+              "segment_output": 2000,
+              "node_settled": 2000,
+              "boundary": 1
+            },
+            "records": 4002,
+            "rows": 24408,
+            "record_bytes": 2080030,
+            "largest_record": 546,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4002,
+              "min_ns": 9551,
+              "median_ns": 19348.0,
+              "p95_ns": 22038,
+              "p99_ns": 33714,
+              "max_ns": 158801
+            },
+            "encode": {
+              "count": 4002,
+              "min_ns": 6361,
+              "median_ns": 7237.5,
+              "p95_ns": 9283,
+              "p99_ns": 15148,
+              "max_ns": 115906
+            },
+            "write": {},
+            "commit": {
+              "count": 4002,
+              "min_ns": 18585,
+              "median_ns": 27997.0,
+              "p95_ns": 33351,
+              "p99_ns": 47002,
+              "max_ns": 232375
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 247958840,
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24408,
+          "record_bytes": 2080030,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4002,
+            "min_ns": 9549,
+            "median_ns": 19271.0,
+            "p95_ns": 21649,
+            "p99_ns": 28259,
+            "max_ns": 42412
+          },
+          "encode": {
+            "count": 4002,
+            "min_ns": 6325,
+            "median_ns": 7221.0,
+            "p95_ns": 9190,
+            "p99_ns": 14904,
+            "max_ns": 154623
+          },
+          "write": {},
+          "commit": {
+            "count": 4002,
+            "min_ns": 18538,
+            "median_ns": 27939.0,
+            "p95_ns": 32520,
+            "p99_ns": 43591,
+            "max_ns": 176335
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 252773469,
+          "median_ns": 252773469,
+          "p95_ns": 252773469,
+          "p99_ns": 252773469,
+          "max_ns": 252773469
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 1350085726,
+          "allocation": {
+            "peak_bytes": 2823727,
+            "retained_with_history_bytes": 2262020,
+            "retained_without_history_bytes": 16996
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24408,
+          "record_bytes": 2080030,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 247365318,
+            "types": {
+              "created": 1,
+              "segment_output": 2000,
+              "node_settled": 2000,
+              "boundary": 1
+            },
+            "records": 4002,
+            "rows": 24048,
+            "record_bytes": 2074070,
+            "largest_record": 546,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4002,
+              "min_ns": 8171,
+              "median_ns": 19531.0,
+              "p95_ns": 21162,
+              "p99_ns": 28635,
+              "max_ns": 60520
+            },
+            "encode": {
+              "count": 4002,
+              "min_ns": 6411,
+              "median_ns": 7319.0,
+              "p95_ns": 8443,
+              "p99_ns": 14176,
+              "max_ns": 50323
+            },
+            "write": {},
+            "commit": {
+              "count": 4002,
+              "min_ns": 16788,
+              "median_ns": 28334.5,
+              "p95_ns": 32109,
+              "p99_ns": 42356,
+              "max_ns": 72955
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 248758388,
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24048,
+          "record_bytes": 2074070,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4002,
+            "min_ns": 9117,
+            "median_ns": 19688.5,
+            "p95_ns": 21704,
+            "p99_ns": 30736,
+            "max_ns": 73425
+          },
+          "encode": {
+            "count": 4002,
+            "min_ns": 6389,
+            "median_ns": 7206.0,
+            "p95_ns": 8906,
+            "p99_ns": 13560,
+            "max_ns": 33478
+          },
+          "write": {},
+          "commit": {
+            "count": 4002,
+            "min_ns": 18025,
+            "median_ns": 28353.5,
+            "p95_ns": 32530,
+            "p99_ns": 44641,
+            "max_ns": 94367
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 247365318,
+          "median_ns": 247365318,
+          "p95_ns": 247365318,
+          "p99_ns": 247365318,
+          "max_ns": 247365318
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 1349258439,
+          "allocation": {
+            "peak_bytes": 2804079,
+            "retained_with_history_bytes": 2242044,
+            "retained_without_history_bytes": 2980
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24048,
+          "record_bytes": 2074070,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 248611899,
+            "types": {
+              "created": 1,
+              "segment_output": 2000,
+              "node_settled": 2000,
+              "boundary": 1
+            },
+            "records": 4002,
+            "rows": 24012,
+            "record_bytes": 2073474,
+            "largest_record": 546,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4002,
+              "min_ns": 8735,
+              "median_ns": 19365.0,
+              "p95_ns": 21956,
+              "p99_ns": 30922,
+              "max_ns": 86657
+            },
+            "encode": {
+              "count": 4002,
+              "min_ns": 6308,
+              "median_ns": 7184.0,
+              "p95_ns": 9016,
+              "p99_ns": 14526,
+              "max_ns": 36218
+            },
+            "write": {},
+            "commit": {
+              "count": 4002,
+              "min_ns": 18372,
+              "median_ns": 27993.0,
+              "p95_ns": 32575,
+              "p99_ns": 45561,
+              "max_ns": 98655
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 247251375,
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24012,
+          "record_bytes": 2073474,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4002,
+            "min_ns": 8589,
+            "median_ns": 19431.0,
+            "p95_ns": 20855,
+            "p99_ns": 28859,
+            "max_ns": 53819
+          },
+          "encode": {
+            "count": 4002,
+            "min_ns": 6397,
+            "median_ns": 7286.0,
+            "p95_ns": 8951,
+            "p99_ns": 13978,
+            "max_ns": 38936
+          },
+          "write": {},
+          "commit": {
+            "count": 4002,
+            "min_ns": 17386,
+            "median_ns": 28189.0,
+            "p95_ns": 31504,
+            "p99_ns": 43220,
+            "max_ns": 68371
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 248611899,
+          "median_ns": 248611899,
+          "p95_ns": 248611899,
+          "p99_ns": 248611899,
+          "max_ns": 248611899
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 1343493436,
+          "allocation": {
+            "peak_bytes": 2802083,
+            "retained_with_history_bytes": 2240008,
+            "retained_without_history_bytes": 1540
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 2000,
+            "node_settled": 2000,
+            "boundary": 1
+          },
+          "records": 4002,
+          "rows": 24012,
+          "record_bytes": 2073474,
+          "largest_record": 546,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    },
+    "map_1000_16": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 3012422
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 2950640
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 3012422,
+          "median_ns": 3012422,
+          "p95_ns": 3012422,
+          "p99_ns": 3012422,
+          "max_ns": 3012422
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 12401319,
+          "allocation": {
+            "peak_bytes": 62601,
+            "retained_with_history_bytes": 900,
+            "retained_without_history_bytes": 964
+          }
+        }
+      },
+      "full": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 182399996,
+            "types": {
+              "created": 1,
+              "segment_output": 1000,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 1003,
+            "rows": 1013692,
+            "record_bytes": 33260507,
+            "largest_record": 33307,
+            "acknowledged": 0,
+            "capture": {
+              "count": 1003,
+              "min_ns": 8910,
+              "median_ns": 9952,
+              "p95_ns": 19366,
+              "p99_ns": 25436,
+              "max_ns": 231219
+            },
+            "encode": {
+              "count": 1003,
+              "min_ns": 49635,
+              "median_ns": 139372,
+              "p95_ns": 155725,
+              "p99_ns": 166340,
+              "max_ns": 269202
+            },
+            "write": {},
+            "commit": {
+              "count": 1003,
+              "min_ns": 66472,
+              "median_ns": 153087,
+              "p95_ns": 176123,
+              "p99_ns": 188155,
+              "max_ns": 302372
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 189477464,
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 1013692,
+          "record_bytes": 33260507,
+          "largest_record": 33307,
+          "acknowledged": 0,
+          "capture": {
+            "count": 1003,
+            "min_ns": 8936,
+            "median_ns": 10159,
+            "p95_ns": 19326,
+            "p99_ns": 23167,
+            "max_ns": 214405
+          },
+          "encode": {
+            "count": 1003,
+            "min_ns": 49635,
+            "median_ns": 146080,
+            "p95_ns": 164095,
+            "p99_ns": 181980,
+            "max_ns": 266279
+          },
+          "write": {},
+          "commit": {
+            "count": 1003,
+            "min_ns": 66031,
+            "median_ns": 161545,
+            "p95_ns": 182422,
+            "p99_ns": 205944,
+            "max_ns": 292631
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 182399996,
+          "median_ns": 182399996,
+          "p95_ns": 182399996,
+          "p99_ns": 182399996,
+          "max_ns": 182399996
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 2419118603,
+          "allocation": {
+            "peak_bytes": 33744928,
+            "retained_with_history_bytes": 33336258,
+            "retained_without_history_bytes": 33916
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 1013692,
+          "record_bytes": 33260507,
+          "largest_record": 33307,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 38782769,
+            "types": {
+              "created": 1,
+              "segment_output": 1000,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 1003,
+            "rows": 7045,
+            "record_bytes": 555387,
+            "largest_record": 33249,
+            "acknowledged": 0,
+            "capture": {
+              "count": 1003,
+              "min_ns": 6345,
+              "median_ns": 7055,
+              "p95_ns": 8333,
+              "p99_ns": 16364,
+              "max_ns": 198606
+            },
+            "encode": {
+              "count": 1003,
+              "min_ns": 5164,
+              "median_ns": 5555,
+              "p95_ns": 6447,
+              "p99_ns": 11566,
+              "max_ns": 157662
+            },
+            "write": {},
+            "commit": {
+              "count": 1003,
+              "min_ns": 12719,
+              "median_ns": 13747,
+              "p95_ns": 16927,
+              "p99_ns": 29847,
+              "max_ns": 364757
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 39077547,
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 7045,
+          "record_bytes": 555387,
+          "largest_record": 33249,
+          "acknowledged": 0,
+          "capture": {
+            "count": 1003,
+            "min_ns": 6529,
+            "median_ns": 7111,
+            "p95_ns": 8333,
+            "p99_ns": 14479,
+            "max_ns": 197313
+          },
+          "encode": {
+            "count": 1003,
+            "min_ns": 5247,
+            "median_ns": 5588,
+            "p95_ns": 6663,
+            "p99_ns": 11608,
+            "max_ns": 191663
+          },
+          "write": {},
+          "commit": {
+            "count": 1003,
+            "min_ns": 12977,
+            "median_ns": 13831,
+            "p95_ns": 17584,
+            "p99_ns": 32396,
+            "max_ns": 352091
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 38782769,
+          "median_ns": 38782769,
+          "p95_ns": 38782769,
+          "p99_ns": 38782769,
+          "max_ns": 38782769
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 245672191,
+          "allocation": {
+            "peak_bytes": 982186,
+            "retained_with_history_bytes": 598462,
+            "retained_without_history_bytes": 1240
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 7045,
+          "record_bytes": 555387,
+          "largest_record": 33249,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 55347908,
+            "types": {
+              "created": 1,
+              "segment_output": 1000,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 1003,
+            "rows": 107904,
+            "record_bytes": 3831637,
+            "largest_record": 33306,
+            "acknowledged": 0,
+            "capture": {
+              "count": 1003,
+              "min_ns": 6646,
+              "median_ns": 7365,
+              "p95_ns": 11990,
+              "p99_ns": 24060,
+              "max_ns": 224279
+            },
+            "encode": {
+              "count": 1003,
+              "min_ns": 5210,
+              "median_ns": 5712,
+              "p95_ns": 146512,
+              "p99_ns": 162526,
+              "max_ns": 187239
+            },
+            "write": {},
+            "commit": {
+              "count": 1003,
+              "min_ns": 13116,
+              "median_ns": 14233,
+              "p95_ns": 161052,
+              "p99_ns": 179404,
+              "max_ns": 400482
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 52955584,
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 107904,
+          "record_bytes": 3831637,
+          "largest_record": 33306,
+          "acknowledged": 0,
+          "capture": {
+            "count": 1003,
+            "min_ns": 6493,
+            "median_ns": 7296,
+            "p95_ns": 10369,
+            "p99_ns": 20486,
+            "max_ns": 195261
+          },
+          "encode": {
+            "count": 1003,
+            "min_ns": 5240,
+            "median_ns": 5659,
+            "p95_ns": 139770,
+            "p99_ns": 150442,
+            "max_ns": 196662
+          },
+          "write": {},
+          "commit": {
+            "count": 1003,
+            "min_ns": 12958,
+            "median_ns": 14112,
+            "p95_ns": 154474,
+            "p99_ns": 167627,
+            "max_ns": 349287
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 55347908,
+          "median_ns": 55347908,
+          "p95_ns": 55347908,
+          "p99_ns": 55347908,
+          "max_ns": 55347908
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 474006398,
+          "allocation": {
+            "peak_bytes": 4261668,
+            "retained_with_history_bytes": 3877944,
+            "retained_without_history_bytes": 4472
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 107904,
+          "record_bytes": 3831637,
+          "largest_record": 33306,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 39830143,
+            "types": {
+              "created": 1,
+              "segment_output": 1000,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 1003,
+            "rows": 17124,
+            "record_bytes": 883039,
+            "largest_record": 33291,
+            "acknowledged": 0,
+            "capture": {
+              "count": 1003,
+              "min_ns": 6614,
+              "median_ns": 7172,
+              "p95_ns": 9348,
+              "p99_ns": 17591,
+              "max_ns": 194382
+            },
+            "encode": {
+              "count": 1003,
+              "min_ns": 5170,
+              "median_ns": 5580,
+              "p95_ns": 7271,
+              "p99_ns": 134619,
+              "max_ns": 166850
+            },
+            "write": {},
+            "commit": {
+              "count": 1003,
+              "min_ns": 12928,
+              "median_ns": 13898,
+              "p95_ns": 18992,
+              "p99_ns": 150531,
+              "max_ns": 344701
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 39769750,
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 17124,
+          "record_bytes": 883039,
+          "largest_record": 33291,
+          "acknowledged": 0,
+          "capture": {
+            "count": 1003,
+            "min_ns": 6553,
+            "median_ns": 7183,
+            "p95_ns": 9103,
+            "p99_ns": 17582,
+            "max_ns": 194105
+          },
+          "encode": {
+            "count": 1003,
+            "min_ns": 5258,
+            "median_ns": 5581,
+            "p95_ns": 6694,
+            "p99_ns": 135084,
+            "max_ns": 161919
+          },
+          "write": {},
+          "commit": {
+            "count": 1003,
+            "min_ns": 12961,
+            "median_ns": 13915,
+            "p95_ns": 17563,
+            "p99_ns": 150279,
+            "max_ns": 349707
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 39830143,
+          "median_ns": 39830143,
+          "p95_ns": 39830143,
+          "p99_ns": 39830143,
+          "max_ns": 39830143
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 275487191,
+          "allocation": {
+            "peak_bytes": 1310190,
+            "retained_with_history_bytes": 926470,
+            "retained_without_history_bytes": 1596
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 17124,
+          "record_bytes": 883039,
+          "largest_record": 33291,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 39428084,
+            "types": {
+              "created": 1,
+              "segment_output": 1000,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 1003,
+            "rows": 8046,
+            "record_bytes": 588188,
+            "largest_record": 33285,
+            "acknowledged": 0,
+            "capture": {
+              "count": 1003,
+              "min_ns": 6597,
+              "median_ns": 7134,
+              "p95_ns": 8985,
+              "p99_ns": 13742,
+              "max_ns": 194406
+            },
+            "encode": {
+              "count": 1003,
+              "min_ns": 5247,
+              "median_ns": 5599,
+              "p95_ns": 6754,
+              "p99_ns": 15959,
+              "max_ns": 148564
+            },
+            "write": {},
+            "commit": {
+              "count": 1003,
+              "min_ns": 13048,
+              "median_ns": 13860,
+              "p95_ns": 17841,
+              "p99_ns": 30133,
+              "max_ns": 474339
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 38892884,
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 8046,
+          "record_bytes": 588188,
+          "largest_record": 33285,
+          "acknowledged": 0,
+          "capture": {
+            "count": 1003,
+            "min_ns": 6551,
+            "median_ns": 7209,
+            "p95_ns": 8123,
+            "p99_ns": 15587,
+            "max_ns": 194627
+          },
+          "encode": {
+            "count": 1003,
+            "min_ns": 5202,
+            "median_ns": 5581,
+            "p95_ns": 6461,
+            "p99_ns": 10860,
+            "max_ns": 171856
+          },
+          "write": {},
+          "commit": {
+            "count": 1003,
+            "min_ns": 12884,
+            "median_ns": 13934,
+            "p95_ns": 17108,
+            "p99_ns": 26967,
+            "max_ns": 354818
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 39428084,
+          "median_ns": 39428084,
+          "p95_ns": 39428084,
+          "p99_ns": 39428084,
+          "max_ns": 39428084
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 250550922,
+          "allocation": {
+            "peak_bytes": 1015019,
+            "retained_with_history_bytes": 631295,
+            "retained_without_history_bytes": 1272
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1000,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 1003,
+          "rows": 8046,
+          "record_bytes": 588188,
+          "largest_record": 33285,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    },
+    "stream": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 117746884
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 122769653
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 117746884,
+          "median_ns": 117746884,
+          "p95_ns": 117746884,
+          "p99_ns": 117746884,
+          "max_ns": 117746884
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 351945309,
+          "allocation": {
+            "peak_bytes": 16837,
+            "retained_with_history_bytes": 744,
+            "retained_without_history_bytes": 808
+          }
+        }
+      },
+      "full": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 117013530,
+            "types": {
+              "created": 1,
+              "segment_output": 1,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 4,
+            "rows": 18,
+            "record_bytes": 1735,
+            "largest_record": 518,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4,
+              "min_ns": 10106,
+              "median_ns": 18224.0,
+              "p95_ns": 20275,
+              "p99_ns": 20275,
+              "max_ns": 43879
+            },
+            "encode": {
+              "count": 4,
+              "min_ns": 7048,
+              "median_ns": 10763.0,
+              "p95_ns": 11589,
+              "p99_ns": 11589,
+              "max_ns": 31902
+            },
+            "write": {},
+            "commit": {
+              "count": 4,
+              "min_ns": 18960,
+              "median_ns": 32358.0,
+              "p95_ns": 32788,
+              "p99_ns": 32788,
+              "max_ns": 82217
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 118950587,
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 18,
+          "record_bytes": 1735,
+          "largest_record": 518,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4,
+            "min_ns": 10330,
+            "median_ns": 17401.0,
+            "p95_ns": 20331,
+            "p99_ns": 20331,
+            "max_ns": 42172
+          },
+          "encode": {
+            "count": 4,
+            "min_ns": 7335,
+            "median_ns": 10200.5,
+            "p95_ns": 11288,
+            "p99_ns": 11288,
+            "max_ns": 26053
+          },
+          "write": {},
+          "commit": {
+            "count": 4,
+            "min_ns": 19639,
+            "median_ns": 31202.5,
+            "p95_ns": 32171,
+            "p99_ns": 32171,
+            "max_ns": 74383
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 117013530,
+          "median_ns": 117013530,
+          "p95_ns": 117013530,
+          "p99_ns": 117013530,
+          "max_ns": 117013530
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 347142800,
+          "allocation": {
+            "peak_bytes": 27246,
+            "retained_with_history_bytes": 2907,
+            "retained_without_history_bytes": 1072
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 18,
+          "record_bytes": 1735,
+          "largest_record": 518,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 129003275,
+            "types": {
+              "created": 1,
+              "segment_output": 1,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 4,
+            "rows": 20,
+            "record_bytes": 1777,
+            "largest_record": 519,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4,
+              "min_ns": 10548,
+              "median_ns": 20977.0,
+              "p95_ns": 28961,
+              "p99_ns": 28961,
+              "max_ns": 55856
+            },
+            "encode": {
+              "count": 4,
+              "min_ns": 8801,
+              "median_ns": 14068.5,
+              "p95_ns": 15533,
+              "p99_ns": 15533,
+              "max_ns": 32050
+            },
+            "write": {},
+            "commit": {
+              "count": 4,
+              "min_ns": 21951,
+              "median_ns": 38096.5,
+              "p95_ns": 47908,
+              "p99_ns": 47908,
+              "max_ns": 95575
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 116814496,
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4,
+            "min_ns": 7875,
+            "median_ns": 14468.5,
+            "p95_ns": 19192,
+            "p99_ns": 19192,
+            "max_ns": 34813
+          },
+          "encode": {
+            "count": 4,
+            "min_ns": 6560,
+            "median_ns": 8313.0,
+            "p95_ns": 8458,
+            "p99_ns": 8458,
+            "max_ns": 20414
+          },
+          "write": {},
+          "commit": {
+            "count": 4,
+            "min_ns": 15932,
+            "median_ns": 24948.0,
+            "p95_ns": 29528,
+            "p99_ns": 29528,
+            "max_ns": 60075
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 129003275,
+          "median_ns": 129003275,
+          "p95_ns": 129003275,
+          "p99_ns": 129003275,
+          "max_ns": 129003275
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 349171307,
+          "allocation": {
+            "peak_bytes": 27202,
+            "retained_with_history_bytes": 3109,
+            "retained_without_history_bytes": 1232
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 116481470,
+            "types": {
+              "created": 1,
+              "segment_output": 1,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 4,
+            "rows": 20,
+            "record_bytes": 1777,
+            "largest_record": 519,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4,
+              "min_ns": 8246,
+              "median_ns": 14332.0,
+              "p95_ns": 18090,
+              "p99_ns": 18090,
+              "max_ns": 34229
+            },
+            "encode": {
+              "count": 4,
+              "min_ns": 6977,
+              "median_ns": 9213.5,
+              "p95_ns": 9538,
+              "p99_ns": 9538,
+              "max_ns": 20195
+            },
+            "write": {},
+            "commit": {
+              "count": 4,
+              "min_ns": 16813,
+              "median_ns": 25886.0,
+              "p95_ns": 28993,
+              "p99_ns": 28993,
+              "max_ns": 58586
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 117248022,
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4,
+            "min_ns": 8210,
+            "median_ns": 14619.0,
+            "p95_ns": 17782,
+            "p99_ns": 17782,
+            "max_ns": 32611
+          },
+          "encode": {
+            "count": 4,
+            "min_ns": 6838,
+            "median_ns": 8887.0,
+            "p95_ns": 9160,
+            "p99_ns": 9160,
+            "max_ns": 18057
+          },
+          "write": {},
+          "commit": {
+            "count": 4,
+            "min_ns": 16565,
+            "median_ns": 26138.5,
+            "p95_ns": 28391,
+            "p99_ns": 28391,
+            "max_ns": 54580
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 116481470,
+          "median_ns": 116481470,
+          "p95_ns": 116481470,
+          "p99_ns": 116481470,
+          "max_ns": 116481470
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 352647512,
+          "allocation": {
+            "peak_bytes": 27042,
+            "retained_with_history_bytes": 2953,
+            "retained_without_history_bytes": 1076
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 144308530,
+            "types": {
+              "created": 1,
+              "segment_output": 1,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 4,
+            "rows": 20,
+            "record_bytes": 1777,
+            "largest_record": 519,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4,
+              "min_ns": 9259,
+              "median_ns": 18115.0,
+              "p95_ns": 20509,
+              "p99_ns": 20509,
+              "max_ns": 43617
+            },
+            "encode": {
+              "count": 4,
+              "min_ns": 8645,
+              "median_ns": 12290.5,
+              "p95_ns": 14043,
+              "p99_ns": 14043,
+              "max_ns": 26071
+            },
+            "write": {},
+            "commit": {
+              "count": 4,
+              "min_ns": 19756,
+              "median_ns": 33692.5,
+              "p95_ns": 33707,
+              "p99_ns": 33707,
+              "max_ns": 75397
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 116815684,
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4,
+            "min_ns": 8268,
+            "median_ns": 15362.5,
+            "p95_ns": 19802,
+            "p99_ns": 19802,
+            "max_ns": 34638
+          },
+          "encode": {
+            "count": 4,
+            "min_ns": 7512,
+            "median_ns": 9736.0,
+            "p95_ns": 10139,
+            "p99_ns": 10139,
+            "max_ns": 18434
+          },
+          "write": {},
+          "commit": {
+            "count": 4,
+            "min_ns": 17575,
+            "median_ns": 27542.5,
+            "p95_ns": 32144,
+            "p99_ns": 32144,
+            "max_ns": 57653
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 144308530,
+          "median_ns": 144308530,
+          "p95_ns": 144308530,
+          "p99_ns": 144308530,
+          "max_ns": 144308530
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 348522244,
+          "allocation": {
+            "peak_bytes": 27042,
+            "retained_with_history_bytes": 3109,
+            "retained_without_history_bytes": 1232
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 116808716,
+            "types": {
+              "created": 1,
+              "segment_output": 1,
+              "node_settled": 1,
+              "boundary": 1
+            },
+            "records": 4,
+            "rows": 20,
+            "record_bytes": 1777,
+            "largest_record": 519,
+            "acknowledged": 0,
+            "capture": {
+              "count": 4,
+              "min_ns": 8296,
+              "median_ns": 15437.5,
+              "p95_ns": 20629,
+              "p99_ns": 20629,
+              "max_ns": 37675
+            },
+            "encode": {
+              "count": 4,
+              "min_ns": 7348,
+              "median_ns": 9608.0,
+              "p95_ns": 10764,
+              "p99_ns": 10764,
+              "max_ns": 19593
+            },
+            "write": {},
+            "commit": {
+              "count": 4,
+              "min_ns": 17196,
+              "median_ns": 27487.0,
+              "p95_ns": 33678,
+              "p99_ns": 33678,
+              "max_ns": 61996
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 116833872,
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {
+            "count": 4,
+            "min_ns": 8813,
+            "median_ns": 15193.0,
+            "p95_ns": 18006,
+            "p99_ns": 18006,
+            "max_ns": 33063
+          },
+          "encode": {
+            "count": 4,
+            "min_ns": 7344,
+            "median_ns": 9353.0,
+            "p95_ns": 9402,
+            "p99_ns": 9402,
+            "max_ns": 18572
+          },
+          "write": {},
+          "commit": {
+            "count": 4,
+            "min_ns": 17676,
+            "median_ns": 27109.5,
+            "p95_ns": 29475,
+            "p99_ns": 29475,
+            "max_ns": 56800
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 116808716,
+          "median_ns": 116808716,
+          "p95_ns": 116808716,
+          "p99_ns": 116808716,
+          "max_ns": 116808716
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 346942964,
+          "allocation": {
+            "peak_bytes": 27042,
+            "retained_with_history_bytes": 2949,
+            "retained_without_history_bytes": 1072
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 1,
+            "node_settled": 1,
+            "boundary": 1
+          },
+          "records": 4,
+          "rows": 20,
+          "record_bytes": 1777,
+          "largest_record": 519,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    },
+    "payload_16MiB": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 2007277
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 2941267
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 2007277,
+          "median_ns": 2007277,
+          "p95_ns": 2007277,
+          "p99_ns": 2007277,
+          "max_ns": 2007277
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 10924059,
+          "allocation": {
+            "peak_bytes": 16804526,
+            "retained_with_history_bytes": 900,
+            "retained_without_history_bytes": 964
+          }
+        }
+      },
+      "full": {
+        "samples": [],
+        "warmup": {
+          "verified": false,
+          "stop": "encoded-byte budget reached",
+          "elapsed_ns": 666812867,
+          "types": {
+            "created": 1,
+            "segment_output": 7,
+            "node_settled": 6
+          },
+          "records": 14,
+          "rows": 106,
+          "record_bytes": 184557943,
+          "largest_record": 16777904,
+          "acknowledged": 0,
+          "capture": {
+            "count": 14,
+            "min_ns": 13867,
+            "median_ns": 30159.0,
+            "p95_ns": 35491,
+            "p99_ns": 35491,
+            "max_ns": 40111
+          },
+          "encode": {
+            "count": 14,
+            "min_ns": 11472,
+            "median_ns": 53344598.0,
+            "p95_ns": 56655386,
+            "p99_ns": 56655386,
+            "max_ns": 65819594
+          },
+          "write": {},
+          "commit": {
+            "count": 14,
+            "min_ns": 29554,
+            "median_ns": 53389901.5,
+            "p95_ns": 56702048,
+            "p99_ns": 56702048,
+            "max_ns": 65870181
+          }
+        },
+        "timing": {}
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 110928659,
+            "types": {
+              "created": 1,
+              "segment_output": 27,
+              "node_settled": 27,
+              "boundary": 1
+            },
+            "records": 56,
+            "rows": 337,
+            "record_bytes": 33584596,
+            "largest_record": 16777889,
+            "acknowledged": 0,
+            "capture": {
+              "count": 56,
+              "min_ns": 8071,
+              "median_ns": 19868.0,
+              "p95_ns": 24414,
+              "p99_ns": 30159,
+              "max_ns": 30817
+            },
+            "encode": {
+              "count": 56,
+              "min_ns": 6548,
+              "median_ns": 7957.5,
+              "p95_ns": 15214,
+              "p99_ns": 48706980,
+              "max_ns": 57091640
+            },
+            "write": {},
+            "commit": {
+              "count": 56,
+              "min_ns": 16313,
+              "median_ns": 29325.0,
+              "p95_ns": 43815,
+              "p99_ns": 48739964,
+              "max_ns": 57126485
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 119580441,
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {
+            "count": 56,
+            "min_ns": 8413,
+            "median_ns": 19958.5,
+            "p95_ns": 30578,
+            "p99_ns": 39264,
+            "max_ns": 49747
+          },
+          "encode": {
+            "count": 56,
+            "min_ns": 6859,
+            "median_ns": 7881.0,
+            "p95_ns": 17593,
+            "p99_ns": 53520091,
+            "max_ns": 60844585
+          },
+          "write": {},
+          "commit": {
+            "count": 56,
+            "min_ns": 22109,
+            "median_ns": 29332.5,
+            "p95_ns": 48846,
+            "p99_ns": 53556122,
+            "max_ns": 60894701
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 110928659,
+          "median_ns": 110928659,
+          "p95_ns": 110928659,
+          "p99_ns": 110928659,
+          "max_ns": 110928659
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 131464708,
+          "allocation": {
+            "peak_bytes": 71343157,
+            "retained_with_history_bytes": 33588156,
+            "retained_without_history_bytes": 1264
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 390880981,
+            "types": {
+              "created": 1,
+              "segment_output": 27,
+              "node_settled": 27,
+              "boundary": 1
+            },
+            "records": 56,
+            "rows": 352,
+            "record_bytes": 117471313,
+            "largest_record": 16777889,
+            "acknowledged": 0,
+            "capture": {
+              "count": 56,
+              "min_ns": 9310,
+              "median_ns": 22172.0,
+              "p95_ns": 46708,
+              "p99_ns": 56265,
+              "max_ns": 62566
+            },
+            "encode": {
+              "count": 56,
+              "min_ns": 7246,
+              "median_ns": 10518.0,
+              "p95_ns": 53566488,
+              "p99_ns": 57487896,
+              "max_ns": 64280699
+            },
+            "write": {},
+            "commit": {
+              "count": 56,
+              "min_ns": 18321,
+              "median_ns": 32997.5,
+              "p95_ns": 53594544,
+              "p99_ns": 57521559,
+              "max_ns": 64314900
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 373831014,
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 352,
+          "record_bytes": 117471313,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {
+            "count": 56,
+            "min_ns": 8907,
+            "median_ns": 21594.5,
+            "p95_ns": 34149,
+            "p99_ns": 40120,
+            "max_ns": 58998
+          },
+          "encode": {
+            "count": 56,
+            "min_ns": 7087,
+            "median_ns": 9134.5,
+            "p95_ns": 53020814,
+            "p99_ns": 54697585,
+            "max_ns": 58208162
+          },
+          "write": {},
+          "commit": {
+            "count": 56,
+            "min_ns": 17772,
+            "median_ns": 32941.0,
+            "p95_ns": 53047235,
+            "p99_ns": 54726435,
+            "max_ns": 58237509
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 390880981,
+          "median_ns": 390880981,
+          "p95_ns": 390880981,
+          "p99_ns": 390880981,
+          "max_ns": 390880981
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 413891341,
+          "allocation": {
+            "peak_bytes": 155266865,
+            "retained_with_history_bytes": 117474905,
+            "retained_without_history_bytes": 1296
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 352,
+          "record_bytes": 117471313,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 111896147,
+            "types": {
+              "created": 1,
+              "segment_output": 27,
+              "node_settled": 27,
+              "boundary": 1
+            },
+            "records": 56,
+            "rows": 337,
+            "record_bytes": 33584596,
+            "largest_record": 16777889,
+            "acknowledged": 0,
+            "capture": {
+              "count": 56,
+              "min_ns": 8068,
+              "median_ns": 20281.0,
+              "p95_ns": 29669,
+              "p99_ns": 31393,
+              "max_ns": 49063
+            },
+            "encode": {
+              "count": 56,
+              "min_ns": 6220,
+              "median_ns": 7567.5,
+              "p95_ns": 16921,
+              "p99_ns": 49174132,
+              "max_ns": 57775165
+            },
+            "write": {},
+            "commit": {
+              "count": 56,
+              "min_ns": 15976,
+              "median_ns": 29496.0,
+              "p95_ns": 50312,
+              "p99_ns": 49206673,
+              "max_ns": 57811213
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 129362422,
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {
+            "count": 56,
+            "min_ns": 8309,
+            "median_ns": 19940.0,
+            "p95_ns": 30876,
+            "p99_ns": 31974,
+            "max_ns": 41297
+          },
+          "encode": {
+            "count": 56,
+            "min_ns": 6145,
+            "median_ns": 7909.5,
+            "p95_ns": 13601,
+            "p99_ns": 52538685,
+            "max_ns": 56809454
+          },
+          "write": {},
+          "commit": {
+            "count": 56,
+            "min_ns": 16105,
+            "median_ns": 29258.0,
+            "p95_ns": 45953,
+            "p99_ns": 52571505,
+            "max_ns": 56860141
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 111896147,
+          "median_ns": 111896147,
+          "p95_ns": 111896147,
+          "p99_ns": 111896147,
+          "max_ns": 111896147
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 135790474,
+          "allocation": {
+            "peak_bytes": 71343157,
+            "retained_with_history_bytes": 33588156,
+            "retained_without_history_bytes": 1264
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 106370844,
+            "types": {
+              "created": 1,
+              "segment_output": 27,
+              "node_settled": 27,
+              "boundary": 1
+            },
+            "records": 56,
+            "rows": 337,
+            "record_bytes": 33584596,
+            "largest_record": 16777889,
+            "acknowledged": 0,
+            "capture": {
+              "count": 56,
+              "min_ns": 8718,
+              "median_ns": 20284.0,
+              "p95_ns": 30430,
+              "p99_ns": 34648,
+              "max_ns": 49130
+            },
+            "encode": {
+              "count": 56,
+              "min_ns": 6769,
+              "median_ns": 7897.5,
+              "p95_ns": 19474,
+              "p99_ns": 45025395,
+              "max_ns": 51033656
+            },
+            "write": {},
+            "commit": {
+              "count": 56,
+              "min_ns": 17346,
+              "median_ns": 29687.0,
+              "p95_ns": 55890,
+              "p99_ns": 45064346,
+              "max_ns": 51067871
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 122975284,
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {
+            "count": 56,
+            "min_ns": 11729,
+            "median_ns": 25585.5,
+            "p95_ns": 36833,
+            "p99_ns": 50496,
+            "max_ns": 107529
+          },
+          "encode": {
+            "count": 56,
+            "min_ns": 9378,
+            "median_ns": 13015.5,
+            "p95_ns": 20797,
+            "p99_ns": 52918169,
+            "max_ns": 63219128
+          },
+          "write": {},
+          "commit": {
+            "count": 56,
+            "min_ns": 24040,
+            "median_ns": 46215.5,
+            "p95_ns": 77524,
+            "p99_ns": 52953304,
+            "max_ns": 63257837
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 106370844,
+          "median_ns": 106370844,
+          "p95_ns": 106370844,
+          "p99_ns": 106370844,
+          "max_ns": 106370844
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 136255329,
+          "allocation": {
+            "peak_bytes": 71343157,
+            "retained_with_history_bytes": 33588156,
+            "retained_without_history_bytes": 1264
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 27,
+            "node_settled": 27,
+            "boundary": 1
+          },
+          "records": 56,
+          "rows": 337,
+          "record_bytes": 33584596,
+          "largest_record": 16777889,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    },
+    "suspension_1000": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 11883093
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 11772296
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 11883093,
+          "median_ns": 11883093,
+          "p95_ns": 11883093,
+          "p99_ns": 11883093,
+          "max_ns": 11883093
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 57495519,
+          "allocation": {
+            "peak_bytes": 461837,
+            "retained_with_history_bytes": 900,
+            "retained_without_history_bytes": 964
+          }
+        }
+      },
+      "full": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 1153710096,
+            "types": {
+              "created": 1,
+              "segment_suspended": 1000,
+              "boundary": 9,
+              "responses": 8,
+              "segment_output": 1000,
+              "node_settled": 1
+            },
+            "records": 2019,
+            "rows": 2035788,
+            "record_bytes": 152508515,
+            "largest_record": 120536,
+            "acknowledged": 0,
+            "capture": {
+              "count": 2019,
+              "min_ns": 9309,
+              "median_ns": 14979,
+              "p95_ns": 28635,
+              "p99_ns": 45348,
+              "max_ns": 245504
+            },
+            "encode": {
+              "count": 2019,
+              "min_ns": 51386,
+              "median_ns": 511924,
+              "p95_ns": 852530,
+              "p99_ns": 920276,
+              "max_ns": 1780604
+            },
+            "write": {},
+            "commit": {
+              "count": 2019,
+              "min_ns": 67604,
+              "median_ns": 531602,
+              "p95_ns": 883011,
+              "p99_ns": 958559,
+              "max_ns": 1928584
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 1179511905,
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 2035788,
+          "record_bytes": 152508515,
+          "largest_record": 120536,
+          "acknowledged": 0,
+          "capture": {
+            "count": 2019,
+            "min_ns": 9386,
+            "median_ns": 16352,
+            "p95_ns": 24778,
+            "p99_ns": 37012,
+            "max_ns": 280414
+          },
+          "encode": {
+            "count": 2019,
+            "min_ns": 51345,
+            "median_ns": 536647,
+            "p95_ns": 859600,
+            "p99_ns": 920845,
+            "max_ns": 1376830
+          },
+          "write": {},
+          "commit": {
+            "count": 2019,
+            "min_ns": 71751,
+            "median_ns": 558066,
+            "p95_ns": 889030,
+            "p99_ns": 946516,
+            "max_ns": 1406609
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 1153710096,
+          "median_ns": 1153710096,
+          "p95_ns": 1153710096,
+          "p99_ns": 1153710096,
+          "max_ns": 1153710096
+        },
+        "allocation": {
+          "verified": false,
+          "stop": "projected-row or elapsed-time budget reached",
+          "elapsed_ns": 8999076065,
+          "allocation": {
+            "peak_bytes": 82004013,
+            "retained_with_history_bytes": 80910727,
+            "retained_without_history_bytes": 35732
+          },
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 1,
+            "responses": 1,
+            "segment_output": 34
+          },
+          "records": 1037,
+          "rows": 1049900,
+          "record_bytes": 80832038,
+          "largest_record": 120536,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 83371348,
+            "types": {
+              "created": 1,
+              "segment_suspended": 1000,
+              "boundary": 9,
+              "responses": 8,
+              "segment_output": 1000,
+              "node_settled": 1
+            },
+            "records": 2019,
+            "rows": 13190,
+            "record_bytes": 1226412,
+            "largest_record": 33261,
+            "acknowledged": 0,
+            "capture": {
+              "count": 2019,
+              "min_ns": 4522,
+              "median_ns": 7319,
+              "p95_ns": 8930,
+              "p99_ns": 19915,
+              "max_ns": 208693
+            },
+            "encode": {
+              "count": 2019,
+              "min_ns": 5252,
+              "median_ns": 6781,
+              "p95_ns": 7992,
+              "p99_ns": 18757,
+              "max_ns": 152243
+            },
+            "write": {},
+            "commit": {
+              "count": 2019,
+              "min_ns": 12356,
+              "median_ns": 15392,
+              "p95_ns": 19673,
+              "p99_ns": 34483,
+              "max_ns": 363606
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 83019552,
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 13190,
+          "record_bytes": 1226412,
+          "largest_record": 33261,
+          "acknowledged": 0,
+          "capture": {
+            "count": 2019,
+            "min_ns": 4408,
+            "median_ns": 7308,
+            "p95_ns": 8984,
+            "p99_ns": 18339,
+            "max_ns": 200407
+          },
+          "encode": {
+            "count": 2019,
+            "min_ns": 5195,
+            "median_ns": 6792,
+            "p95_ns": 7870,
+            "p99_ns": 20998,
+            "max_ns": 156747
+          },
+          "write": {},
+          "commit": {
+            "count": 2019,
+            "min_ns": 12682,
+            "median_ns": 15371,
+            "p95_ns": 19909,
+            "p99_ns": 36307,
+            "max_ns": 365438
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 83371348,
+          "median_ns": 83371348,
+          "p95_ns": 83371348,
+          "p99_ns": 83371348,
+          "max_ns": 83371348
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 536801819,
+          "allocation": {
+            "peak_bytes": 2065661,
+            "retained_with_history_bytes": 1312567,
+            "retained_without_history_bytes": 1416
+          },
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 13190,
+          "record_bytes": 1226412,
+          "largest_record": 33261,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 194211911,
+            "types": {
+              "created": 1,
+              "segment_suspended": 1000,
+              "boundary": 9,
+              "responses": 8,
+              "segment_output": 1000,
+              "node_settled": 1
+            },
+            "records": 2019,
+            "rows": 215033,
+            "record_bytes": 16341778,
+            "largest_record": 120446,
+            "acknowledged": 0,
+            "capture": {
+              "count": 2019,
+              "min_ns": 4553,
+              "median_ns": 7743,
+              "p95_ns": 21413,
+              "p99_ns": 28583,
+              "max_ns": 1048171
+            },
+            "encode": {
+              "count": 2019,
+              "min_ns": 5301,
+              "median_ns": 6940,
+              "p95_ns": 537814,
+              "p99_ns": 794208,
+              "max_ns": 1241997
+            },
+            "write": {},
+            "commit": {
+              "count": 2019,
+              "min_ns": 13556,
+              "median_ns": 15970,
+              "p95_ns": 573376,
+              "p99_ns": 821870,
+              "max_ns": 1282454
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 193524069,
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 215033,
+          "record_bytes": 16341778,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {
+            "count": 2019,
+            "min_ns": 4597,
+            "median_ns": 7676,
+            "p95_ns": 21062,
+            "p99_ns": 27177,
+            "max_ns": 774667
+          },
+          "encode": {
+            "count": 2019,
+            "min_ns": 5312,
+            "median_ns": 7009,
+            "p95_ns": 531098,
+            "p99_ns": 783274,
+            "max_ns": 872364
+          },
+          "write": {},
+          "commit": {
+            "count": 2019,
+            "min_ns": 13198,
+            "median_ns": 15997,
+            "p95_ns": 552643,
+            "p99_ns": 812350,
+            "max_ns": 898459
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 194211911,
+          "median_ns": 194211911,
+          "p95_ns": 194211911,
+          "p99_ns": 194211911,
+          "max_ns": 194211911
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 2113838414,
+          "allocation": {
+            "peak_bytes": 17188483,
+            "retained_with_history_bytes": 16435393,
+            "retained_without_history_bytes": 8876
+          },
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 215033,
+          "record_bytes": 16341778,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 94303705,
+            "types": {
+              "created": 1,
+              "segment_suspended": 1000,
+              "boundary": 9,
+              "responses": 8,
+              "segment_output": 1000,
+              "node_settled": 1
+            },
+            "records": 2019,
+            "rows": 33279,
+            "record_bytes": 2736890,
+            "largest_record": 120446,
+            "acknowledged": 0,
+            "capture": {
+              "count": 2019,
+              "min_ns": 4360,
+              "median_ns": 7398,
+              "p95_ns": 9437,
+              "p99_ns": 25475,
+              "max_ns": 537522
+            },
+            "encode": {
+              "count": 2019,
+              "min_ns": 5248,
+              "median_ns": 6762,
+              "p95_ns": 8445,
+              "p99_ns": 155936,
+              "max_ns": 851469
+            },
+            "write": {},
+            "commit": {
+              "count": 2019,
+              "min_ns": 12928,
+              "median_ns": 15464,
+              "p95_ns": 20710,
+              "p99_ns": 234855,
+              "max_ns": 882978
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 97962370,
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 33279,
+          "record_bytes": 2736890,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {
+            "count": 2019,
+            "min_ns": 4528,
+            "median_ns": 7490,
+            "p95_ns": 11221,
+            "p99_ns": 28257,
+            "max_ns": 542254
+          },
+          "encode": {
+            "count": 2019,
+            "min_ns": 5198,
+            "median_ns": 6859,
+            "p95_ns": 9162,
+            "p99_ns": 149262,
+            "max_ns": 911614
+          },
+          "write": {},
+          "commit": {
+            "count": 2019,
+            "min_ns": 12983,
+            "median_ns": 15631,
+            "p95_ns": 23883,
+            "p99_ns": 237000,
+            "max_ns": 947045
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 94303705,
+          "median_ns": 94303705,
+          "p95_ns": 94303705,
+          "p99_ns": 94303705,
+          "max_ns": 94303705
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 664800246,
+          "allocation": {
+            "peak_bytes": 3576875,
+            "retained_with_history_bytes": 2823785,
+            "retained_without_history_bytes": 2156
+          },
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 33279,
+          "record_bytes": 2736890,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 84775254,
+            "types": {
+              "created": 1,
+              "segment_suspended": 1000,
+              "boundary": 9,
+              "responses": 8,
+              "segment_output": 1000,
+              "node_settled": 1
+            },
+            "records": 2019,
+            "rows": 15192,
+            "record_bytes": 1379867,
+            "largest_record": 120446,
+            "acknowledged": 0,
+            "capture": {
+              "count": 2019,
+              "min_ns": 4287,
+              "median_ns": 7383,
+              "p95_ns": 9092,
+              "p99_ns": 22992,
+              "max_ns": 213124
+            },
+            "encode": {
+              "count": 2019,
+              "min_ns": 5294,
+              "median_ns": 6740,
+              "p95_ns": 8002,
+              "p99_ns": 20553,
+              "max_ns": 894689
+            },
+            "write": {},
+            "commit": {
+              "count": 2019,
+              "min_ns": 12435,
+              "median_ns": 15421,
+              "p95_ns": 20239,
+              "p99_ns": 35489,
+              "max_ns": 932644
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 84853440,
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 15192,
+          "record_bytes": 1379867,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {
+            "count": 2019,
+            "min_ns": 4519,
+            "median_ns": 7402,
+            "p95_ns": 9425,
+            "p99_ns": 23420,
+            "max_ns": 204239
+          },
+          "encode": {
+            "count": 2019,
+            "min_ns": 5207,
+            "median_ns": 6840,
+            "p95_ns": 8113,
+            "p99_ns": 20620,
+            "max_ns": 904858
+          },
+          "write": {},
+          "commit": {
+            "count": 2019,
+            "min_ns": 12447,
+            "median_ns": 15500,
+            "p95_ns": 19994,
+            "p99_ns": 43563,
+            "max_ns": 959578
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 84775254,
+          "median_ns": 84775254,
+          "p95_ns": 84775254,
+          "p99_ns": 84775254,
+          "max_ns": 84775254
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 561901968,
+          "allocation": {
+            "peak_bytes": 2219180,
+            "retained_with_history_bytes": 1466090,
+            "retained_without_history_bytes": 1484
+          },
+          "types": {
+            "created": 1,
+            "segment_suspended": 1000,
+            "boundary": 9,
+            "responses": 8,
+            "segment_output": 1000,
+            "node_settled": 1
+          },
+          "records": 2019,
+          "rows": 15192,
+          "record_bytes": 1379867,
+          "largest_record": 120446,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    },
+    "context": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 10856966
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 10757122
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 10856966,
+          "median_ns": 10856966,
+          "p95_ns": 10856966,
+          "p99_ns": 10856966,
+          "max_ns": 10856966
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 45635843,
+          "allocation": {
+            "peak_bytes": 73461,
+            "retained_with_history_bytes": 900,
+            "retained_without_history_bytes": 964
+          }
+        }
+      },
+      "full": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 405121949,
+            "types": {
+              "created": 1,
+              "segment_output": 256,
+              "node_settled": 256,
+              "boundary": 1
+            },
+            "records": 514,
+            "rows": 4104,
+            "record_bytes": 134759734,
+            "largest_record": 262698,
+            "acknowledged": 0,
+            "capture": {
+              "count": 514,
+              "min_ns": 12610,
+              "median_ns": 21397.5,
+              "p95_ns": 25436,
+              "p99_ns": 52069,
+              "max_ns": 272821
+            },
+            "encode": {
+              "count": 514,
+              "min_ns": 8346,
+              "median_ns": 699551.0,
+              "p95_ns": 793250,
+              "p99_ns": 1045683,
+              "max_ns": 1465979
+            },
+            "write": {},
+            "commit": {
+              "count": 514,
+              "min_ns": 23161,
+              "median_ns": 722638.0,
+              "p95_ns": 815825,
+              "p99_ns": 1100813,
+              "max_ns": 1740866
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 364790919,
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 4104,
+          "record_bytes": 134759734,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {
+            "count": 514,
+            "min_ns": 12114,
+            "median_ns": 20858.5,
+            "p95_ns": 24327,
+            "p99_ns": 37127,
+            "max_ns": 51874
+          },
+          "encode": {
+            "count": 514,
+            "min_ns": 8074,
+            "median_ns": 628922.5,
+            "p95_ns": 668261,
+            "p99_ns": 702201,
+            "max_ns": 1134025
+          },
+          "write": {},
+          "commit": {
+            "count": 514,
+            "min_ns": 22043,
+            "median_ns": 651567.0,
+            "p95_ns": 692061,
+            "p99_ns": 721639,
+            "max_ns": 1159769
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 405121949,
+          "median_ns": 405121949,
+          "p95_ns": 405121949,
+          "p99_ns": 405121949,
+          "max_ns": 405121949
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 557227098,
+          "allocation": {
+            "peak_bytes": 135294592,
+            "retained_with_history_bytes": 134794440,
+            "retained_without_history_bytes": 13648
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 4104,
+          "record_bytes": 134759734,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "delta": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 36376478,
+            "types": {
+              "created": 1,
+              "segment_output": 256,
+              "node_settled": 256,
+              "boundary": 1
+            },
+            "records": 514,
+            "rows": 3340,
+            "record_bytes": 531093,
+            "largest_record": 262584,
+            "acknowledged": 0,
+            "capture": {
+              "count": 514,
+              "min_ns": 10155,
+              "median_ns": 19686.5,
+              "p95_ns": 22637,
+              "p99_ns": 33724,
+              "max_ns": 51194
+            },
+            "encode": {
+              "count": 514,
+              "min_ns": 6552,
+              "median_ns": 7595.0,
+              "p95_ns": 9057,
+              "p99_ns": 13413,
+              "max_ns": 714466
+            },
+            "write": {},
+            "commit": {
+              "count": 514,
+              "min_ns": 19494,
+              "median_ns": 28754.0,
+              "p95_ns": 35458,
+              "p99_ns": 46461,
+              "max_ns": 744638
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 35879529,
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3340,
+          "record_bytes": 531093,
+          "largest_record": 262584,
+          "acknowledged": 0,
+          "capture": {
+            "count": 514,
+            "min_ns": 9273,
+            "median_ns": 19487.0,
+            "p95_ns": 22057,
+            "p99_ns": 31819,
+            "max_ns": 75591
+          },
+          "encode": {
+            "count": 514,
+            "min_ns": 6563,
+            "median_ns": 7530.0,
+            "p95_ns": 9099,
+            "p99_ns": 13966,
+            "max_ns": 631764
+          },
+          "write": {},
+          "commit": {
+            "count": 514,
+            "min_ns": 18849,
+            "median_ns": 28391.0,
+            "p95_ns": 33697,
+            "p99_ns": 44733,
+            "max_ns": 649485
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 36376478,
+          "median_ns": 36376478,
+          "p95_ns": 36376478,
+          "p99_ns": 36376478,
+          "max_ns": 36376478
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 189641629,
+          "allocation": {
+            "peak_bytes": 726457,
+            "retained_with_history_bytes": 553419,
+            "retained_without_history_bytes": 1268
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3340,
+          "record_bytes": 531093,
+          "largest_record": 262584,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h10": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 69909916,
+            "types": {
+              "created": 1,
+              "segment_output": 256,
+              "node_settled": 256,
+              "boundary": 1
+            },
+            "records": 514,
+            "rows": 3493,
+            "record_bytes": 13903599,
+            "largest_record": 262698,
+            "acknowledged": 0,
+            "capture": {
+              "count": 514,
+              "min_ns": 10826,
+              "median_ns": 19811.0,
+              "p95_ns": 23141,
+              "p99_ns": 32438,
+              "max_ns": 53787
+            },
+            "encode": {
+              "count": 514,
+              "min_ns": 6737,
+              "median_ns": 7817.5,
+              "p95_ns": 634500,
+              "p99_ns": 673786,
+              "max_ns": 713794
+            },
+            "write": {},
+            "commit": {
+              "count": 514,
+              "min_ns": 20011,
+              "median_ns": 29620.0,
+              "p95_ns": 654420,
+              "p99_ns": 690939,
+              "max_ns": 730449
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 69635581,
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3493,
+          "record_bytes": 13903599,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {
+            "count": 514,
+            "min_ns": 10390,
+            "median_ns": 19823.0,
+            "p95_ns": 22462,
+            "p99_ns": 28702,
+            "max_ns": 37859
+          },
+          "encode": {
+            "count": 514,
+            "min_ns": 6645,
+            "median_ns": 7915.0,
+            "p95_ns": 631625,
+            "p99_ns": 644739,
+            "max_ns": 699073
+          },
+          "write": {},
+          "commit": {
+            "count": 514,
+            "min_ns": 20940,
+            "median_ns": 29657.5,
+            "p95_ns": 648768,
+            "p99_ns": 667536,
+            "max_ns": 715714
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 69909916,
+          "median_ns": 69909916,
+          "p95_ns": 69909916,
+          "p99_ns": 69909916,
+          "max_ns": 69909916
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 224303291,
+          "allocation": {
+            "peak_bytes": 14426376,
+            "retained_with_history_bytes": 13927137,
+            "retained_without_history_bytes": 2480
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3493,
+          "record_bytes": 13903599,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h100": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 40022775,
+            "types": {
+              "created": 1,
+              "segment_output": 256,
+              "node_settled": 256,
+              "boundary": 1
+            },
+            "records": 514,
+            "rows": 3355,
+            "record_bytes": 1842123,
+            "largest_record": 262698,
+            "acknowledged": 0,
+            "capture": {
+              "count": 514,
+              "min_ns": 9377,
+              "median_ns": 19706.0,
+              "p95_ns": 22621,
+              "p99_ns": 37143,
+              "max_ns": 46236
+            },
+            "encode": {
+              "count": 514,
+              "min_ns": 6623,
+              "median_ns": 7644.0,
+              "p95_ns": 9566,
+              "p99_ns": 17191,
+              "max_ns": 745297
+            },
+            "write": {},
+            "commit": {
+              "count": 514,
+              "min_ns": 18121,
+              "median_ns": 29134.5,
+              "p95_ns": 35651,
+              "p99_ns": 57187,
+              "max_ns": 762938
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 39580725,
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3355,
+          "record_bytes": 1842123,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {
+            "count": 514,
+            "min_ns": 10296,
+            "median_ns": 20080.0,
+            "p95_ns": 22195,
+            "p99_ns": 31179,
+            "max_ns": 40784
+          },
+          "encode": {
+            "count": 514,
+            "min_ns": 6590,
+            "median_ns": 7643.0,
+            "p95_ns": 9401,
+            "p99_ns": 34809,
+            "max_ns": 663789
+          },
+          "write": {},
+          "commit": {
+            "count": 514,
+            "min_ns": 20043,
+            "median_ns": 29296.5,
+            "p95_ns": 36963,
+            "p99_ns": 57362,
+            "max_ns": 681465
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 40022775,
+          "median_ns": 40022775,
+          "p95_ns": 40022775,
+          "p99_ns": 40022775,
+          "max_ns": 40022775
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 194422262,
+          "allocation": {
+            "peak_bytes": 2356585,
+            "retained_with_history_bytes": 1864573,
+            "retained_without_history_bytes": 1392
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3355,
+          "record_bytes": 1842123,
+          "largest_record": 262698,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      },
+      "h1000": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 36352730,
+            "types": {
+              "created": 1,
+              "segment_output": 256,
+              "node_settled": 256,
+              "boundary": 1
+            },
+            "records": 514,
+            "rows": 3340,
+            "record_bytes": 531093,
+            "largest_record": 262584,
+            "acknowledged": 0,
+            "capture": {
+              "count": 514,
+              "min_ns": 10227,
+              "median_ns": 19754.0,
+              "p95_ns": 22827,
+              "p99_ns": 34332,
+              "max_ns": 39160
+            },
+            "encode": {
+              "count": 514,
+              "min_ns": 6610,
+              "median_ns": 7615.5,
+              "p95_ns": 9151,
+              "p99_ns": 18048,
+              "max_ns": 730037
+            },
+            "write": {},
+            "commit": {
+              "count": 514,
+              "min_ns": 19911,
+              "median_ns": 28784.5,
+              "p95_ns": 35017,
+              "p99_ns": 47389,
+              "max_ns": 747497
+            }
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 35911698,
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3340,
+          "record_bytes": 531093,
+          "largest_record": 262584,
+          "acknowledged": 0,
+          "capture": {
+            "count": 514,
+            "min_ns": 9689,
+            "median_ns": 19594.0,
+            "p95_ns": 21816,
+            "p99_ns": 28715,
+            "max_ns": 82550
+          },
+          "encode": {
+            "count": 514,
+            "min_ns": 6593,
+            "median_ns": 7589.0,
+            "p95_ns": 9066,
+            "p99_ns": 12831,
+            "max_ns": 635487
+          },
+          "write": {},
+          "commit": {
+            "count": 514,
+            "min_ns": 19937,
+            "median_ns": 28682.5,
+            "p95_ns": 32931,
+            "p99_ns": 41300,
+            "max_ns": 652395
+          }
+        },
+        "timing": {
+          "count": 1,
+          "min_ns": 36352730,
+          "median_ns": 36352730,
+          "p95_ns": 36352730,
+          "p99_ns": 36352730,
+          "max_ns": 36352730
+        },
+        "allocation": {
+          "verified": true,
+          "elapsed_ns": 189505049,
+          "allocation": {
+            "peak_bytes": 726457,
+            "retained_with_history_bytes": 553415,
+            "retained_without_history_bytes": 1264
+          },
+          "types": {
+            "created": 1,
+            "segment_output": 256,
+            "node_settled": 256,
+            "boundary": 1
+          },
+          "records": 514,
+          "rows": 3340,
+          "record_bytes": 531093,
+          "largest_record": 262584,
+          "acknowledged": 0,
+          "capture": {},
+          "encode": {},
+          "write": {},
+          "commit": {}
+        }
+      }
+    }
+  }
+}

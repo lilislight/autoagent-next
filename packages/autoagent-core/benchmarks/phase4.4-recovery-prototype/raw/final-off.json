@@ -1,0 +1,845 @@
+{
+  "source_tree": "df407a60df3e59a3cb95a2068167af4b20cf4780",
+  "source_path": "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/src/autoagent/core/__init__.py",
+  "python": "3.12.16",
+  "pydantic": "2.14.4",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "cpu_count": 4,
+  "command": [
+    "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/run_recovery.py",
+    "--modes",
+    "off",
+    "--seed",
+    "442",
+    "--source-tree",
+    "df407a60df3e59a3cb95a2068167af4b20cf4780",
+    "--output",
+    "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/raw/final-off.json"
+  ],
+  "parameters": {
+    "base": false,
+    "quick": false,
+    "events": false,
+    "allocation": false,
+    "no_replay": false,
+    "case": null,
+    "backend": "memory",
+    "modes": "off",
+    "repeats": 5,
+    "restore_samples": 5,
+    "seed": 442,
+    "batch": 32,
+    "max_bytes": 201326592,
+    "max_rows": 3000000,
+    "max_transactions": 6000,
+    "max_seconds": 14,
+    "source_tree": "df407a60df3e59a3cb95a2068167af4b20cf4780",
+    "output": "packages/autoagent-core/benchmarks/phase4.4-recovery-prototype/raw/final-off.json"
+  },
+  "sqlite": "WAL, synchronous=FULL; batch group explicitly buffers before transaction",
+  "runner_sha256": {
+    "run_recovery.py": "8f25d877b087995ee4a67469dd394d1968edb668a4bf8103d4d31d7861d7220a",
+    "workloads.py": "319c6a07641d6ba8c74c912f596bc861982bf5119b09d4d78dfd01d2d686f228",
+    "storage.py": "227fb6ab5a4074f88d334132a33fcbe6489ca5547b36c6e78ee257b55e737d29"
+  },
+  "results": {
+    "sync_chain": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 74646705
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 72235366
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 72105695
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 72514874
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 72155635
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 74320684
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 72105695,
+          "median_ns": 72235366,
+          "p95_ns": 72514874,
+          "p99_ns": 72514874,
+          "max_ns": 74646705
+        }
+      }
+    },
+    "async_chain": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 77906526
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 82641991
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 78754765
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 82175189
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 76783203
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 78649490
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 76783203,
+          "median_ns": 78754765,
+          "p95_ns": 82175189,
+          "p99_ns": 82175189,
+          "max_ns": 82641991
+        }
+      }
+    },
+    "nested_loop": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 36106441
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 36052545
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 36140466
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 35633898
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 35578823
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 37732176
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 35578823,
+          "median_ns": 36052545,
+          "p95_ns": 36106441,
+          "p99_ns": 36106441,
+          "max_ns": 36140466
+        }
+      }
+    },
+    "shared_header": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 5490267
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5479209
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5486639
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5523979
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5563791
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 5659225
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 5479209,
+          "median_ns": 5490267,
+          "p95_ns": 5523979,
+          "p99_ns": 5523979,
+          "max_ns": 5563791
+        }
+      }
+    },
+    "map_1000_1": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 2926448
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2831318
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2744696
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2817575
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2801316
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 3031490
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 2744696,
+          "median_ns": 2817575,
+          "p95_ns": 2831318,
+          "p99_ns": 2831318,
+          "max_ns": 2926448
+        }
+      }
+    },
+    "map_1000_16": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 2883621
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2844880
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2829690
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2865463
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2787576
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 3041772
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 2787576,
+          "median_ns": 2844880,
+          "p95_ns": 2865463,
+          "p99_ns": 2865463,
+          "max_ns": 2883621
+        }
+      }
+    },
+    "map_10000_1": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 27213716
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27074480
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27260499
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27380805
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27121819
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 27742624
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 27074480,
+          "median_ns": 27213716,
+          "p95_ns": 27260499,
+          "p99_ns": 27260499,
+          "max_ns": 27380805
+        }
+      }
+    },
+    "map_10000_16": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 27107205
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27172256
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27059849
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27339225
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27057545
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 27122112
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 27057545,
+          "median_ns": 27107205,
+          "p95_ns": 27172256,
+          "p99_ns": 27172256,
+          "max_ns": 27339225
+        }
+      }
+    },
+    "map_100000_1": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 283521817
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 273413712
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 271018166
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 271102034
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 283967744
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 278298042
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 271018166,
+          "median_ns": 273413712,
+          "p95_ns": 283521817,
+          "p99_ns": 283521817,
+          "max_ns": 283967744
+        }
+      }
+    },
+    "map_100000_16": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 272359522
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 269690542
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 274337084
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 282760138
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 273212694
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 270473625
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 269690542,
+          "median_ns": 273212694,
+          "p95_ns": 274337084,
+          "p99_ns": 274337084,
+          "max_ns": 282760138
+        }
+      }
+    },
+    "join_16": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 524294
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 510152
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 499322
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 533020
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 517013
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 722391
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 499322,
+          "median_ns": 517013,
+          "p95_ns": 524294,
+          "p99_ns": 524294,
+          "max_ns": 533020
+        }
+      }
+    },
+    "join_256": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 5547668
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5425664
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5492947
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5525753
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 5365412
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 5538775
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 5365412,
+          "median_ns": 5492947,
+          "p95_ns": 5525753,
+          "p99_ns": 5525753,
+          "max_ns": 5547668
+        }
+      }
+    },
+    "stream": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 121348560
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 123838366
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 119427400
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 118970779
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 119930095
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 119208416
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 118970779,
+          "median_ns": 119930095,
+          "p95_ns": 121348560,
+          "p99_ns": 121348560,
+          "max_ns": 123838366
+        }
+      }
+    },
+    "map_stream": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 120072636
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 120136421
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 121657921
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 118396439
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 123687100
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 122883584
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 118396439,
+          "median_ns": 120136421,
+          "p95_ns": 121657921,
+          "p99_ns": 121657921,
+          "max_ns": 123687100
+        }
+      }
+    },
+    "payload_1MiB": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 1587311
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 1276388
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 1178482
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 1265836
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 1148245
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 1983361
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 1148245,
+          "median_ns": 1265836,
+          "p95_ns": 1276388,
+          "p99_ns": 1276388,
+          "max_ns": 1587311
+        }
+      }
+    },
+    "payload_16MiB": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 7041779
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2291236
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2080614
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 2087918
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 1941229
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 8367240
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 1941229,
+          "median_ns": 2087918,
+          "p95_ns": 2291236,
+          "p99_ns": 2291236,
+          "max_ns": 7041779
+        }
+      }
+    },
+    "payload_64MiB": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 28320096
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27838811
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27628957
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 28109013
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 27673521
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 28602560
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 27628957,
+          "median_ns": 27838811,
+          "p95_ns": 28109013,
+          "p99_ns": 28109013,
+          "max_ns": 28320096
+        }
+      }
+    },
+    "suspension_1000": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 11790696
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 11726555
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 12041643
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 12367598
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 11985586
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 12495487
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 11726555,
+          "median_ns": 11985586,
+          "p95_ns": 12041643,
+          "p99_ns": 12041643,
+          "max_ns": 12367598
+        }
+      }
+    },
+    "suspension_10000": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 120875803
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 113842646
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 113226458
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 121623372
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 110566189
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 116909020
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 110566189,
+          "median_ns": 113842646,
+          "p95_ns": 120875803,
+          "p99_ns": 120875803,
+          "max_ns": 121623372
+        }
+      }
+    },
+    "context": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 11037679
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 10911288
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 11001589
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 10773529
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 10936114
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 10983997
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 10773529,
+          "median_ns": 10936114,
+          "p95_ns": 11001589,
+          "p99_ns": 11001589,
+          "max_ns": 11037679
+        }
+      }
+    },
+    "retry_timeout": {
+      "off": {
+        "samples": [
+          {
+            "verified": true,
+            "elapsed_ns": 13550693
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 13634604
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 13686625
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 13145604
+          },
+          {
+            "verified": true,
+            "elapsed_ns": 13336419
+          }
+        ],
+        "warmup": {
+          "verified": true,
+          "elapsed_ns": 13764663
+        },
+        "timing": {
+          "count": 5,
+          "min_ns": 13145604,
+          "median_ns": 13550693,
+          "p95_ns": 13634604,
+          "p99_ns": 13634604,
+          "max_ns": 13686625
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "source_tree": "df407a60df3e59a3cb95a2068167af4b20cf4780",
+  "results": [
+    {
+      "mode": "full",
+      "batch": 1,
+      "acknowledged": 6,
+      "sqlite_rows": 6,
+      "restore_ns": 1070257,
+      "record_rows_read": 1,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 1,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    },
+    {
+      "mode": "full",
+      "batch": 4,
+      "acknowledged": 4,
+      "sqlite_rows": 4,
+      "restore_ns": 1158939,
+      "record_rows_read": 1,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 2,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    },
+    {
+      "mode": "delta",
+      "batch": 1,
+      "acknowledged": 6,
+      "sqlite_rows": 6,
+      "restore_ns": 1214484,
+      "record_rows_read": 6,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 1,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    },
+    {
+      "mode": "delta",
+      "batch": 4,
+      "acknowledged": 4,
+      "sqlite_rows": 4,
+      "restore_ns": 1164422,
+      "record_rows_read": 4,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 2,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    },
+    {
+      "mode": "hybrid",
+      "batch": 1,
+      "acknowledged": 6,
+      "sqlite_rows": 6,
+      "restore_ns": 1135490,
+      "record_rows_read": 1,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 1,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    },
+    {
+      "mode": "hybrid",
+      "batch": 4,
+      "acknowledged": 4,
+      "sqlite_rows": 4,
+      "restore_ns": 1187505,
+      "record_rows_read": 2,
+      "side_effect_counts": {
+        "start": 1,
+        "b": 2,
+        "c": 1,
+        "a": 2,
+        "response": 1
+      },
+      "outputs": {
+        "a": 11,
+        "b": 21,
+        "c": 31
+      },
+      "rejected_truncation": true
+    }
+  ]
+}
