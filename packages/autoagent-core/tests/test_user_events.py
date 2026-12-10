@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     Edge,
     ErrorInfo,
     Invocation,
@@ -364,9 +365,9 @@ async def test_mapper_can_encode_dto_and_node_message_precedes_condition() -> No
     def produce() -> DTO:
         return DTO(items=[3])
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["saved"] = ctx.output.items[0]
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         calls.append("binding")
+        return ContextPatch(set={"saved": ctx.output.items[0]})
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
         calls.append("mapper")

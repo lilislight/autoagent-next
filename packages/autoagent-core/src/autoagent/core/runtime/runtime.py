@@ -57,15 +57,19 @@ from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
 from ..values import (
-    EMPTY_CONTEXT,
     _FrozenList,
-    commit_context,
-    context_changes,
-    edit_context,
+    _OwnedMap,
     freeze,
     prepare_context,
+    prepare_context_patch,
 )
-from ..workflow import ConditionContext, OutputBinding, OutputBindingContext, Workflow
+from ..workflow import (
+    ConditionContext,
+    ContextPatch,
+    OutputBinding,
+    OutputBindingContext,
+    Workflow,
+)
 from .result import (
     InvocationResult,
     InvocationState,
@@ -175,7 +179,7 @@ class Invocation:
             started = monotonic_ns()
             data = _NO_DATA
             if events.full:
-                values = {"context": captured_context}
+                values = {"context": _OwnedMap(captured_context.copy())}
                 if captured_input is not UNSET:
                     values["input"] = (
                         _FrozenList(captured_input, typed=True)
@@ -536,7 +540,7 @@ async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
 
     try:
         state.discard_execution()
-        state.context = EMPTY_CONTEXT
+        state.clear_context()
         if (events := state.events) is not None:
             reason = (
                 "invocation_cancelled"
@@ -662,21 +666,17 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
         if events.standard:
             trace = events.nodes[key]
     try:
-        prepared, context = _prepare_node(ir, node, occurrence, state, trace)
+        prepared = _prepare_node(ir, node, occurrence, state, trace)
     except ExecutionFailure as exc:
         _node_failed(ir, state, key, exc)
         return
 
     if node.definition.map is None:
-        execution = NodeExecution(prepared, context, 1)
+        execution = NodeExecution(prepared, 1)
     elif prepared:
-        execution = NodeExecution(
-            prepared, context, len(prepared), [None] * len(prepared)
-        )
+        execution = NodeExecution(prepared, len(prepared), [None] * len(prepared))
     else:
-        _complete_node(
-            ir, state, key, node, None, NodeExecution(prepared, context, 0, [])
-        )
+        _complete_node(ir, state, key, node, None, NodeExecution(prepared, 0, []))
         return
     state.executions[key] = execution
     state.runnable[key] = None
@@ -799,7 +799,7 @@ async def _run_slot(
             segment = execute_segment(
                 node,
                 execution.inputs[index] if options is not None else execution.inputs,
-                execution.context,
+                state.context,
                 budget,
                 continuation,
                 access,
@@ -936,7 +936,6 @@ async def _run_slot(
                     if options is None:
                         execution.output = output
                         execution.inputs = UNSET
-                        execution.context = EMPTY_CONTEXT
                     else:
                         execution.outputs[index] = output
                         if options.aggregate is None:
@@ -1110,7 +1109,7 @@ def _complete_node(
     try:
         if node.definition.map is not None:
             output = finish_map(
-                node, execution.inputs, execution.outputs, execution.context, trace
+                node, execution.inputs, execution.outputs, state.context, trace
             )
         if (binding := node.definition.output_binding) is not None:
             _commit_binding(binding, output, state, trace)
@@ -1227,8 +1226,7 @@ def _prepare_node(
     occurrence: Occurrence,
     state: RuntimeState,
     trace: NodeTrace | None = None,
-) -> tuple[Any, Mapping[str, Any]]:
-    context = state.context
+) -> Any:
     if node.contract.input is None:
         prepared = UNSET
     elif len(occurrence.activations) == 1 and workflow.shares_validated_input(
@@ -1240,18 +1238,13 @@ def _prepare_node(
     else:
         prepared = prepare_input(
             node,
-            context,
+            state.context,
             state.incoming(occurrence),
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
         )
     state.consume_inputs(occurrence)
-    definition = node.definition
-    needs_snapshot = definition.stream is not None or (
-        definition.map is not None and definition.map.aggregate is not None
-    )
-    execution_context = context if needs_snapshot else EMPTY_CONTEXT
-    return prepared, execution_context
+    return prepared
 
 
 def _commit_binding(
@@ -1260,13 +1253,16 @@ def _commit_binding(
     state: RuntimeState,
     trace: NodeTrace | None = None,
 ) -> None:
-    edit = edit_context(state.context)
     started = monotonic_ns() if trace is not None else None
     try:
-        result = call_hook(binding, OutputBindingContext(edit, output))
-        if result is not None:
-            raise ContractError("OutputBinding must return None.")
-        state.context = commit_context(edit)
+        result = call_hook(binding, OutputBindingContext(state.context, output))
+        if result is None:
+            sets: dict[str, Any] = {}
+            deletes: tuple[str, ...] = ()
+        elif issubclass(type(result), ContextPatch):
+            sets, deletes = prepare_context_patch(result.set, result.delete)
+        else:
+            raise ContractError("OutputBinding must return ContextPatch or None.")
     except Exception as exc:
         failure = ExecutionFailure("output_binding", exc)
         if trace is not None:
@@ -1274,9 +1270,14 @@ def _commit_binding(
                 "OutputBound", monotonic_ns() - started, error=failure.info(trace.key)
             )
         raise failure from exc
+    deleted = state.apply_context_patch(sets, deletes)
     if trace is not None:
         stopped = monotonic_ns()
-        data = context_changes(edit, state.context) if trace.full else _NO_DATA
+        data = (
+            _OwnedMap({"set": _OwnedMap(sets), "deleted": _FrozenList(deleted)})
+            if trace.full
+            else _NO_DATA
+        )
         trace.hook("OutputBound", stopped - started, data=data, started=stopped)
 
 

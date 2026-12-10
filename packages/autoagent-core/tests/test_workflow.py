@@ -7,6 +7,7 @@ import pytest
 
 from autoagent.core import (
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     FailurePolicy,
@@ -87,20 +88,20 @@ async def test_failure_policy_controls_running_peer_and_its_successor(
         await started.wait()
         return value
 
-    def publish(ctx: OutputBindingContext) -> None:
-        ctx.context["published"] = ctx.output
+    def publish(ctx: OutputBindingContext) -> ContextPatch:
         if binding_fails:
             failure_seen.set()
             raise ValueError("binding failed")
+        return ContextPatch(set={"published": ctx.output})
 
     def reject(ctx: ConditionContext) -> bool:
         failure_seen.set()
         raise ValueError("route evaluation failed")
 
-    def peer_binding(ctx: OutputBindingContext) -> None:
+    def peer_binding(ctx: OutputBindingContext) -> ContextPatch:
         assert ctx.context.get("published") == (None if binding_fails else 7)
-        ctx.context["peer-output"] = ctx.output
         events.append("peer-committed")
+        return ContextPatch(set={"peer-output": ctx.output})
 
     def peer_condition(ctx: ConditionContext) -> bool:
         events.append("peer-condition")
@@ -424,16 +425,16 @@ async def test_no_selected_exit_is_a_runtime_failure() -> None:
     assert result.errors[0].type == "WorkflowNoOutput"
 
 
-async def test_direct_binding_updates_nested_values_for_conditions_and_mappers() -> (
-    None
-):
+async def test_patch_binding_updates_nested_values_for_conditions_and_mappers() -> None:
     original = {"settings": {"items": [1], "old": True}}
-    retained = []
 
-    def bind(ctx: OutputBindingContext) -> None:
-        retained.append(ctx.context)
-        ctx.context["settings"]["items"].append(ctx.output)
-        del ctx.context["settings"]["old"]
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        with pytest.raises(TypeError):
+            ctx.context["settings"] = {}  # type: ignore[index]
+        current = ctx.context["settings"]
+        updated = {k: v for k, v in current.items() if k != "old"}
+        updated["items"] = [*current["items"], ctx.output]
+        return ContextPatch(set={"settings": updated})
 
     def condition(ctx: ConditionContext) -> bool:
         values = ctx.context["settings"]
@@ -447,7 +448,7 @@ async def test_direct_binding_updates_nested_values_for_conditions_and_mappers()
 
     operator = Operator("identity", identity)
     workflow = Workflow(
-        "direct-binding",
+        "patch-binding",
         (
             Node("start", operator, output_binding=bind),
             Node("end", operator, input_mapping=read_context),
@@ -457,8 +458,6 @@ async def test_direct_binding_updates_nested_values_for_conditions_and_mappers()
     result = await Invocation(workflow, input=3, context=original).run()
     assert result.outputs["end"] == 4
     assert original == {"settings": {"items": [1], "old": True}}
-    retained[0]["settings"]["items"].append(9)
-    assert original["settings"]["items"] == [1]
 
 
 @pytest.mark.parametrize("binding_fails", [False, True])
@@ -467,12 +466,12 @@ async def test_binding_failure_and_condition_failure_do_not_run_successors(
 ) -> None:
     seen = []
 
-    def bind(ctx: OutputBindingContext) -> None:
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         observed.append(state.occurrences["start", ()])
         assert observed[0].status == "running"
-        ctx.context["value"] = ctx.output
         if binding_fails:
             raise ValueError("binding")
+        return ContextPatch(set={"value": ctx.output})
 
     def broken_condition(ctx: ConditionContext) -> bool:
         assert observed[0].status == "completed"
@@ -525,9 +524,9 @@ async def test_completed_node_settles_mixed_edges_by_failure_policy(
         calls.append("operator")
         return value + 1
 
-    def bind(ctx: OutputBindingContext) -> None:
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         calls.append("binding")
-        ctx.context["bound"] = ctx.output
+        return ContextPatch(set={"bound": ctx.output})
 
     def reject(ctx: ConditionContext) -> bool:
         checked.append("skip")
@@ -728,10 +727,11 @@ async def test_parallel_bindings_read_latest_context_in_completion_order() -> No
     def fast(value: int) -> int:
         return 1
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context.setdefault("order", []).append(ctx.output)
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        order = [*ctx.context.get("order", ()), ctx.output]
         if ctx.output == 1:
             fast_done.set()
+        return ContextPatch(set={"order": order})
 
     def joined(ctx: InputMappingContext) -> list[int]:
         return list(ctx.context["order"])

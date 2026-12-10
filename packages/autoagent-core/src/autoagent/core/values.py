@@ -3,15 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import (
-    Iterable,
-    Iterator,
-    Mapping,
-    MutableMapping,
-    MutableSequence,
-    Sequence,
-)
-from operator import index as index_value
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -23,8 +15,7 @@ type JsonValue = (
     None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 )
 
-EMPTY_CONTEXT: Mapping[str, Any] = MappingProxyType({})
-_DELETED = object()
+EMPTY_CONTEXT: MappingProxyType[str, Any] = MappingProxyType({})
 
 
 class _FrozenList(Sequence[Any]):
@@ -195,9 +186,7 @@ def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> 
         def child(item: Any) -> Any:
             return _freeze(item, typed, active, memo)
 
-        if kind is _MappingEdit or kind is _ListEdit:
-            result = value.snapshot(child)
-        elif kind is MappingProxyType:
+        if kind is MappingProxyType:
             items = {}
             for key, item in _proxy_items(value):
                 if type(key) is not str:
@@ -285,187 +274,54 @@ def deserialize_value(record: JsonValue) -> JsonValue:
     return serialize_value(record)
 
 
-def prepare_context(context: Mapping[str, Any] | None) -> Mapping[str, Any]:
+def prepare_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Capture an Invocation's initial top-level live Context dictionary."""
     if context is None:
-        return EMPTY_CONTEXT
+        return {}
     if not isinstance(context, Mapping):
         raise ContractError("Invocation context must be a mapping.")
-    return freeze(context)
-
-
-def edit_context(context: Mapping[str, Any]) -> MutableMapping[str, Any]:
-    return _MappingEdit(context)
-
-
-def commit_context(edit: MutableMapping[str, Any]) -> Mapping[str, Any]:
-    return freeze(edit)
-
-
-def context_changes(edit: _MappingEdit, committed: Mapping[str, Any]) -> _OwnedMap:
-    """Describe committed top-level replacements and deletions from an edit."""
-    replacements = {}
-    deleted = []
-    for key, value in edit._changes.items():
-        if value is _DELETED:
-            deleted.append(key)
-        else:
-            replacements[key] = committed[key]
-    for key in edit._children:
-        if committed[key] is not edit._base[key]:
-            replacements[key] = committed[key]
-    return _OwnedMap({"set": _OwnedMap(replacements), "deleted": _FrozenList(deleted)})
-
-
-def _editable(value: Any) -> Any:
-    if isinstance(value, _OwnedMap):
-        return _MappingEdit(freeze(value))
-    if isinstance(value, _FrozenList):
-        return _ListEdit(freeze(value))
-    return value
-
-
-class _MappingEdit(MutableMapping[Any, Any]):
-    """Copy only changed mapping layers when a binding succeeds."""
-
-    def __init__(self, base: Mapping[str, Any]) -> None:
-        self._base = base
-        self._changes: dict[Any, Any] = {}
-        self._children: dict[Any, Any] = {}
-
-    def __getitem__(self, key: Any) -> Any:
-        if key in self._changes:
-            value = self._changes[key]
-            if value is _DELETED:
-                raise KeyError(key)
-            editable = _editable(value)
-            if editable is not value:
-                self._changes[key] = editable
-            return editable
-        if key in self._children:
-            return self._children[key]
-        value = self._base[key]
-        editable = _editable(value)
-        if editable is not value:
-            self._children[key] = editable
-        return editable
-
-    def __setitem__(self, key: Any, value: Any) -> None:
+    active = {id(context)}
+    memo: dict[int, Any] = {}
+    items = (
+        _proxy_items(context) if type(context) is MappingProxyType else context.items()
+    )
+    result: dict[str, Any] = {}
+    for key, value in items:
         if type(key) is not str:
             raise ContractError("Workflow mapping keys must be strings.")
-        self._children.pop(key, None)
-        self._changes[key] = value
-
-    def __delitem__(self, key: Any) -> None:
-        self[key]
-        self._children.pop(key, None)
-        if key in self._base:
-            self._changes[key] = _DELETED
-        else:
-            del self._changes[key]
-
-    def __iter__(self) -> Iterator[Any]:
-        for key in self._base:
-            if self._changes.get(key) is not _DELETED:
-                yield key
-        for key in self._changes:
-            if key not in self._base:
-                yield key
-
-    def __len__(self) -> int:
-        return sum(1 for _ in self)
-
-    def snapshot(self, freeze_child: Any) -> Mapping[Any, Any]:
-        updates = {}
-        for key, child in self._children.items():
-            frozen = freeze_child(child)
-            if frozen is not self._base[key]:
-                updates[key] = frozen
-        if not updates and not self._changes:
-            return self._base
-        result = (
-            self._base._items.copy()
-            if isinstance(self._base, _OwnedMap)
-            else dict(self._base)
-        )
-        result.update(updates)
-        for key, value in self._changes.items():
-            if value is _DELETED:
-                del result[key]
-            else:
-                result[key] = freeze_child(value)
-        return _OwnedMap(result)
+        result[key] = _freeze(value, False, active, memo)
+    return result
 
 
-class _ListEdit(MutableSequence[Any]):
-    def __init__(self, base: _FrozenList) -> None:
-        self._base = base
-        self._items: list[Any] | None = None
-        self._children: dict[int, Any] = {}
+def prepare_context_patch(
+    sets: Any, deletes: Any
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    """Validate and capture an OutputBinding top-level patch before commit."""
+    if not isinstance(sets, Mapping):
+        raise ContractError("ContextPatch.set must be a mapping.")
+    prepared_set: dict[str, Any] = {}
+    if sets:
+        active = {id(sets)}
+        memo: dict[int, Any] = {}
+        items = _proxy_items(sets) if type(sets) is MappingProxyType else sets.items()
+        for key, value in items:
+            if type(key) is not str:
+                raise ContractError("Workflow mapping keys must be strings.")
+            prepared_set[key] = _freeze(value, False, active, memo)
 
-    def __getitem__(self, index: int | slice) -> Any:
-        if isinstance(index, slice):
-            return [self[position] for position in range(*index.indices(len(self)))]
-        index = index_value(index)
-        if self._items is not None:
-            value = self._items[index]
-            editable = _editable(value)
-            if editable is not value:
-                self._items[index] = editable
-            return editable
-        value = self._base[index]
-        position = index if index >= 0 else index + len(self._base)
-        if position in self._children:
-            value = self._children[position]
-        editable = _editable(value)
-        if editable is not value:
-            self._children[position] = editable
-        return editable
+    if isinstance(deletes, (str, bytes, bytearray, Mapping)) or not isinstance(
+        deletes, Iterable
+    ):
+        raise ContractError("ContextPatch.delete must be an iterable of string keys.")
+    prepared_delete: list[str] = []
+    seen: set[str] = set()
+    for key in deletes:
+        if type(key) is not str:
+            raise ContractError("Workflow mapping keys must be strings.")
+        if key in prepared_set:
+            raise ContractError(f"ContextPatch cannot both set and delete key {key!r}.")
+        if key not in seen:
+            seen.add(key)
+            prepared_delete.append(key)
 
-    def __setitem__(self, index: int | slice, value: Any) -> None:
-        if isinstance(index, slice) or self._items is not None:
-            self._mutable_items()[index] = value
-            return
-        index = index_value(index)
-        self._base[index]
-        position = index if index >= 0 else index + len(self._base)
-        self._children[position] = value
-
-    def __delitem__(self, index: int | slice) -> None:
-        del self._mutable_items()[index]
-
-    def __len__(self) -> int:
-        return len(self._base) if self._items is None else len(self._items)
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, (list, _FrozenList, _ListEdit)):
-            return NotImplemented
-        return self is other or (
-            len(self) == len(other)
-            and all(
-                left is right or left == right
-                for left, right in zip(self, other, strict=True)
-            )
-        )
-
-    def insert(self, index: int, value: Any) -> None:
-        self._mutable_items().insert(index, value)
-
-    def _mutable_items(self) -> list[Any]:
-        if self._items is None:
-            self._items = list(self._base)
-            for index, item in self._children.items():
-                self._items[index] = item
-            self._children.clear()
-        return self._items
-
-    def snapshot(self, freeze_child: Any) -> _FrozenList:
-        if self._items is not None:
-            return _FrozenList(map(freeze_child, self._items))
-        updated = None
-        for index, item in self._children.items():
-            frozen = freeze_child(item)
-            if frozen is not self._base[index]:
-                if updated is None:
-                    updated = list(self._base)
-                updated[index] = frozen
-        return self._base if updated is None else _FrozenList(updated)
+    return prepared_set, tuple(prepared_delete)

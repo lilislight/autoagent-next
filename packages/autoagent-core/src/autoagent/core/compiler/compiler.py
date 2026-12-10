@@ -40,7 +40,7 @@ from ..operator import Operator
 from ..suspension import Suspension
 from ..user_events import UserEventPhase, UserEvents
 from ..values import JsonValue
-from ..workflow import Workflow
+from ..workflow import ContextPatch, Workflow
 from .graph import analyze_loops
 from .ir import HandlerIR, NodeIR, StreamKind, WorkflowIR
 
@@ -157,8 +157,10 @@ class WorkflowCompiler:
                     _require_compatible(returned, contract.input.annotation)
                 if node.output_binding is not None:
                     returned = _hook(node.output_binding, 1, "OutputBinding")
-                    if returned not in (Any, None, type(None)):
-                        raise ContractError("OutputBinding must return None.")
+                    if not _is_output_binding_return(returned):
+                        raise ContractError(
+                            "OutputBinding must return ContextPatch or None."
+                        )
                 if contract.chunk is not None:
                     if node.stream is None:
                         raise ContractError(
@@ -239,6 +241,20 @@ class WorkflowCompiler:
             loops,
             failure_policy=workflow.failure_policy,
         )
+
+
+def _is_output_binding_return(annotation: Any) -> bool:
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _is_output_binding_return(get_args(annotation)[0])
+    if annotation in (Any, None, type(None), ContextPatch):
+        return True
+    if origin in (Union, UnionType):
+        return all(
+            _is_output_binding_return(member) and member is not Any
+            for member in get_args(annotation)
+        )
+    return False
 
 
 def _identifier(value: str, label: str) -> None:

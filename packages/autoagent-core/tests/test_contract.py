@@ -20,6 +20,7 @@ from typing_extensions import TypedDict
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     InputMappingContext,
@@ -310,10 +311,14 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
         value.data[0].count += 1
         return value
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["packet"] = contract.serialize(ctx.output)
-        ctx.context["metadata"] = ctx.output.metadata
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         assert ctx.output.model_dump(by_alias=True)["exportedName"] == "sample"
+        return ContextPatch(
+            set={
+                "packet": contract.serialize(ctx.output),
+                "metadata": ctx.output.metadata,
+            }
+        )
 
     def check(ctx: ConditionContext) -> bool:
         assert ctx.context["metadata"] is ctx.output.metadata
@@ -422,13 +427,12 @@ def test_model_records_use_canonical_fields_and_validate_restored_data() -> None
         contract.serialize(shadowed)
 
 
-async def test_context_edit_cannot_hide_a_model_in_an_untyped_collection() -> None:
+async def test_context_patch_cannot_hide_a_model_in_an_untyped_collection() -> None:
     def produce(value: int) -> list[Child]:
         return [Child(count=value)]
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["copy"] = ctx.output
-        ctx.context["copy"].append({"count": 2})
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"copy": [*ctx.output, {"count": 2}]})
 
     result = await Invocation(
         single(Operator("produce", produce), output_binding=bind), input=1

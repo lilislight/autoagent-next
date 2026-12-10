@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     Invocation,
@@ -407,9 +408,9 @@ async def test_map_settles_its_final_aggregate_before_condition(
         steps.append(("aggregate", ctx.outputs))
         return sum(ctx.outputs)
 
-    def bind(ctx: OutputBindingContext) -> None:
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         steps.append(("binding", ctx.output))
-        ctx.context["sum"] = ctx.output
+        return ContextPatch(set={"sum": ctx.output})
 
     def condition(ctx: ConditionContext) -> bool:
         occurrence = state.occurrences["map", ()]

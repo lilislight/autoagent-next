@@ -11,6 +11,7 @@ from typing_extensions import TypedDict
 
 from autoagent.core import (
     ConditionContext,
+    ContextPatch,
     Edge,
     InputMappingContext,
     Invocation,
@@ -184,13 +185,31 @@ def test_hooks_must_be_synchronous_non_generators(hook: Any, role: str) -> None:
     assert caught.value.code == "HOOK_INVALID"
 
 
-def test_binding_must_return_none() -> None:
-    def binding(ctx: OutputBindingContext) -> int:
+def test_binding_return_annotation_accepts_context_patch_or_none_only() -> None:
+    def returns_int(ctx: OutputBindingContext) -> int:
         return 1
 
-    with pytest.raises(WorkflowCompileError, match="OutputBinding must return None"):
+    def returns_patch(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch()
+
+    def returns_optional(ctx: OutputBindingContext) -> ContextPatch | None:
+        return None
+
+    def returns_none(ctx: OutputBindingContext) -> None:
+        return None
+
+    def unannotated(ctx: OutputBindingContext):
+        return None
+
+    with pytest.raises(
+        WorkflowCompileError, match="OutputBinding must return ContextPatch or None"
+    ):
         WorkflowCompiler().compile(
-            single(Operator("identity", identity), output_binding=binding)
+            single(Operator("identity", identity), output_binding=returns_int)
+        )
+    for valid in (returns_patch, returns_optional, returns_none, unannotated):
+        WorkflowCompiler().compile(
+            single(Operator("identity", identity), output_binding=valid)
         )
 
 

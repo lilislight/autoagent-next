@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     FailurePolicy,
@@ -584,8 +585,8 @@ async def test_streaming_continuation_reuses_original_input_and_context(
     def entry(value: int) -> Suspension:
         return RuntimeAPI.current().suspend(request="stream", output=value * 2)
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["reduced"] = ctx.output
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"reduced": ctx.output})
 
     def fail_route(ctx: ConditionContext) -> bool:
         assert state.occurrences["exit", ()].status == "completed"

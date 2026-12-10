@@ -12,6 +12,7 @@ import pytest
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     Edge,
     EventSink,
     InputMappingContext,
@@ -233,10 +234,12 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
     sink = Sink(level)
     before = time_ns() // 1_000
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["nested"]["value"] = ctx.output
-        del ctx.context["remove"]
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         assert ctx.context["read"][0] == 9
+        return ContextPatch(
+            set={"nested": {"value": ctx.output}},
+            delete=("remove",),
+        )
 
     def decide(ctx: ConditionContext) -> bool:
         assert sink.events[-1].event_type == "NodeCompleted"
@@ -424,8 +427,7 @@ async def test_hook_and_contract_failure_have_distinct_facts(hooks: str) -> None
             raise ValueError("aggregation failed")
         return "wrong"
 
-    def binding(ctx: OutputBindingContext) -> None:
-        ctx.context["forbidden"] = ctx.output
+    def binding(ctx: OutputBindingContext) -> ContextPatch:
         raise ValueError("binding failed")
 
     if hooks in ("mapping", "input_contract"):
