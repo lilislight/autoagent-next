@@ -210,8 +210,7 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
     ]
     authored["items"].append(2)
     assert attempts[0].payload is None and attempts[1].payload == {"items": [1]}
-    with pytest.raises(TypeError):
-        attempts[1].payload["items"] = []
+    assert type(attempts[1].payload) is dict
     assert "mapping failed" in caplog.text and "delivery failed" in caplog.text
     assert sum("User Event spec failed" in message for message in caplog.messages) == 4
 
@@ -330,17 +329,17 @@ async def test_payload_isolation_preserves_control_and_core_exceptions(
     from autoagent.core import _user_event_recording
 
     signal = asyncio.CancelledError("payload cancelled")
-    defect = RuntimeError("freeze defect")
+    defect = RuntimeError("ownership defect")
 
     class CancelledItems(dict):
         def items(self):
             raise signal
 
-    def defective_freeze(value: Any) -> Any:
+    def defective_own(value: Any) -> Any:
         raise defect
 
     if source == "core":
-        monkeypatch.setattr(_user_event_recording, "freeze", defective_freeze)
+        monkeypatch.setattr(_user_event_recording, "own_value", defective_own)
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
         return UserEventSpec("value", MappingProxyType(CancelledItems()))
@@ -371,8 +370,7 @@ async def test_mapper_can_encode_dto_and_node_message_precedes_condition() -> No
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
         calls.append("mapper")
-        with pytest.raises(AttributeError):
-            ctx.value.items.append(9)
+        assert type(ctx.value) is DTO and type(ctx.value.items) is list
         return UserEventSpec("dto", ctx.value.model_dump())
 
     def condition(ctx: ConditionContext) -> bool:

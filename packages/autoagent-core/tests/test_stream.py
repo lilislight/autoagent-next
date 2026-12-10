@@ -563,8 +563,7 @@ async def test_retry_gets_fresh_dto_state_and_unchanged_mutable_input() -> None:
             self, ctx: StreamContext, state: Accumulator, chunk: list[int]
         ) -> Accumulator:
             assert state is states[-1]
-            with pytest.raises(TypeError):
-                chunk[0] = -1
+            assert type(chunk) is list
             chunk_views.append(chunk)
             state.items.append(chunk[0])
             return state

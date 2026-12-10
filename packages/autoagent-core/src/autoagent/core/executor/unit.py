@@ -14,7 +14,7 @@ from ..contract import UNSET
 from ..errors import ContractError, ErrorInfo, UnitTimeoutError
 from ..scheduler.models import OccurrenceKey
 from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
-from ..values import freeze, materialize
+from ..values import materialize, own_value
 from ..workflow import StreamContext
 from .hooks import call_hook
 
@@ -173,7 +173,7 @@ def _accept_suspension(
             target = next(iter(node.continuations))
         if not isinstance(target, str) or target not in node.continuations:
             raise ContractError("Suspension requires a declared continuation target.")
-        request = freeze(result._request)
+        request = own_value(result._request)
         output = node.continuations[target].inputs[0].capture(result._output)
     except ContractError as exc:
         raise ExecutionFailure("suspension_contract", exc) from exc

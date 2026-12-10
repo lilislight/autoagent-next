@@ -12,7 +12,6 @@ from ..compiler.ir import NodeIR
 from ..contract import UNSET, ValueContract
 from ..errors import ContractError
 from ..events import _NO_DATA
-from ..values import _FrozenList
 from ..workflow import AggregationContext, InputMappingContext
 from .hooks import call_hook
 from .unit import ExecutionFailure
@@ -71,11 +70,7 @@ def prepare_input(
     else:
         if duration is not None and trace.full:
             capture_started = monotonic_ns()
-            data = (
-                prepared
-                if node.definition.map is None
-                else _FrozenList(prepared, typed=True)
-            )
+            data = prepared if node.definition.map is None else list(prepared)
         return prepared
     finally:
         if duration is not None:
@@ -83,7 +78,7 @@ def prepare_input(
 
 
 def prepare_map(contract: ValueContract, value: Any) -> list[Any]:
-    if not isinstance(value, (list, _FrozenList)):
+    if not isinstance(value, list):
         raise ContractError("Map input must be a list.")
     return [contract.capture_hook_value(item) for item in value]
 
@@ -97,7 +92,7 @@ def finish_map(
 ) -> Any:
     aggregate = node.definition.map.aggregate
     if aggregate is None:
-        return _FrozenList(outputs, typed=True)
+        return outputs
     ctx = AggregationContext(context, tuple(prepared), tuple(outputs))
     started = monotonic_ns() if trace is not None else None
     try:

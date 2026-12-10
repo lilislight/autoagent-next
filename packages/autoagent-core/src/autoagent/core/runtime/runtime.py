@@ -57,9 +57,7 @@ from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
 from ..values import (
-    _FrozenList,
-    _OwnedMap,
-    freeze,
+    own_value,
     prepare_context,
     prepare_context_patch,
 )
@@ -179,10 +177,10 @@ class Invocation:
             started = monotonic_ns()
             data = _NO_DATA
             if events.full:
-                values = {"context": _OwnedMap(captured_context.copy())}
+                values = {"context": captured_context.copy()}
                 if captured_input is not UNSET:
                     values["input"] = (
-                        _FrozenList(captured_input, typed=True)
+                        list(captured_input)
                         if type(captured_input) is list
                         else captured_input
                     )
@@ -1214,7 +1212,7 @@ def _entry_input(node: NodeIR, value: Any) -> Any:
     if value is UNSET:
         value = None
     if node.definition.input_mapping is not None:
-        return freeze(value)
+        return own_value(value)
     if node.definition.map is not None:
         return prepare_map(contract, value)
     return contract.capture(value)
@@ -1273,11 +1271,7 @@ def _commit_binding(
     deleted = state.apply_context_patch(sets, deletes)
     if trace is not None:
         stopped = monotonic_ns()
-        data = (
-            _OwnedMap({"set": _OwnedMap(sets), "deleted": _FrozenList(deleted)})
-            if trace.full
-            else _NO_DATA
-        )
+        data = {"set": sets, "deleted": deleted} if trace.full else _NO_DATA
         trace.hook("OutputBound", stopped - started, data=data, started=stopped)
 
 

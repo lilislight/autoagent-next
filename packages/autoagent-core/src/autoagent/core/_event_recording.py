@@ -29,14 +29,13 @@ from .scheduler.models import (
     OccurrenceKey,
     SchedulerDelta,
 )
-from .values import _OwnedMap
 
 _logger = logging.getLogger("autoagent.core.events.sink")
 
 
-def event_data(values: dict[str, Any]) -> _OwnedMap:
+def event_data(values: dict[str, Any]) -> dict[str, Any]:
     """Own a small envelope of already captured business values."""
-    return _OwnedMap(values, typed=True)
+    return values
 
 
 def event_error(error: ErrorInfo) -> ErrorInfo:

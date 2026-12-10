@@ -19,7 +19,7 @@ from .user_events import (
     UserEventPhase,
     UserEventSpec,
 )
-from .values import JsonValue, freeze
+from .values import JsonValue, own_value
 
 _logger = logging.getLogger("autoagent.core.user_events")
 
@@ -90,7 +90,7 @@ class UserEventRecorder:
             if not issubclass(type(kind), str) or not str.strip(kind):
                 raise ContractError("A User Event kind must be a non-empty string.")
             kind = str.__str__(kind)
-            payload = freeze(value)
+            payload = own_value(value)
         except (ContractError, RecursionError) as exc:
             self._report(context, "spec", exc)
             return

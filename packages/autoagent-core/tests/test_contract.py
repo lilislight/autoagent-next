@@ -154,7 +154,7 @@ def test_model_contract_requires_the_declared_concrete_type() -> None:
     bird = Bird(name="tern", wingspan=42)
     with pytest.raises(ContractError, match="Bird has no model type"):
         animal_contract.capture(bird)
-    with pytest.raises(ContractError, match="Model snapshot has no model type"):
+    with pytest.raises(ContractError, match="Bird has no model type"):
         animal_contract.capture(ValueContract(Bird).capture(bird))
 
 
@@ -321,7 +321,8 @@ async def test_workflow_can_store_and_restore_a_typed_output_through_context() -
         )
 
     def check(ctx: ConditionContext) -> bool:
-        assert ctx.context["metadata"] is ctx.output.metadata
+        assert ctx.context["metadata"] == ctx.output.metadata
+        assert ctx.context["metadata"] is not ctx.output.metadata
         return True
 
     def load(ctx: InputMappingContext) -> Packet:

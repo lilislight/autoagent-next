@@ -35,12 +35,11 @@ from typing_extensions import is_typeddict
 from .errors import ContractError
 from .values import (
     JsonValue,
-    _FrozenList,
-    _FrozenModel,
     deserialize_value,
-    freeze,
+    detach_validated,
     materialize,
     model_values,
+    own_value,
     typed_record,
 )
 
@@ -83,11 +82,9 @@ class ValueContract:
         return materialize(self.capture_hook_value(value))
 
     def capture(self, value: Any) -> Any:
-        """Validate and take an immutable snapshot of an operator value."""
+        """Validate and take ownership of a detached native business value."""
         if self._adapter is None:
-            return freeze(value)
-        if isinstance(value, _FrozenModel) and value._model_type is self.annotation:
-            return value
+            return own_value(value)
         try:
             if self._models and type(value) not in _SCALAR_TYPES:
                 value = _validation_input(value, self._models, set())
@@ -99,12 +96,12 @@ class ValueContract:
                 validated = self._adapter.validate_python(
                     value, strict=True, by_alias=True, by_name=True
                 )
-            return freeze(validated, typed=bool(self._models))
+            return detach_validated(validated, typed=bool(self._models))
         except ValidationError as exc:
             raise _validation_error(self.annotation, exc) from None
 
     def capture_hook_value(self, value: Any) -> Any:
-        """Capture a hook value that may embed read-only input views."""
+        """Capture a hook value that may embed read-only mapping views."""
         if (
             self._adapter is not None
             and not self._models
@@ -114,7 +111,7 @@ class ValueContract:
         return self.capture(value)
 
     def materialize(self, value: Any) -> Any:
-        """Return a fresh business value from its snapshot."""
+        """Return an independent writable copy of an owned business value."""
         return materialize(value)
 
     def serialize(self, value: Any) -> JsonValue:
@@ -132,7 +129,7 @@ class ValueContract:
             )
         except ValidationError as exc:
             raise _validation_error(self.annotation, exc) from None
-        return materialize(freeze(decoded, typed=bool(self._models)))
+        return detach_validated(decoded, typed=bool(self._models))
 
 
 def _validation_error(annotation: Any, exc: ValidationError) -> ContractError:
@@ -167,7 +164,7 @@ def _check_annotation(annotation: Any) -> frozenset[type[BaseModel]]:
             kinds = {type(item) for item in args}
             if kinds <= _SCALAR_TYPES:
                 for item in args:
-                    freeze(item)
+                    own_value(item)
                 return kinds
         if origin in (Union, UnionType):
             result: set[type] = set()
@@ -283,14 +280,8 @@ def _check_schema(schema: Any) -> None:
 def _validation_input(
     value: Any, models: frozenset[type[BaseModel]], active: set[int]
 ) -> Any:
-    if isinstance(value, _FrozenModel):
-        if value._model_type not in models:
-            raise ContractError("Model snapshot has no model type in this contract.")
-        # A Core snapshot already passed the concrete DTO contract. The outer
-        # adapter still checks its position and any surrounding constraints.
-        return materialize(value)
     identity = id(value)
-    if isinstance(value, (BaseModel, Mapping, list, _FrozenList)):
+    if isinstance(value, (BaseModel, Mapping, list)):
         if identity in active:
             raise ContractError("Workflow values cannot contain reference cycles.")
         active.add(identity)

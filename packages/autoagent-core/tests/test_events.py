@@ -315,8 +315,8 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
         assert sink.of("NodeCompleted")[-1].data is None
         assert sink.of("OperatorCallCompleted")[-1].data is None
         assert sink.events[-1].data == {"end": None}
-        with pytest.raises(TypeError):
-            binding.data["set"]["nested"]["value"] = 8
+        assert isinstance(binding.data, dict)
+        assert isinstance(binding.data["set"]["nested"], dict)
 
 
 async def test_shared_sink_captures_level_and_has_invocation_local_sequence() -> None:

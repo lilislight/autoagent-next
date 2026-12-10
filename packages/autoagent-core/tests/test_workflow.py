@@ -438,9 +438,8 @@ async def test_patch_binding_updates_nested_values_for_conditions_and_mappers() 
 
     def condition(ctx: ConditionContext) -> bool:
         values = ctx.context["settings"]
+        assert type(values) is dict
         assert "old" not in values
-        with pytest.raises(TypeError):
-            values["old"] = True
         return tuple(values["items"]) == (1, 3)
 
     def read_context(ctx: InputMappingContext) -> int:
