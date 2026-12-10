@@ -1,0 +1,352 @@
+{
+  "environment": {
+    "baseline_revision": "2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51",
+    "candidate_revision": "phase4.3.2-review-fix",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4"
+  },
+  "parameters": {
+    "pattern": "ABAB",
+    "warmups": 2,
+    "repeats_per_round": 9,
+    "total_samples_per_side": 18
+  },
+  "summary": {
+    "rounds_500/off": {
+      "baseline_median_ms": 9.646,
+      "candidate_median_ms": 9.615,
+      "delta_pct": -0.31,
+      "baseline_round_medians_ms": [
+        9.582,
+        9.673
+      ],
+      "candidate_round_medians_ms": [
+        9.824,
+        9.581
+      ]
+    },
+    "rounds_500/standard": {
+      "baseline_median_ms": 24.448,
+      "candidate_median_ms": 24.47,
+      "delta_pct": 0.09,
+      "baseline_round_medians_ms": [
+        24.548,
+        24.306
+      ],
+      "candidate_round_medians_ms": [
+        24.341,
+        24.529
+      ]
+    },
+    "rounds_2000/off": {
+      "baseline_median_ms": 36.996,
+      "candidate_median_ms": 36.999,
+      "delta_pct": 0.01,
+      "baseline_round_medians_ms": [
+        36.993,
+        36.999
+      ],
+      "candidate_round_medians_ms": [
+        37.127,
+        36.924
+      ]
+    },
+    "rounds_2000/standard": {
+      "baseline_median_ms": 96.416,
+      "candidate_median_ms": 96.562,
+      "delta_pct": 0.15,
+      "baseline_round_medians_ms": [
+        95.898,
+        96.929
+      ],
+      "candidate_round_medians_ms": [
+        96.178,
+        96.912
+      ]
+    }
+  },
+  "runs": [
+    {
+      "round": 1,
+      "label": "baseline",
+      "results": {
+        "rounds_500/off": {
+          "samples_ns": [
+            9581723,
+            9569402,
+            9730071,
+            9519623,
+            9788764,
+            9527577,
+            9558217,
+            9668497,
+            9817599
+          ],
+          "median_ns": 9581723,
+          "median_ms": 9.582,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_500/standard": {
+          "samples_ns": [
+            31529095,
+            24250525,
+            24555221,
+            24425502,
+            24234237,
+            24960119,
+            24471219,
+            25275225,
+            24548010
+          ],
+          "median_ns": 24548010,
+          "median_ms": 24.548,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/off": {
+          "samples_ns": [
+            36814489,
+            38506797,
+            37375776,
+            45532610,
+            36992527,
+            36863956,
+            37384015,
+            36552505,
+            36685750
+          ],
+          "median_ns": 36992527,
+          "median_ms": 36.993,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/standard": {
+          "samples_ns": [
+            103757412,
+            95791955,
+            96866906,
+            95583509,
+            100702367,
+            95656837,
+            95531584,
+            104101399,
+            95898370
+          ],
+          "median_ns": 95898370,
+          "median_ms": 95.898,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        }
+      }
+    },
+    {
+      "round": 2,
+      "label": "candidate",
+      "results": {
+        "rounds_500/off": {
+          "samples_ns": [
+            10462123,
+            9537926,
+            9823625,
+            10902539,
+            10872774,
+            9473544,
+            11894774,
+            9520984,
+            9445356
+          ],
+          "median_ns": 9823625,
+          "median_ms": 9.824,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_500/standard": {
+          "samples_ns": [
+            31418963,
+            24535465,
+            24226338,
+            24193776,
+            24503104,
+            24290863,
+            24376151,
+            24161228,
+            24340972
+          ],
+          "median_ns": 24340972,
+          "median_ms": 24.341,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/off": {
+          "samples_ns": [
+            37309135,
+            38008182,
+            40497641,
+            44659659,
+            36714075,
+            36895627,
+            37126940,
+            36826903,
+            36922059
+          ],
+          "median_ns": 37126940,
+          "median_ms": 37.127,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/standard": {
+          "samples_ns": [
+            108992389,
+            97736602,
+            95324473,
+            95373347,
+            96275374,
+            95549166,
+            96177529,
+            103910822,
+            96001911
+          ],
+          "median_ns": 96177529,
+          "median_ms": 96.178,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        }
+      }
+    },
+    {
+      "round": 3,
+      "label": "baseline",
+      "results": {
+        "rounds_500/off": {
+          "samples_ns": [
+            9373086,
+            11313270,
+            9715279,
+            9605689,
+            9758408,
+            9711550,
+            9494907,
+            9673246,
+            9622908
+          ],
+          "median_ns": 9673246,
+          "median_ms": 9.673,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_500/standard": {
+          "samples_ns": [
+            30845618,
+            25221858,
+            24160214,
+            24321964,
+            24226081,
+            24579742,
+            24305859,
+            24137779,
+            24233707
+          ],
+          "median_ns": 24305859,
+          "median_ms": 24.306,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/off": {
+          "samples_ns": [
+            36691990,
+            36998878,
+            37252714,
+            44427040,
+            36657835,
+            36988791,
+            36845795,
+            60978009,
+            52283908
+          ],
+          "median_ns": 36998878,
+          "median_ms": 36.999,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/standard": {
+          "samples_ns": [
+            104421183,
+            96929035,
+            95964196,
+            97046543,
+            95607757,
+            95472931,
+            95122143,
+            103163929,
+            123991234
+          ],
+          "median_ns": 96929035,
+          "median_ms": 96.929,
+          "source_path": "/tmp/core-baseline-retest/packages/autoagent-core/src/autoagent/core/__init__.py"
+        }
+      }
+    },
+    {
+      "round": 4,
+      "label": "candidate",
+      "results": {
+        "rounds_500/off": {
+          "samples_ns": [
+            9674103,
+            9580847,
+            9499365,
+            9552793,
+            9649931,
+            9500062,
+            9474268,
+            10320964,
+            9677659
+          ],
+          "median_ns": 9580847,
+          "median_ms": 9.581,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_500/standard": {
+          "samples_ns": [
+            31438550,
+            24450605,
+            24155832,
+            24458119,
+            24482373,
+            25005356,
+            24673320,
+            24528826,
+            25405729
+          ],
+          "median_ns": 24528826,
+          "median_ms": 24.529,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/off": {
+          "samples_ns": [
+            36923856,
+            36596010,
+            37075136,
+            43971114,
+            36767592,
+            36728164,
+            36916643,
+            37084266,
+            37265684
+          ],
+          "median_ns": 36923856,
+          "median_ms": 36.924,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        },
+        "rounds_2000/standard": {
+          "samples_ns": [
+            104309538,
+            96361031,
+            98291397,
+            96623960,
+            96499571,
+            97882363,
+            96911599,
+            104836476,
+            96464454
+          ],
+          "median_ns": 96911599,
+          "median_ms": 96.912,
+          "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py"
+        }
+      }
+    }
+  ]
+}

@@ -3,14 +3,15 @@
 import asyncio
 import weakref
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     ContractError,
     Edge,
     FailurePolicy,
@@ -29,7 +30,6 @@ from autoagent.core import (
     Suspension,
     TimeoutPolicy,
     UnitTimeoutError,
-    ValueContract,
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
@@ -69,7 +69,8 @@ async def wait_until(predicate: Callable[[], bool]) -> None:
         await asyncio.sleep(0)
 
 
-class Payload(BaseModel):
+@dataclass
+class Payload:
     values: list[int]
 
 
@@ -78,16 +79,18 @@ async def test_repeated_suspension_releases_stack_and_consumes_typed_values() ->
     effects = []
     retained_api = []
     supplied = Payload(values=[6])
+    req_start = {"kind": "start"}
 
     async def entry(value: Payload) -> Suspension:
-        local_references.append(weakref.ref(value))
+        frame_local = Payload(values=[99])
+        local_references.append(weakref.ref(frame_local))
         api = RuntimeAPI.current()
         retained_api.append(api)
 
         async def helper() -> Suspension:
             await asyncio.sleep(0)
             assert RuntimeAPI.current() is api
-            return api.suspend(request={"kind": "start"}, output=value)
+            return api.suspend(request=req_start, output=value)
 
         try:
             return await helper()
@@ -108,7 +111,6 @@ async def test_repeated_suspension_releases_stack_and_consumes_typed_values() ->
         effects.append("binding")
 
     invocation = Invocation(single(entry, step, output_binding=binding), input=supplied)
-    supplied.values.append(99)
     with pytest.raises(ContractError, match="active operator segment"):
         RuntimeAPI.current()
     first = await invocation.run()
@@ -116,9 +118,7 @@ async def test_repeated_suspension_releases_stack_and_consumes_typed_values() ->
     assert first.outputs == {} and first.errors == ()
     assert effects == ["entry-cleanup"] and local_references[0]() is None
     key, info = next(iter(first.state.suspensions.items()))
-    assert info.id == key and info.request == {"kind": "start"}
-    info.request["kind"] = "changed"
-    assert info.request == {"kind": "start"}
+    assert info.id == key and info.request is req_start
     with pytest.raises(TypeError):
         first.state.suspensions[key] = info
 
@@ -126,15 +126,13 @@ async def test_repeated_suspension_releases_stack_and_consumes_typed_values() ->
     assert second.state.status == "suspended" and second.outputs == {}
     [next_key] = second.state.suspensions
     assert next_key != key and key not in invocation.result.state.suspensions
-    assert first.state.suspensions[key].request == {"kind": "start"}
+    assert first.state.suspensions[key].request is req_start
     with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
         await invocation.resume({key: None})
 
     third = await invocation.resume({next_key: Payload(values=[3])})
     assert third is invocation.result and third.state.status == "completed"
     assert third.outputs == {"exit": Payload(values=[6, 3])}
-    third.outputs["exit"].values.append(10)
-    assert third.outputs["exit"].values == [6, 3]
     with pytest.raises(TypeError):
         third.outputs["exit"] = Payload(values=[])
     assert effects == ["entry-cleanup", "binding"]
@@ -176,7 +174,7 @@ async def test_constructed_control_value_does_not_register_until_returned() -> N
 
 
 @pytest.mark.parametrize(
-    "invalid", ["unknown", "no-target", "no-continuation", "output", "request", "stale"]
+    "invalid", ["unknown", "no-target", "no-continuation", "stale"]
 )
 async def test_invalid_returned_suspension_is_a_final_contract_error(
     invalid: str,
@@ -190,8 +188,8 @@ async def test_invalid_returned_suspension_is_a_final_contract_error(
         if invalid == "stale" and api_result:
             return api_result[0]
         candidate = api.suspend(
-            request=Payload(values=[value]) if invalid == "request" else value,
-            output="bad" if invalid == "output" else value,
+            request=value,
+            output=value,
             continuation="unknown" if invalid == "unknown" else None,
         )
         api_result.append(candidate)
@@ -223,26 +221,28 @@ async def test_invalid_returned_suspension_is_a_final_contract_error(
     assert attempts == [1]
 
 
-def test_compiler_requires_two_typed_continuation_parameters_and_final_contract() -> (
+def test_compiler_requires_two_positional_continuation_parameters_and_combines_metadata() -> (
     None
 ):
     def wrong_count(value: int) -> int:
         return value
 
-    def missing_type(value, response: int) -> int:
+    def unannotated(value, response):
         return response
 
-    def incompatible(value: int, response: int) -> str:
+    def different_return(value: int, response: int) -> str:
         return str(value + response)
 
-    for handler in (wrong_count, missing_type):
-        with pytest.raises(WorkflowCompileError, match="Continuation 'finish'"):
-            WorkflowCompiler().compile(single(ask, handler))
+    with pytest.raises(WorkflowCompileError, match="Continuation 'finish'"):
+        WorkflowCompiler().compile(single(ask, wrong_count))
 
-    op = Operator("work", ask, continuations={"a": add, "b": incompatible})
+    ir_unannotated = WorkflowCompiler().compile(single(ask, unannotated))
+    assert ir_unannotated.node("exit").continuations["finish"].inputs == (Any, Any)
+
+    op = Operator("work", ask, continuations={"a": add, "b": different_return})
     workflow = Workflow("inference", (Node("exit", op),), ())
-    with pytest.raises(WorkflowCompileError, match="common explicit contract"):
-        WorkflowCompiler().compile(workflow)
+    ir = WorkflowCompiler().compile(workflow)
+    assert ir.node("exit").output_type == (int | str)
 
 
 async def test_explicit_final_contract_accepts_narrower_named_results() -> None:
@@ -257,7 +257,7 @@ async def test_explicit_final_contract_accepts_narrower_named_results() -> None:
     op = Operator(
         "multi",
         entry,
-        OperatorContract(ValueContract(int), ValueContract(int | str)),
+        OperatorContract(int, int | str),
         {"number": add, "text": text},
     )
     inv = Invocation(Workflow("explicit", (Node("exit", op),), ()), input=2)
@@ -310,7 +310,6 @@ async def test_map_batch_is_atomic_releases_slots_and_keeps_inputs_in_order() ->
     awaitables = [
         invocation.resume({}),
         invocation.resume({ids[1]: 10, "absent": 20}),
-        invocation.resume({ids[1]: 10, ids[2]: "bad type"}),
     ]
     for invalid in awaitables:
         with pytest.raises(InvocationControlError):
@@ -500,8 +499,9 @@ async def test_retry_after_continuation_failure_restarts_entry_with_original_inp
 
     def entry(value: list[int]) -> Suspension:
         calls.append(value[:])
-        value.append(len(calls))
-        return RuntimeAPI.current().suspend(request=len(calls), output=value)
+        return RuntimeAPI.current().suspend(
+            request=len(calls), output=[*value, len(calls)]
+        )
 
     def finish(value: list[int], response: int) -> int:
         if value[-1] == 1:
@@ -584,8 +584,8 @@ async def test_streaming_continuation_reuses_original_input_and_context(
     def entry(value: int) -> Suspension:
         return RuntimeAPI.current().suspend(request="stream", output=value * 2)
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["reduced"] = ctx.output
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"reduced": ctx.output})
 
     def fail_route(ctx: ConditionContext) -> bool:
         assert state.occurrences["exit", ()].status == "completed"
@@ -780,21 +780,27 @@ def map_input(ctx: InputMappingContext) -> list[int]:
 @pytest.mark.parametrize(
     "suspend", [False, True], ids=["final-output", "suspension-output"]
 )
-async def test_final_capture_does_not_spend_attempt_budget(
+async def test_final_acceptance_and_settlement_do_not_spend_attempt_budget(
     suspend: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from autoagent.core.executor import unit
+
     event_loop = asyncio.get_running_loop()
     clock = event_loop.time
-    capture = ValueContract.capture
+    accept_suspension = unit._accept_suspension
     offset = 0.0
-    captured = []
+    accepted = []
 
-    def slow_capture(self, value):
+    def slow_accept(node, api, result, remaining):
         nonlocal offset
-        if value in (71, 72, 73, 91):
-            captured.append(value)
-            offset += 20
-        return capture(self, value)
+        accepted.append(result._output)
+        offset += 20
+        return accept_suspension(node, api, result, remaining)
+
+    def slow_binding(ctx: OutputBindingContext) -> None:
+        nonlocal offset
+        accepted.append(ctx.output)
+        offset += 20
 
     def entry(value: int) -> int | Suspension:
         nonlocal offset
@@ -812,8 +818,11 @@ async def test_final_capture_does_not_spend_attempt_budget(
         return 73
 
     monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
-    monkeypatch.setattr(ValueContract, "capture", slow_capture)
-    invocation = Invocation(single(entry, resume, timeout=TimeoutPolicy(10)), input=1)
+    monkeypatch.setattr(unit, "_accept_suspension", slow_accept)
+    invocation = Invocation(
+        single(entry, resume, timeout=TimeoutPolicy(10), output_binding=slow_binding),
+        input=1,
+    )
     result = await invocation.run()
     if suspend:
         assert result.state.status == "suspended"
@@ -825,10 +834,10 @@ async def test_final_capture_does_not_spend_attempt_budget(
             [(key, info)] = result.state.suspensions.items()
             assert info.request == request
             result = await invocation.resume({key: 91})
-        assert captured == [71, 91, 72, 91, 73]
+        assert accepted == [71, 72, 73]
         assert result.outputs == {"exit": 73}
     else:
-        assert captured == [71]
+        assert accepted == [71]
         assert result.outputs == {"exit": 71}
     assert result.state.status == "completed" and result.errors == ()
 
@@ -1059,7 +1068,7 @@ async def test_explicit_contract_allows_continuation_to_suspend_repeatedly() -> 
     operator = Operator(
         "wait",
         ask,
-        OperatorContract(ValueContract(int), ValueContract(int)),
+        OperatorContract(int, int),
         {"again": suspend},
     )
     invocation = Invocation(Workflow("wait", (Node("exit", operator),), ()), input=1)

@@ -9,11 +9,11 @@ from types import MappingProxyType
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
 
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     Edge,
     ErrorInfo,
     Invocation,
@@ -204,15 +204,16 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
     ).run()
     assert result.outputs == {"exit": list(range(8))} and not result.errors
     assert [(e.sequence, e.kind, e.unit_index) for e in attempts] == [
-        (1, "nullable", 6),
-        (2, "owned", 7),
+        (1, "cycle", 3),
+        (2, "number", 4),
+        (3, "nullable", 6),
+        (4, "owned", 7),
     ]
-    authored["items"].append(2)
-    assert attempts[0].payload is None and attempts[1].payload == {"items": [1]}
-    with pytest.raises(TypeError):
-        attempts[1].payload["items"] = []
+    assert attempts[0].payload is cycle
+    assert attempts[2].payload is None and attempts[3].payload is authored
+    assert type(attempts[3].payload) is dict
     assert "mapping failed" in caplog.text and "delivery failed" in caplog.text
-    assert sum("User Event spec failed" in message for message in caplog.messages) == 4
+    assert sum("User Event spec failed" in message for message in caplog.messages) == 2
 
 
 async def test_disabled_runtime_does_not_read_level() -> None:
@@ -266,22 +267,9 @@ async def test_shared_sink_captures_enablement_per_invocation() -> None:
     assert not any(e.invocation_id == off.id for e in [*sink.runtime_events, *events])
 
 
-async def test_malformed_spec_values_are_isolated_at_the_payload_boundary(
+async def test_malformed_spec_values_are_isolated_and_arbitrary_payloads_pass_through(
     caplog,
 ) -> None:
-    class BrokenKeys(dict):
-        def __iter__(self):
-            raise ValueError("failed to iterate proxy keys")
-
-    class BrokenItems(dict):
-        def items(self):
-            raise ValueError("failed to read proxy")
-
-    class BrokenItem(dict):
-        def items(self):
-            yield ("valid", 1)
-            raise OSError("failed during proxy iteration")
-
     class UntrustedType(type):
         def __hash__(self) -> int:
             raise ValueError("untrusted type hash")
@@ -297,13 +285,12 @@ async def test_malformed_spec_values_are_isolated_at_the_payload_boundary(
             raise ValueError("untrusted class")
 
     malformed = UntrustedValue()
+    proxy_payload = MappingProxyType({"answer": [42]})
     specs = [
         UserEventSpec(malformed, 1),
+        UserEventSpec("   ", 2),
         UserEventSpec("object", {"nested": malformed}),
-        UserEventSpec("proxy_keys", MappingProxyType(BrokenKeys(x=1))),
-        UserEventSpec("proxy", MappingProxyType(BrokenItems(x=1))),
-        UserEventSpec("nested", [MappingProxyType(BrokenItem())]),
-        UserEventSpec("valid", MappingProxyType({"answer": [42]})),
+        UserEventSpec("proxy", proxy_payload),
     ]
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
@@ -316,62 +303,59 @@ async def test_malformed_spec_values_are_isolated_at_the_payload_boundary(
         event_sink=RecordEvents(events.append),
     ).run()
     assert result.outputs == {"exit": list(range(len(specs)))} and not result.errors
-    assert [(e.sequence, e.kind, e.payload) for e in events] == [
-        (1, "valid", {"answer": [42]})
-    ]
-    assert sum("User Event spec failed" in message for message in caplog.messages) == 5
+    assert [(e.sequence, e.kind) for e in events] == [(1, "object"), (2, "proxy")]
+    assert events[0].payload["nested"] is malformed
+    assert events[1].payload is proxy_payload
+    assert sum("User Event spec failed" in message for message in caplog.messages) == 2
 
 
-@pytest.mark.parametrize("source", ["payload", "core"])
+@pytest.mark.parametrize("source", ["mapper", "core"])
 async def test_payload_isolation_preserves_control_and_core_exceptions(
     source: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from autoagent.core import _user_event_recording
 
-    signal = asyncio.CancelledError("payload cancelled")
-    defect = RuntimeError("freeze defect")
-
-    class CancelledItems(dict):
-        def items(self):
-            raise signal
-
-    def defective_freeze(value: Any) -> Any:
-        raise defect
+    signal = asyncio.CancelledError("mapper cancelled")
+    defect = RuntimeError("recorder defect")
 
     if source == "core":
-        monkeypatch.setattr(_user_event_recording, "freeze", defective_freeze)
+        monkeypatch.setattr(
+            _user_event_recording, "time_ns", lambda: (_ for _ in ()).throw(defect)
+        )
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
-        return UserEventSpec("value", MappingProxyType(CancelledItems()))
+        if source == "mapper":
+            raise signal
+        return UserEventSpec("value", ctx.value)
 
     inv = Invocation(
         workflow(user_events=UserEvents(node_output=mapper)),
         input=1,
         event_sink=RecordEvents(),
     )
-    expected = signal if source == "payload" else defect
+    expected = signal if source == "mapper" else defect
     with pytest.raises(type(expected)) as raised:
         await inv.run()
     assert raised.value is expected and not inv.result.errors
-    assert inv.result.state.status == ("cancelled" if source == "payload" else "failed")
-
-
-class DTO(BaseModel):
-    items: list[int]
+    assert inv.result.state.status == ("cancelled" if source == "mapper" else "failed")
 
 
 async def test_mapper_can_encode_dto_and_node_message_precedes_condition() -> None:
+    pydantic = pytest.importorskip("pydantic")
+
+    class DTO(pydantic.BaseModel):
+        items: list[int]
+
     def produce() -> DTO:
         return DTO(items=[3])
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["saved"] = ctx.output.items[0]
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         calls.append("binding")
+        return ContextPatch(set={"saved": ctx.output.items[0]})
 
     def mapper(ctx: UserEventContext) -> UserEventSpec:
         calls.append("mapper")
-        with pytest.raises(AttributeError):
-            ctx.value.items.append(9)
+        assert type(ctx.value) is DTO and type(ctx.value.items) is list
         return UserEventSpec("dto", ctx.value.model_dump())
 
     def condition(ctx: ConditionContext) -> bool:
@@ -457,17 +441,13 @@ async def test_map_stream_phases(asynchronous, values) -> None:
         assert [e.unit_index for e in sink[:2]] == [0, 1]
 
 
-@pytest.mark.parametrize(
-    "failure", ["chunk_contract", "stream_reducer", "aggregation", "output_binding"]
-)
+@pytest.mark.parametrize("failure", ["stream_reducer", "aggregation", "output_binding"])
 async def test_partial_progress_survives_final_failure(failure) -> None:
     calls = []
 
     def chunks(value: int) -> Iterator[int]:
         calls.append(value)
         yield value
-        if failure == "chunk_contract":
-            yield "invalid"
 
     class Reducer(Sum):
         def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
@@ -706,8 +686,8 @@ async def test_batch_response_is_atomic_and_preserves_acceptance_order(
     )
     first = await invocation.run()
     one, other = first.state.suspensions
-    with pytest.raises(InvocationControlError, match="Invalid response"):
-        invocation.respond({one: 10, other: "wrong"})
+    with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
+        invocation.respond({one: 10, "unknown": 20})
     assert set(invocation.result.state.suspensions) == {one, other} and not sink
     batch = {other: 20, one: 10}
     if use_resume:
@@ -814,8 +794,8 @@ async def test_interrupted_response_delivery_wakes_active_driver(
         await asyncio.sleep(0)
         await asyncio.sleep(0)
         one, two, *_ = invocation.result.state.suspensions
-        with pytest.raises(InvocationControlError, match="Invalid response"):
-            invocation.respond({one: 10, two: "invalid"})
+        with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
+            invocation.respond({one: 10, "unknown": 20})
         assert len(invocation.result.state.suspensions) == len(inputs)
         assert not observations and not values
         with pytest.raises(asyncio.CancelledError) as raised:
@@ -1043,12 +1023,18 @@ async def test_mapper_does_not_keep_business_objects_alive() -> None:
     consuming = asyncio.Event()
     release = asyncio.Event()
 
-    def produce() -> DTO:
-        value = DTO(items=[1, 2, 3])
+    from dataclasses import dataclass
+
+    @dataclass
+    class Payload:
+        items: list[int]
+
+    def produce() -> Payload:
+        value = Payload(items=[1, 2, 3])
         raw.append(weakref.ref(value))
         return value
 
-    def consume(value: DTO) -> int:
+    def consume(value: Payload) -> int:
         return len(value.items)
 
     async def hold(value: int) -> int:

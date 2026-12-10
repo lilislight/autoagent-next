@@ -11,10 +11,9 @@ from typing import Any
 from .._event_recording import CallTrace
 from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
-from ..errors import ContractError, ErrorInfo, UnitTimeoutError
+from ..errors import ContractError, ErrorInfo, UnitTimeoutError, error_code
 from ..scheduler.models import OccurrenceKey
 from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
-from ..values import freeze, materialize
 from ..workflow import StreamContext
 from .hooks import call_hook
 
@@ -34,7 +33,7 @@ class ExecutionFailure(Exception):
         self.phase = phase
         self.cause_type = type(cause)
         self.error_type = type(cause).__name__
-        self.error_code = getattr(cause, "code", None)
+        self.error_code = error_code(cause)
         self.unit_index = unit_index
         self.edge_id = edge_id
 
@@ -89,11 +88,11 @@ async def execute_segment(
 ) -> Any:
     if continuation is None:
         handler = node.entry
-        args = () if input_value is UNSET else (materialize(input_value),)
+        args = () if input_value is UNSET else (input_value,)
     else:
         name, output, response = continuation
         handler = node.continuations[name]
-        args = materialize(output), materialize(response)
+        args = output, response
         del output, response
 
     if call is not None:
@@ -153,13 +152,7 @@ async def execute_segment(
             "operator_contract",
             ContractError("A streaming operator must finish with a streaming handler."),
         )
-    try:
-        contract = node.unit_output_contract
-        if handler.stream_kind is not None:
-            return contract.capture_hook_value(result)
-        return contract.capture(result)
-    except ContractError as exc:
-        raise ExecutionFailure("output_contract", exc) from exc
+    return result
 
 
 def _accept_suspension(
@@ -173,11 +166,9 @@ def _accept_suspension(
             target = next(iter(node.continuations))
         if not isinstance(target, str) or target not in node.continuations:
             raise ContractError("Suspension requires a declared continuation target.")
-        request = freeze(result._request)
-        output = node.continuations[target].inputs[0].capture(result._output)
     except ContractError as exc:
         raise ExecutionFailure("suspension_contract", exc) from exc
-    return SegmentSuspension(target, request, output, remaining)
+    return SegmentSuspension(target, result._request, result._output, remaining)
 
 
 def _check_deadline(deadline: float | None) -> None:
@@ -262,17 +253,12 @@ async def _reduce(
 ) -> Any:
     reducer = node.definition.stream.reducer
     ctx = StreamContext(context, None if input_value is UNSET else input_value)
-    capture_chunk = node.contract.chunk.capture
 
     def add(state: Any, chunk: Any) -> Any:
         _check_deadline(deadline)
-        try:
-            captured = capture_chunk(chunk)
-        except ContractError as exc:
-            raise ExecutionFailure("chunk_contract", exc) from exc
         if on_chunk is not None:
-            on_chunk(captured)
-        return _reducer_call(reducer.add, ctx, state, captured)
+            on_chunk(chunk)
+        return _reducer_call(reducer.add, ctx, state, chunk)
 
     add_chunk = add
     if call is not None:

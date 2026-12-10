@@ -21,16 +21,6 @@ wheels = [
 name = "autoagent-core"
 version = "0.1.0"
 source = { editable = "packages/autoagent-core" }
-dependencies = [
-    { name = "pydantic" },
-    { name = "typing-extensions" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "pydantic", specifier = ">=2.11,<3" },
-    { name = "typing-extensions", specifier = ">=4.12" },
-]
 
 [[package]]
 name = "autoagent-workspace"
@@ -39,6 +29,7 @@ source = { virtual = "." }
 
 [package.dev-dependencies]
 dev = [
+    { name = "pydantic" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
@@ -48,6 +39,7 @@ dev = [
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pytest", specifier = ">=8" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
     { name = "ruff", specifier = ">=0.9" },

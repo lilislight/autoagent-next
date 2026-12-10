@@ -1,7 +1,7 @@
 """Core package for AutoAgent."""
 
 from .compiler import WorkflowCompiler, WorkflowIR
-from .contract import OperatorContract, ValueContract
+from .contract import OperatorContract
 from .errors import (
     AutoAgentError,
     ContractError,
@@ -40,12 +40,12 @@ from .user_events import (
     UserEvents,
     UserEventSpec,
 )
-from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
     AggregationContext,
     Condition,
     ConditionContext,
+    ContextPatch,
     Edge,
     FailurePolicy,
     InputMapping,
@@ -71,6 +71,7 @@ __all__ = [
     "AutoAgentError",
     "Condition",
     "ConditionContext",
+    "ContextPatch",
     "ContractError",
     "Edge",
     "ErrorInfo",
@@ -84,7 +85,6 @@ __all__ = [
     "InvocationResult",
     "InvocationState",
     "InvocationStatus",
-    "JsonValue",
     "LoggingEventSink",
     "LoopControlError",
     "Map",
@@ -114,7 +114,6 @@ __all__ = [
     "UserEventPhase",
     "UserEventSpec",
     "UserEvents",
-    "ValueContract",
     "Workflow",
     "WorkflowCompileError",
     "WorkflowCompiler",
@@ -122,6 +121,4 @@ __all__ = [
     "WorkflowNoOutput",
     "WorkflowStalled",
     "__version__",
-    "deserialize_value",
-    "serialize_value",
 ]

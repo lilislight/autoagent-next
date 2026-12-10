@@ -1,0 +1,937 @@
+{
+  "label": "baseline-4.3.2-fixed",
+  "environment": {
+    "revision": "54b8926d46f098b1e8e85a9903ae4fb9f1b49a3a",
+    "source_tree": "f61026a222089d8d89b0dac146d1030d67a2bf65",
+    "source_path": "/home/chengqian/projects/autoagent/autoagent-next-phase4.3.2/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "script_sha256": "b8b0762365b02bf2227d44ec49483c76f4889030b769d4957066e6ab88d5f473",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "packages/autoagent-core/benchmarks/phase4.3.3-native-data-model/run_phase433_bench.py",
+      "--label",
+      "baseline-4.3.2-fixed",
+      "--revision",
+      "54b8926d46f098b1e8e85a9903ae4fb9f1b49a3a",
+      "--source-tree",
+      "f61026a222089d8d89b0dac146d1030d67a2bf65",
+      "--warmups",
+      "1",
+      "--repeats",
+      "5",
+      "--output",
+      "packages/autoagent-core/benchmarks/phase4.3.3-native-data-model/baseline-4.3.2-54b8926.json"
+    ]
+  },
+  "parameters": {
+    "warmups": 1,
+    "repeats": 5,
+    "repeated_refs_dag_shape": {
+      "depth": 10,
+      "fanout": 4,
+      "logical_paths": 1048576,
+      "steps": 200
+    },
+    "context_large_value_write_shape": {
+      "steps": 10,
+      "groups": 50,
+      "items_per_group": 100
+    }
+  },
+  "results": {
+    "scalar_chain_2k/off": {
+      "work_units": 2000,
+      "unit_label": "nodes",
+      "samples_ns": [
+        70176499,
+        70475157,
+        69491326,
+        69192079,
+        69017759
+      ],
+      "median_ns": 69491326,
+      "median_ms": 69.491,
+      "throughput_per_s": 28780.6,
+      "tracemalloc": {
+        "peak_bytes": 122589,
+        "retained_with_result_bytes": 1529,
+        "after_drop_bytes": 704
+      },
+      "rss": {
+        "before_bytes": 199897088,
+        "after_bytes": 200159232,
+        "max_rss_bytes": 200130560
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "scalar_chain_2k/standard": {
+      "work_units": 2000,
+      "unit_label": "nodes",
+      "samples_ns": [
+        118702215,
+        117624022,
+        117601077,
+        119797196,
+        121361307
+      ],
+      "median_ns": 118702215,
+      "median_ms": 118.702,
+      "throughput_per_s": 16848.9,
+      "tracemalloc": {
+        "peak_bytes": 124541,
+        "retained_with_result_bytes": 2137,
+        "after_drop_bytes": 704
+      },
+      "rss": {
+        "before_bytes": 200167424,
+        "after_bytes": 200167424,
+        "max_rss_bytes": 200130560
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2000,
+        "OperatorCallStarted": 2000,
+        "OperatorCallCompleted": 2000,
+        "NodeCompleted": 2000,
+        "RoutingResolved": 1999,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "structured_chain_2k/off": {
+      "work_units": 2000,
+      "unit_label": "nodes",
+      "samples_ns": [
+        204043213,
+        203302912,
+        203508177,
+        206356874,
+        206213812
+      ],
+      "median_ns": 204043213,
+      "median_ms": 204.043,
+      "throughput_per_s": 9801.8,
+      "tracemalloc": {
+        "peak_bytes": 245301,
+        "retained_with_result_bytes": 2457,
+        "after_drop_bytes": 760
+      },
+      "rss": {
+        "before_bytes": 200822784,
+        "after_bytes": 200822784,
+        "max_rss_bytes": 200916992
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "structured_chain_2k/standard": {
+      "work_units": 2000,
+      "unit_label": "nodes",
+      "samples_ns": [
+        273791827,
+        277414092,
+        272936483,
+        271823136,
+        271472290
+      ],
+      "median_ns": 272936483,
+      "median_ms": 272.936,
+      "throughput_per_s": 7327.7,
+      "tracemalloc": {
+        "peak_bytes": 247405,
+        "retained_with_result_bytes": 3201,
+        "after_drop_bytes": 760
+      },
+      "rss": {
+        "before_bytes": 200822784,
+        "after_bytes": 200822784,
+        "max_rss_bytes": 200916992
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2000,
+        "OperatorCallStarted": 2000,
+        "OperatorCallCompleted": 2000,
+        "NodeCompleted": 2000,
+        "RoutingResolved": 1999,
+        "InputMapped": 1999,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "structured_chain_2k/full": {
+      "work_units": 2000,
+      "unit_label": "nodes",
+      "samples_ns": [
+        274112234,
+        276787302,
+        271463503,
+        272094144,
+        271507860
+      ],
+      "median_ns": 272094144,
+      "median_ms": 272.094,
+      "throughput_per_s": 7350.4,
+      "tracemalloc": {
+        "peak_bytes": 247341,
+        "retained_with_result_bytes": 3137,
+        "after_drop_bytes": 760
+      },
+      "rss": {
+        "before_bytes": 200826880,
+        "after_bytes": 200826880,
+        "max_rss_bytes": 200916992
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2000,
+        "OperatorCallStarted": 2000,
+        "OperatorCallCompleted": 2000,
+        "NodeCompleted": 2000,
+        "RoutingResolved": 1999,
+        "InputMapped": 1999,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "map_1k/off": {
+      "work_units": 1000,
+      "unit_label": "units",
+      "samples_ns": [
+        48102925,
+        46526335,
+        46664578,
+        46314396,
+        50383712
+      ],
+      "median_ns": 46664578,
+      "median_ms": 46.665,
+      "throughput_per_s": 21429.5,
+      "tracemalloc": {
+        "peak_bytes": 1774441,
+        "retained_with_result_bytes": 1901,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 200675328,
+        "after_bytes": 201682944,
+        "max_rss_bytes": 201908224
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "map_10k/off": {
+      "work_units": 10000,
+      "unit_label": "units",
+      "samples_ns": [
+        635170322,
+        470845949,
+        627581302,
+        647122791,
+        477880858
+      ],
+      "median_ns": 627581302,
+      "median_ms": 627.581,
+      "throughput_per_s": 15934.2,
+      "tracemalloc": {
+        "peak_bytes": 17227429,
+        "retained_with_result_bytes": 1901,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 206827520,
+        "after_bytes": 221868032,
+        "max_rss_bytes": 236380160
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "map_10k/standard": {
+      "work_units": 10000,
+      "unit_label": "units",
+      "samples_ns": [
+        732346780,
+        565028530,
+        724636808,
+        744873157,
+        568500035
+      ],
+      "median_ns": 724636808,
+      "median_ms": 724.637,
+      "throughput_per_s": 13800.0,
+      "tracemalloc": {
+        "peak_bytes": 17231157,
+        "retained_with_result_bytes": 2501,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 224456704,
+        "after_bytes": 229187584,
+        "max_rss_bytes": 236478464
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 10000,
+        "OperatorCallCompleted": 10000,
+        "Aggregated": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "map_10k/full": {
+      "work_units": 10000,
+      "unit_label": "units",
+      "samples_ns": [
+        745026170,
+        566632071,
+        732661405,
+        741560067,
+        566188861
+      ],
+      "median_ns": 732661405,
+      "median_ms": 732.661,
+      "throughput_per_s": 13648.9,
+      "tracemalloc": {
+        "peak_bytes": 17231157,
+        "retained_with_result_bytes": 2501,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 229720064,
+        "after_bytes": 231141376,
+        "max_rss_bytes": 237228032
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 10000,
+        "OperatorCallCompleted": 10000,
+        "Aggregated": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "map_100k/off": {
+      "work_units": 100000,
+      "unit_label": "units",
+      "samples_ns": [
+        5814796799,
+        5485566886,
+        5682248508,
+        5754785368,
+        5823878660
+      ],
+      "median_ns": 5754785368,
+      "median_ms": 5754.785,
+      "throughput_per_s": 17376.8,
+      "tracemalloc": {
+        "peak_bytes": 172023485,
+        "retained_with_result_bytes": 1909,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 235282432,
+        "after_bytes": 383225856,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "stream_dict_100k/off": {
+      "work_units": 100000,
+      "unit_label": "chunks",
+      "samples_ns": [
+        613674625,
+        614942117,
+        618966396,
+        625552917,
+        615158867
+      ],
+      "median_ns": 615158867,
+      "median_ms": 615.159,
+      "throughput_per_s": 162559.6,
+      "tracemalloc": {
+        "peak_bytes": 129989,
+        "retained_with_result_bytes": 1585,
+        "after_drop_bytes": 552
+      },
+      "rss": {
+        "before_bytes": 381210624,
+        "after_bytes": 381210624,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "stream_model_100k/off": {
+      "work_units": 100000,
+      "unit_label": "chunks",
+      "samples_ns": [
+        2023669961,
+        2012085452,
+        2063500079,
+        2016275832,
+        2028127582
+      ],
+      "median_ns": 2023669961,
+      "median_ms": 2023.67,
+      "throughput_per_s": 49415.2,
+      "tracemalloc": {
+        "peak_bytes": 140045,
+        "retained_with_result_bytes": 1873,
+        "after_drop_bytes": 552
+      },
+      "rss": {
+        "before_bytes": 381210624,
+        "after_bytes": 307716096,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "stream_model_100k/standard": {
+      "work_units": 100000,
+      "unit_label": "chunks",
+      "samples_ns": [
+        2058580372,
+        2070269146,
+        2070072995,
+        2054422042,
+        2065464631
+      ],
+      "median_ns": 2065464631,
+      "median_ms": 2065.465,
+      "throughput_per_s": 48415.3,
+      "tracemalloc": {
+        "peak_bytes": 142165,
+        "retained_with_result_bytes": 2345,
+        "after_drop_bytes": 552
+      },
+      "rss": {
+        "before_bytes": 307716096,
+        "after_bytes": 307716096,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 1,
+        "OperatorCallCompleted": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "nested_dto_10k/off": {
+      "work_units": 10000,
+      "unit_label": "calls",
+      "samples_ns": [
+        1698507535,
+        1904215372,
+        1687517559,
+        1841181409,
+        1857507397
+      ],
+      "median_ns": 1841181409,
+      "median_ms": 1841.181,
+      "throughput_per_s": 5431.3,
+      "tracemalloc": {
+        "peak_bytes": 52755953,
+        "retained_with_result_bytes": 1649,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 310800384,
+        "after_bytes": 310800384,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "nested_dto_10k/standard": {
+      "work_units": 10000,
+      "unit_label": "calls",
+      "samples_ns": [
+        1801554599,
+        1986397022,
+        1781220986,
+        1971006949,
+        1994274918
+      ],
+      "median_ns": 1971006949,
+      "median_ms": 1971.007,
+      "throughput_per_s": 5073.5,
+      "tracemalloc": {
+        "peak_bytes": 52759417,
+        "retained_with_result_bytes": 2185,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 312868864,
+        "after_bytes": 313901056,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 10000,
+        "OperatorCallCompleted": 10000,
+        "Aggregated": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "nested_dto_10k/full": {
+      "work_units": 10000,
+      "unit_label": "calls",
+      "samples_ns": [
+        1814850514,
+        1986798798,
+        1780911946,
+        1973612914,
+        1964133877
+      ],
+      "median_ns": 1964133877,
+      "median_ms": 1964.134,
+      "throughput_per_s": 5091.3,
+      "tracemalloc": {
+        "peak_bytes": 52759417,
+        "retained_with_result_bytes": 2185,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 315965440,
+        "after_bytes": 316997632,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 10000,
+        "OperatorCallCompleted": 10000,
+        "Aggregated": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "large_container/off": {
+      "work_units": 5000,
+      "unit_label": "records",
+      "samples_ns": [
+        369630192,
+        370624463,
+        373483908,
+        369644017,
+        375723420
+      ],
+      "median_ns": 370624463,
+      "median_ms": 370.624,
+      "throughput_per_s": 13490.7,
+      "tracemalloc": {
+        "peak_bytes": 11361365,
+        "retained_with_result_bytes": 1713,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 314933248,
+        "after_bytes": 314933248,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "large_container/full": {
+      "work_units": 5000,
+      "unit_label": "records",
+      "samples_ns": [
+        378061763,
+        367011092,
+        369442969,
+        372098001,
+        372764475
+      ],
+      "median_ns": 372098001,
+      "median_ms": 372.098,
+      "throughput_per_s": 13437.3,
+      "tracemalloc": {
+        "peak_bytes": 11363293,
+        "retained_with_result_bytes": 2185,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 314933248,
+        "after_bytes": 314933248,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 3,
+        "OperatorCallStarted": 3,
+        "OperatorCallCompleted": 3,
+        "NodeCompleted": 3,
+        "RoutingResolved": 2,
+        "InputMapped": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "parallel_shared_32/off": {
+      "work_units": 32,
+      "unit_label": "branches",
+      "samples_ns": [
+        22874653,
+        22719959,
+        21910792,
+        22647266,
+        22225828
+      ],
+      "median_ns": 22647266,
+      "median_ms": 22.647,
+      "throughput_per_s": 1413.0,
+      "tracemalloc": {
+        "peak_bytes": 2294229,
+        "retained_with_result_bytes": 1677,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 314937344,
+        "after_bytes": 314937344,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "context_small_patch/off": {
+      "work_units": 500,
+      "unit_label": "patches",
+      "samples_ns": [
+        32945597,
+        32441729,
+        32811473,
+        33606389,
+        33440337
+      ],
+      "median_ns": 32945597,
+      "median_ms": 32.946,
+      "throughput_per_s": 15176.5,
+      "tracemalloc": {
+        "peak_bytes": 2507185,
+        "retained_with_result_bytes": 1653,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 314937344,
+        "after_bytes": 314937344,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "context_small_patch/full": {
+      "work_units": 500,
+      "unit_label": "patches",
+      "samples_ns": [
+        48576757,
+        48276903,
+        48137548,
+        48353088,
+        50060106
+      ],
+      "median_ns": 48353088,
+      "median_ms": 48.353,
+      "throughput_per_s": 10340.6,
+      "tracemalloc": {
+        "peak_bytes": 2507465,
+        "retained_with_result_bytes": 2317,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 314937344,
+        "after_bytes": 314937344,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 501,
+        "OperatorCallStarted": 501,
+        "OperatorCallCompleted": 501,
+        "OutputBound": 500,
+        "NodeCompleted": 501,
+        "RoutingResolved": 500,
+        "InputMapped": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "context_large_list_update/off": {
+      "work_units": 200,
+      "unit_label": "updates",
+      "samples_ns": [
+        66037042,
+        53305498,
+        38167407,
+        38775583,
+        38868246
+      ],
+      "median_ns": 38868246,
+      "median_ms": 38.868,
+      "throughput_per_s": 5145.6,
+      "tracemalloc": {
+        "peak_bytes": 83765,
+        "retained_with_result_bytes": 1621,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 314937344,
+        "after_bytes": 314937344,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "context_large_value_write/off": {
+      "work_units": 10,
+      "unit_label": "writes",
+      "samples_ns": [
+        1006185493,
+        1030518650,
+        830657815,
+        984475381,
+        991229143
+      ],
+      "median_ns": 991229143,
+      "median_ms": 991.229,
+      "throughput_per_s": 10.1,
+      "tracemalloc": {
+        "peak_bytes": 11362109,
+        "retained_with_result_bytes": 1713,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 314941440,
+        "after_bytes": 314941440,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "context_large_value_write/full": {
+      "work_units": 10,
+      "unit_label": "writes",
+      "samples_ns": [
+        1028058877,
+        998557772,
+        837733660,
+        1001536007,
+        1004058465
+      ],
+      "median_ns": 1001536007,
+      "median_ms": 1001.536,
+      "throughput_per_s": 10.0,
+      "tracemalloc": {
+        "peak_bytes": 11363933,
+        "retained_with_result_bytes": 2185,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 314941440,
+        "after_bytes": 314941440,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 11,
+        "OperatorCallStarted": 11,
+        "OperatorCallCompleted": 11,
+        "OutputBound": 10,
+        "NodeCompleted": 11,
+        "RoutingResolved": 10,
+        "InputMapped": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "repeated_references_dag/off": {
+      "work_units": 200,
+      "unit_label": "steps",
+      "samples_ns": [
+        15124733,
+        15114416,
+        14898636,
+        15115228,
+        14958907
+      ],
+      "median_ns": 15114416,
+      "median_ms": 15.114,
+      "throughput_per_s": 13232.4,
+      "tracemalloc": {
+        "peak_bytes": 210909,
+        "retained_with_result_bytes": 1305,
+        "after_drop_bytes": 656
+      },
+      "rss": {
+        "before_bytes": 314945536,
+        "after_bytes": 314945536,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "retry_suspend_respond/off": {
+      "work_units": 500,
+      "unit_label": "units",
+      "samples_ns": [
+        9672077,
+        9883184,
+        9640544,
+        9942638,
+        9938744
+      ],
+      "median_ns": 9883184,
+      "median_ms": 9.883,
+      "throughput_per_s": 50591.0,
+      "tracemalloc": {
+        "peak_bytes": 454393,
+        "retained_with_result_bytes": 20097,
+        "after_drop_bytes": 19104
+      },
+      "rss": {
+        "before_bytes": 315076608,
+        "after_bytes": 315076608,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {}
+    },
+    "retry_suspend_respond/standard": {
+      "work_units": 500,
+      "unit_label": "units",
+      "samples_ns": [
+        25773513,
+        24546860,
+        24888223,
+        24404304,
+        27838994
+      ],
+      "median_ns": 24888223,
+      "median_ms": 24.888,
+      "throughput_per_s": 20089.8,
+      "tracemalloc": {
+        "peak_bytes": 526525,
+        "retained_with_result_bytes": 20945,
+        "after_drop_bytes": 19160
+      },
+      "rss": {
+        "before_bytes": 315076608,
+        "after_bytes": 315076608,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2,
+        "OperatorCallStarted": 1501,
+        "OperatorCallFailed": 500,
+        "OperatorCallSuspended": 500,
+        "InvocationSuspended": 1,
+        "SuspensionResponded": 1,
+        "InvocationResumed": 1,
+        "OperatorCallCompleted": 501,
+        "OutputBound": 1,
+        "NodeCompleted": 2,
+        "RoutingResolved": 1,
+        "InputMapped": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {}
+    },
+    "user_event_mapper_map/user+off": {
+      "work_units": 10000,
+      "unit_label": "events",
+      "samples_ns": [
+        781158705,
+        620617834,
+        772120002,
+        803937381,
+        599850673
+      ],
+      "median_ns": 772120002,
+      "median_ms": 772.12,
+      "throughput_per_s": 12951.4,
+      "tracemalloc": {
+        "peak_bytes": 17344429,
+        "retained_with_result_bytes": 2437,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 315076608,
+        "after_bytes": 315076608,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {},
+      "user_events": {
+        "call_output": 10000
+      }
+    },
+    "user_event_mapper_map/user+standard": {
+      "work_units": 10000,
+      "unit_label": "events",
+      "samples_ns": [
+        862491163,
+        695202919,
+        871879453,
+        863171691,
+        697183078
+      ],
+      "median_ns": 862491163,
+      "median_ms": 862.491,
+      "throughput_per_s": 11594.3,
+      "tracemalloc": {
+        "peak_bytes": 17347629,
+        "retained_with_result_bytes": 2709,
+        "after_drop_bytes": 712
+      },
+      "rss": {
+        "before_bytes": 315076608,
+        "after_bytes": 315076608,
+        "max_rss_bytes": 646012928
+      },
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 10000,
+        "OperatorCallCompleted": 10000,
+        "Aggregated": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "call_output": 10000
+      }
+    }
+  }
+}

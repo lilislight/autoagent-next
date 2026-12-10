@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from ..errors import ErrorInfo
-from ..values import JsonValue, materialize
 
 InvocationStatus = Literal[
     "created",
@@ -30,11 +29,7 @@ class SuspensionInfo:
     """An unresolved request and the ID used to respond to it."""
 
     id: SuspensionID
-    _request: Any = field(repr=False)
-
-    @property
-    def request(self) -> JsonValue:
-        return materialize(self._request)
+    request: Any = field(repr=False)
 
 
 class ObservationChanges:
@@ -71,7 +66,7 @@ class ObservationChanges:
 
 @dataclass(slots=True)
 class Observation:
-    """Share committed snapshots with observers without holding execution state."""
+    """Share live observation state with observers without holding execution state."""
 
     exit_ids: tuple[str, ...]
     status: InvocationStatus = "created"
@@ -121,7 +116,7 @@ class _ExitOutputs(Mapping[str, Any]):
         self._data = data
 
     def __getitem__(self, key: str) -> Any:
-        return materialize(self._data.outputs[key])
+        return self._data.outputs[key]
 
     def __iter__(self) -> Iterator[str]:
         return (key for key in self._data.exit_ids if key in self._data.outputs)
@@ -132,7 +127,7 @@ class _ExitOutputs(Mapping[str, Any]):
 
 @dataclass(frozen=True, slots=True)
 class InvocationResult:
-    """Observable invocation products, backed by owned business snapshots."""
+    """Observable invocation products backed by native business values and boundary snapshots."""
 
     invocation_id: str
     state: InvocationState

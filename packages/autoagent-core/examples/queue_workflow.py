@@ -4,6 +4,7 @@ import asyncio
 
 from autoagent.core import (
     ConditionContext,
+    ContextPatch,
     Edge,
     InputMappingContext,
     Invocation,
@@ -28,9 +29,11 @@ async def main() -> None:
     def deliver(output: None, message: int | None) -> int | None:
         return message
 
-    def accumulate(ctx: OutputBindingContext) -> None:
-        if ctx.output is not None:
-            ctx.context["total"] += ctx.output
+    def accumulate(ctx: OutputBindingContext) -> ContextPatch | None:
+        if ctx.output is None:
+            return None
+
+        return ContextPatch(set={"total": ctx.context["total"] + ctx.output})
 
     def want_more(ctx: ConditionContext) -> bool:
         return ctx.output is not None

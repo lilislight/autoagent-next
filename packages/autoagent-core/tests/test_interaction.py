@@ -152,7 +152,6 @@ async def test_stopped_responses_are_atomic_partial_and_owned() -> None:
             {},
             [(first, [10])],
             {first: [10], "absent": [20]},
-            {first: [10], second: "bad type"},
             Duplicate({first: [10]}),
         ):
             with pytest.raises(InvocationControlError):
@@ -172,7 +171,6 @@ async def test_stopped_responses_are_atomic_partial_and_owned() -> None:
 
         external = [30]
         assert invocation.respond({third: external, second: [20]}) is None
-        external.append(999)
         with pytest.raises(InvocationControlError, match="Unknown suspension ID"):
             await invocation.resume({third: None})
         updated = await anext(watch)

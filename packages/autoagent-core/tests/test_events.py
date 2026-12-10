@@ -12,6 +12,7 @@ import pytest
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     Edge,
     EventSink,
     InputMappingContext,
@@ -233,10 +234,12 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
     sink = Sink(level)
     before = time_ns() // 1_000
 
-    def bind(ctx: OutputBindingContext) -> None:
-        ctx.context["nested"]["value"] = ctx.output
-        del ctx.context["remove"]
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
         assert ctx.context["read"][0] == 9
+        return ContextPatch(
+            set={"nested": {"value": ctx.output}},
+            delete=("remove",),
+        )
 
     def decide(ctx: ConditionContext) -> bool:
         assert sink.events[-1].event_type == "NodeCompleted"
@@ -259,7 +262,9 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
     with pytest.raises(InvocationControlError):
         await invocation.pause()
     assert [event.event_type for event in sink.events] == ["InvocationCreated"]
-    context["nested"]["value"] = 99
+    # Top-level caller dict edits after creation do not affect live Context or InvocationCreated.
+    context["remove"] = 99
+    context["late"] = True
     result = await invocation.run()
     assert result.outputs == {"end": None}
     assert all(event.invocation_id == invocation.id for event in sink.events)
@@ -312,8 +317,8 @@ async def test_event_levels_and_committed_data(level: RuntimeEventLevel) -> None
         assert sink.of("NodeCompleted")[-1].data is None
         assert sink.of("OperatorCallCompleted")[-1].data is None
         assert sink.events[-1].data == {"end": None}
-        with pytest.raises(TypeError):
-            binding.data["set"]["nested"]["value"] = 8
+        assert isinstance(binding.data, dict)
+        assert isinstance(binding.data["set"]["nested"], dict)
 
 
 async def test_shared_sink_captures_level_and_has_invocation_local_sequence() -> None:
@@ -409,28 +414,31 @@ async def test_routing_tracks_only_actual_evaluations_and_commits(policy: str) -
 
 
 @pytest.mark.parametrize(
-    "hooks", ["mapping", "input_contract", "aggregation", "output_contract", "binding"]
+    "hooks", ["mapping", "input_contract", "aggregation", "binding"]
 )
 async def test_hook_and_contract_failure_have_distinct_facts(hooks: str) -> None:
     sink = Sink("full")
 
-    def mapping(ctx: InputMappingContext) -> int:
+    def mapping(ctx: InputMappingContext):
         if hooks == "mapping":
             raise ValueError("mapping failed")
-        return "wrong"
+        return "not-a-list"
 
     def aggregate(ctx: AggregationContext) -> int:
-        if hooks == "aggregation":
-            raise ValueError("aggregation failed")
-        return "wrong"
+        raise ValueError("aggregation failed")
 
-    def binding(ctx: OutputBindingContext) -> None:
-        ctx.context["forbidden"] = ctx.output
+    def binding(ctx: OutputBindingContext) -> ContextPatch:
         raise ValueError("binding failed")
 
-    if hooks in ("mapping", "input_contract"):
+    if hooks == "mapping":
         options, input_value, kind = {"input_mapping": mapping}, 1, "InputMapped"
-    elif hooks in ("aggregation", "output_contract"):
+    elif hooks == "input_contract":
+        options, input_value, kind = (
+            {"input_mapping": mapping, "map": Map(1)},
+            1,
+            "InputMapped",
+        )
+    elif hooks == "aggregation":
         options, input_value, kind = {"map": Map(1, aggregate)}, [], "Aggregated"
     else:
         options, input_value, kind = {"output_binding": binding}, 1, "OutputBound"
@@ -1355,37 +1363,76 @@ async def test_running_response_is_delivered_at_acceptance_without_resumed_event
     assert terminal.timing.event_overhead_ns <= terminal.timing.elapsed_ns
 
 
-async def test_event_diagnostics_do_not_keep_untrusted_error_codes() -> None:
+@pytest.mark.parametrize(
+    ("raw_code", "expected_code"),
+    [
+        ("E_CUSTOM", "E_CUSTOM"),
+        (None, None),
+        (500, None),
+        ("cyclic_list", None),
+    ],
+)
+async def test_error_info_code_is_consistent_across_result_and_events(
+    raw_code: object, expected_code: str | None
+) -> None:
+    from autoagent.core import _event_recording
+
+    assert not hasattr(_event_recording, "event_error")
+
     class Failure(ValueError):
         def __init__(self) -> None:
             super().__init__("failure")
-            self.code = [self]
+            if raw_code == "cyclic_list":
+                self.code = [self]
+            elif raw_code is not None:
+                self.code = raw_code
 
     def fail() -> int:
         raise Failure()
 
-    sink = Sink("full")
-    result = await Invocation(single(Operator("fail", fail)), event_sink=sink).run()
-    assert result.errors[0].code is not None
-    assert sink.of("OperatorCallFailed")[0].payload["error"].code is None
-    assert sink.of("NodeFailed")[0].payload["error"].code is None
-    assert sink.of("InvocationFailed")[0].payload["errors"][0].code is None
+    user_errors = []
+
+    def map_error(ctx: UserEventContext) -> UserEventSpec:
+        user_errors.append(ctx.value)
+        return UserEventSpec("err", ctx.value.code)
+
+    class CombinedSink(Sink):
+        user_event_enabled = True
+
+        def append_user_event(self, event: UserEvent) -> None:
+            pass
+
+    sink = CombinedSink("full")
+    result = await Invocation(
+        single(Operator("fail", fail), user_events=UserEvents(error=map_error)),
+        event_sink=sink,
+    ).run()
+    from dataclasses import replace
+
+    err = result.errors[0]
+    assert err.code == expected_code
+    assert sink.of("OperatorCallFailed")[0].payload["error"] == replace(
+        err, unit_index=0
+    )
+    assert sink.of("NodeFailed")[0].payload["error"] is err
+    assert sink.of("InvocationFailed")[0].payload["errors"][0] is err
+    assert user_errors == [err] and user_errors[0] is err
 
 
 async def test_custom_aggregation_publishes_its_owned_result_before_node_completion() -> (
     None
 ):
-    def aggregate(ctx: AggregationContext) -> dict[str, int]:
-        result["total"] = sum(ctx.outputs)
-        return result
+    produced: dict[str, int] = {}
 
-    result = {}
+    def aggregate(ctx: AggregationContext) -> dict[str, int]:
+        produced["total"] = sum(ctx.outputs)
+        return produced
+
     sink = Sink("full")
     graph = single(Operator("identity", identity), map=Map(2, aggregate))
     settled = await Invocation(graph, input=[1, 2], event_sink=sink).run()
-    result["total"] = 9
     [event] = sink.of("Aggregated")
     [completed] = sink.of("NodeCompleted")
     assert event.sequence < completed.sequence
-    assert event.data == completed.data == {"total": 3}
+    assert event.data is completed.data is settled.outputs["exit"] is produced
     assert settled.outputs == {"exit": {"total": 3}}

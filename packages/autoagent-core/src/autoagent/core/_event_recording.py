@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from time import monotonic_ns, time_ns
 from types import MappingProxyType
 from typing import Any
@@ -29,23 +29,8 @@ from .scheduler.models import (
     OccurrenceKey,
     SchedulerDelta,
 )
-from .values import _OwnedMap
 
 _logger = logging.getLogger("autoagent.core.events.sink")
-
-
-def event_data(values: dict[str, Any]) -> _OwnedMap:
-    """Own a small envelope of already captured business values."""
-    return _OwnedMap(values, typed=True)
-
-
-def event_error(error: ErrorInfo) -> ErrorInfo:
-    """A user exception's optional code may be an arbitrary object."""
-    return (
-        error
-        if error.code is None or type(error.code) is str
-        else replace(error, code=None)
-    )
 
 
 def exception_message(error: BaseException) -> str:
@@ -290,7 +275,7 @@ class NodeTrace:
             started = monotonic_ns()
         self.emit(
             kind,
-            {"error": event_error(error)} if error is not None else None,
+            {"error": error} if error is not None else None,
             timing=RuntimeEventTiming(execution_ns=execution_ns),
             data=data,
             started=started,
@@ -352,9 +337,7 @@ class CallTrace:
         data = _NO_DATA
         if self.node.full:
             if continuation is not None:
-                data = event_data(
-                    {"output": continuation[1], "response": continuation[2]}
-                )
+                data = {"output": continuation[1], "response": continuation[2]}
             elif input_value is not UNSET:
                 data = input_value
         queue_ns = None
@@ -403,7 +386,7 @@ class CallTrace:
             if self.chunks is not None:
                 payload["chunk_count"] = self.chunks
             if error is not None:
-                payload.update(error=event_error(error), will_retry=will_retry)
+                payload.update(error=error, will_retry=will_retry)
             if reason is not None:
                 payload["reason"] = reason
             if suspended is not None:
@@ -457,7 +440,7 @@ class RoutingTrace:
                 "node_id": self.key[0],
                 "scope": self.key[1],
                 "edge_id": edge_id,
-                "error": event_error(error),
+                "error": error,
             },
             timing=timing,
         )
