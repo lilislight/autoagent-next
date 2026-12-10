@@ -470,3 +470,19 @@ uv run python packages/autoagent-core/benchmarks/core-simplification/run_simplif
 
 - 原 §11.1 中的第 1 项（`event_error` 清洗）与第 3 项（`README.md` 同步）已由本次 R4 与 R7 全部解决；第 2 项（`OperatorContract` 命名是否保持或未来调整）仍按 §11.1 留待最终 Review 确认。
 - 原 4.3.3 Pydantic `_detach_typed` 隔离缺陷、新旧数据所有权契约变化及预构造输入不计入 `tracemalloc` 峰值等披露继续有效。
+
+### 13.6 Examples 清理与验证
+
+对 `packages/autoagent-core/examples/` 全部 2 个示例进行了逐文件审查与修复（不触及 Core 生产源码）：
+
+- `packages/autoagent-core/examples/queue_workflow.py`：补充导入 `ContextPatch`，将 `accumulate()` 从旧版原地修改 `ctx.context["total"] += ctx.output` 迁移为返回 `ContextPatch(set={"total": ctx.context["total"] + ctx.output})`（`ctx.output is None` 时返回 `None`）；其余逻辑均符合原生数据、语义只读、所有权转移及 Live Context 契约。
+- `packages/autoagent-core/examples/logging_events.py`：经检查无废弃 API、无旧设计用法或多余复制，保持不变。
+
+实际验证结果（基于 `03435bb` + 本次修复）：
+
+| 验证命令 | 结果 |
+| --- | --- |
+| `uv run python packages/autoagent-core/examples/queue_workflow.py` | 退出码 `0`，业务输出 `8`（`assert result.outputs["finish"] == 8` 通过） |
+| `uv run python packages/autoagent-core/examples/logging_events.py` | 退出码 `0`，完整输出 `standard` 级别 RuntimeEvent 与 `result.ready` UserEvent，业务输出 `42` |
+| `uv run ruff check packages/autoagent-core/examples` | `All checks passed!` |
+| `uv run ruff format --check packages/autoagent-core/examples` | `2 files already formatted` |
