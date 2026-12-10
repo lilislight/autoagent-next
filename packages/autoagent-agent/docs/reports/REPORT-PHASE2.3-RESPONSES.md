@@ -1,8 +1,8 @@
 # Phase 2.3 实现与验证报告 — 标准 Responses Adapter（`agent-rebuild`）
 
-> 状态：已完成 `agent-rebuild` 分支 Phase 2.3 标准 `ResponsesAdapter` 实现及真实 `autoagent-core` 集成验证，提交供代码评审与项目负责人验收（本报告不代表最终验收）。
+> 状态：已完成 `agent-rebuild` 分支 Phase 2.3 标准 `ResponsesAdapter` 实现、原生 `output_text.annotations` 回放审查修复及真实 `autoagent-core` 集成验证，提交供代码评审与项目负责人验收（本报告不代表最终验收）。
 >
-> 需求基线：`03e464d`（基于 Phase 2.2 审查修复基线 `b0c2cc6`）
+> 需求基线：`03e464d` → 初轮实现 `dba7ccf` → 本轮审查修复（`output_text` 回放补全标准 `annotations` 字段）
 >
 > 依据文档：仓库根目录 `AGENTS.md`、`packages/autoagent-agent/AGENTS.md`、[DESIGN.md](../DESIGN.md) §5.10、[DECISIONS.md](../DECISIONS.md) AD-003、[PHASE2.3.md](../requirements/PHASE2.3.md)。
 
@@ -17,7 +17,7 @@
 | 文件 | 行数 | 职责与公开契约 |
 | --- | ---: | --- |
 | `src/autoagent/agent/providers/adapters/__init__.py` | 6 | 公开导出 `ChatCompletionsAdapter` 与 `ResponsesAdapter` |
-| `src/autoagent/agent/providers/adapters/responses.py` | 527 | 实现 `ResponsesAdapter(path="responses")` 及 `build_request`、`parse_response`、`parse_stream` 三个标准 `LLMAdapter` 方法 |
+| `src/autoagent/agent/providers/adapters/responses.py` | 549 | 实现 `ResponsesAdapter(path="responses")` 及 `build_request`、`parse_response`、`parse_stream` 三个标准 `LLMAdapter` 方法 |
 
 ### 1.2 实现的标准协议子集与边界
 
@@ -37,6 +37,10 @@
   - `parse_stream` 仅持单次局部状态，映射 `response.output_text.delta`、`response.refusal.delta`、`response.function_call_arguments.delta`、`response.reasoning_summary_text.delta`、`response.reasoning_text.delta` 为对应 `LLMStreamDelta`（`item_key` 对齐 `item_id`，保留 `content_index`/`summary_index`），并在 `response.output_item.done` 产出 `LLMStreamItem`；最终以 `response.completed` / `response.incomplete` 的完整 `response` 对象直接复用 `parse_response` 作为权威结果，补发终态前尚未发出的 `LLMStreamItem` 且不重复发已发项，唯一 `LLMStreamCompleted` 后结束，不要求 `[DONE]`；忽略不影响结果的辅助事件（如 `output_item.added`）。
 - **明确不支持的范围**：音视频内容、非 user 图片、非文本 `LLMToolResult`、Hosted/Custom Tools（如 `web_search_call`）及其他未支持输出 Item 均显式报 `ProviderProtocolError`。
 
+### 1.3 审查修复记录（基于 `dba7ccf`）
+
+- **`output_text` 回放补全 `annotations`**：`_encode_message()` 重新编码原生 Assistant Message 的 `output_text` 块时，此前缺少官方 Responses 协议要求的 `annotations` 字段。现对普通 `output_text` 固定补全 `"annotations": []`；同时在 `_decode_output_item()` 中若服务端返回非空 `annotations` 列表，利用现有 `TextContent.native`（`{"protocol": "openai.responses", "annotations": [...]}`）深拷贝保留并在回放时原样输出，不新增 Annotation Model 或通用回放框架。
+
 ---
 
 ## 2. 验证覆盖与 Core 集成证据（全部为离线 Mock / Fixtures）
@@ -45,7 +49,7 @@
 
 1. **Adapter 单元测试（`packages/autoagent-agent/tests/test_adapter_responses.py`，5 项用例）**：
    - 标准 Request/Response 编解码（默认与自定义 `path`、`instructions`、角色、user `input_image`、平铺 function tool `strict=False`、原样 `text.format` JSON Schema、输入不可变、`provider_options` 覆盖与跳过编码、`stream` 方法决定、Usage 映射与缺省 `model` 回退）。
-   - 有序 Item 与加密 Reasoning 往返（`[reasoning(empty summary + encrypted_content), message(output_text + refusal + id/status/phase), function_call_1, function_call_2]` 解码顺序、`call_id` 与 `id` 分离、未解析原始 JSON 参数及 Turn 2 完整原样回放）。
+   - 有序 Item 与加密 Reasoning 往返（`[reasoning(empty summary + encrypted_content), message(普通 output_text 含 annotations=[] + 带 url_citation annotations 的 output_text + refusal + id/status/phase), function_call_1, function_call_2]` 解码顺序、`call_id` 与 `id` 分离、未解析原始 JSON 参数及 Turn 2 完整原样回放）。
    - Streaming 增量、去重补发与终态权威（覆盖推理/文本/拒答/工具参数增量、`output_item.added` 忽略、`output_item.done` 部分 reasoning 被最终 `response.completed` 完整 `encrypted_content` 与 Usage 覆盖、缺失 `output_item.done` 的 `fc_1` 自动补发一次、不依赖 `[DONE]`、与 `parse_response` 严格一致）。
    - 终态与错误边界（4 种 `incomplete` 原因保留部分输出且不视为 `tool_calls`、`failed`/`cancelled`/`queued`/`in_progress`、不支持输入与 `web_search_call`、流式 `response.incomplete`/`response.failed`/`error` 安全防泄露、畸形 JSON 及无终态 EOF）。
    - 共享 Adapter 与共享 Client 下的并发 `ainvoke` + `astream` 无状态串扰。

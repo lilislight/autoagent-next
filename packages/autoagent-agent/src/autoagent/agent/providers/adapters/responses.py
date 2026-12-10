@@ -134,7 +134,20 @@ def _encode_message(msg: LLMMessage) -> dict[str, JsonValue]:
             ):
                 parts.append({"type": "refusal", "refusal": part.text})
             else:
-                parts.append({"type": "output_text", "text": part.text})
+                annotations: list[JsonValue] = (
+                    copy.deepcopy(part.native["annotations"])
+                    if _is_responses_native(part.native)
+                    and isinstance(part.native, dict)
+                    and isinstance(part.native.get("annotations"), list)
+                    else []
+                )
+                parts.append(
+                    {
+                        "type": "output_text",
+                        "text": part.text,
+                        "annotations": annotations,
+                    }
+                )
         encoded["content"] = parts
         return encoded
 
@@ -233,7 +246,16 @@ def _decode_output_item(raw: Any) -> LLMItem:
                     raise ProviderProtocolError(
                         "Responses output_text entry missing string 'text'"
                     )
-                parts.append(TextContent(text=text))
+                raw_annotations = entry.get("annotations")
+                text_native: dict[str, JsonValue] | None = (
+                    {
+                        "protocol": _PROTOCOL,
+                        "annotations": copy.deepcopy(raw_annotations),
+                    }
+                    if isinstance(raw_annotations, list) and raw_annotations
+                    else None
+                )
+                parts.append(TextContent(text=text, native=text_native))
             elif entry_type == "refusal":
                 refusal = entry.get("refusal")
                 if not isinstance(refusal, str):

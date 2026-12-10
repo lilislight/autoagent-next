@@ -273,7 +273,24 @@ async def test_ordered_items_native_replay_and_encrypted_reasoning_round_trip() 
                             "status": "completed",
                             "phase": "commentary",
                             "content": [
-                                {"type": "output_text", "text": "Calling tools."},
+                                {
+                                    "type": "output_text",
+                                    "text": "Calling tools.",
+                                    "annotations": [],
+                                },
+                                {
+                                    "type": "output_text",
+                                    "text": " See docs.",
+                                    "annotations": [
+                                        {
+                                            "type": "url_citation",
+                                            "url": "https://example.com",
+                                            "title": "Docs",
+                                            "start_index": 5,
+                                            "end_index": 9,
+                                        }
+                                    ],
+                                },
                                 {"type": "refusal", "refusal": "Partial caveat."},
                             ],
                         },
@@ -342,7 +359,21 @@ async def test_ordered_items_native_replay_and_encrypted_reasoning_round_trip() 
             "protocol": "openai.responses",
             "data": raw_reasoning,
         }
-        assert r1.text == "Calling tools.Partial caveat."
+        assert r1.text == "Calling tools. See docs.Partial caveat."
+        assert isinstance(r1.output[1], LLMMessage)
+        assert r1.output[1].content[0].native is None
+        assert r1.output[1].content[1].native == {
+            "protocol": "openai.responses",
+            "annotations": [
+                {
+                    "type": "url_citation",
+                    "url": "https://example.com",
+                    "title": "Docs",
+                    "start_index": 5,
+                    "end_index": 9,
+                }
+            ],
+        }
         assert r1.tool_calls[0].call_id == "call_1"
         assert r1.tool_calls[0].native == {
             "protocol": "openai.responses",
@@ -391,7 +422,20 @@ async def test_ordered_items_native_replay_and_encrypted_reasoning_round_trip() 
             "status": "completed",
             "phase": "commentary",
             "content": [
-                {"type": "output_text", "text": "Calling tools."},
+                {"type": "output_text", "text": "Calling tools.", "annotations": []},
+                {
+                    "type": "output_text",
+                    "text": " See docs.",
+                    "annotations": [
+                        {
+                            "type": "url_citation",
+                            "url": "https://example.com",
+                            "title": "Docs",
+                            "start_index": 5,
+                            "end_index": 9,
+                        }
+                    ],
+                },
                 {"type": "refusal", "refusal": "Partial caveat."},
             ],
         },
