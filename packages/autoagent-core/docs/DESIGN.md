@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1）已验收，当前源码验收基线为 `1c573ae44df43a956c94ef61d0cc4348b7de6161`。 已确认 Core Simplification（Phase 4.3.2–4.3.6）目标契约，尚未实现；旧源码仍遵循已验收历史设计。Recovery 的独立原型继续使用其原基线，正式实现须基于简化后的 Core 重新对齐。本文描述已确认目标契约而非实现细节。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1–4.3.6）已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `e7389ed9f047ca730efd3c7694a3014c485d4062`（生产源码树 `cd63a6eae8f82cf5bead0d1ee100e2b08111a280`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立，正式实现须基于已验收的 Native Data Core 重新对齐。本文描述已确认契约，实施进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -13,7 +13,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 - [Phase 4.1 需求](requirements/PHASE4.1.md)：Node 完成与 Edge/调度结算的语义分离。
 - [Phase 4.2 需求](requirements/PHASE4.2.md)：Runtime Event、记录级别与 Sink；[Phase 4.2.1](requirements/PHASE4.2.1.md) 修复及性能优化、[最终报告](reports/REPORT-PHASE4.2.1.md)。
 - [Phase 4.3 需求](requirements/PHASE4.3.md)：Node 分阶段 User Event Mapper；[Phase 4.3.1](requirements/PHASE4.3.1.md)：统一 EventSink、类型化配置及修复。
-- [Core Simplification 分阶段需求](requirements/PHASE4.3.2-4.3.6.md)：Native Data、所有权、Live Context、类型元数据与全局防御性审查。
+- [Core Simplification 分阶段需求](requirements/PHASE4.3.2-4.3.6.md)、[最终修复审查](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合实现报告](reports/REPORT-CORE-SIMPLIFICATION.md)：Native Data、所有权、Live Context、类型元数据与全局防御性审查。
 - [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md)：统一 Commit Point、最小可恢复状态及三种记录方式的真实 Core 对照实验。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
@@ -297,15 +297,15 @@ FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure �
 - 执行层传递原生 Python 对象，包括 Pydantic、TypedDict、容器、标准库类型或自定义对象；不限制业务类型、不递归校验、不自动转换、不强制序列化。资源由开发者/外部 Host 管理，Core 不承诺其持久化、恢复或资源生命周期。
 - Invocation 初始 Input、初始 Context 及已接受 Response，InputMapping/Aggregation/Operator/Continuation 返回的业务值、Suspension request/output、每次 yield 的 Chunk、Reducer finish 结果及 UserEvent payload，在提交/交付成功后归 Core 所有。提供者不得通过旧引用修改对象或共享可变子对象；可转交已由 Core 持有的只读值，无须复制。Context Patch 的新值适用同样规则。控制对象与业务数据区分。
 - Operator 输入及 Continuation 参数、Hook 的 Context/Incoming/Input/Output/Chunk 等业务值、公开 Result/Request/Event 均为语义只读；直接共享原生对象，不防御性复制。需要可写数据由用户自行构造或复制。Reducer State 为每次 Attempt 局部可写状态，不得借其间接修改只读业务值。
-- 固定 mapped input 指已经准备完成的逻辑业务值；Retry 复用该值而非重跑 InputMapping，合法执行不修改它。并行消费者可以安全共享。不可把可写内部调度列表、槽位或活动 Context 顶层容器当作稳定历史值发布；如需复制框架结构或局部数据来避免框架自身修改污染合法消费者，必须保留必要复制。不得为了“零复制”删除这些保证。
+- 固定 mapped input 指已经准备完成的逻辑业务值；Retry 复用该值而非重跑 InputMapping，合法执行不修改它。并行消费者可以安全共享。Core 不将自身可写的内部调度列表、槽位或活动 Context 顶层容器直接作为框架生成的稳定结构记录发布；保留必要结构复制，避免内部操作污染合法业务消费者。开发者主动传递 Live Context 视图或其他动态业务对象时，保留对象自身行为，不冻结、不递归扫描；需要稳定业务值由提供者显式构造。不得为了“零复制”删除框架结构隔离。
 - 取消 Frozen Model/List/Map、自定义数据代理和通用 freeze/materialize 路径。结构性 frozen dataclass、tuple、MappingProxyType 等可用于真实框架结构，不用于递归包装普通业务值。
 
 ### 11.2 Live Context 与原子 Patch
 
 - Invocation 独立持有原生 mapping 形式的 Live Context；读取当前已提交值，不为 Node/Attempt/Stream 保留历史 Context 版本。已取出的子对象不会自动变为新值；下一次通过 Live Context 查询才读取最新内容。所有 Hook 包括 OutputBinding 的 Context 均语义只读。
-- OutputBinding 同步返回 Context Patch 或 None（无修改）。Patch 仅支持新增/替换顶层 key 的 set 及删除顶层 key 的 delete；嵌套编辑由用户构造新的业务值，不允许直接修改 Context 或其已发布子对象。提交前确认整个 Patch 的结构与执行协议；成功时在同一同步结算边界一次发布，失败时无任何 Patch 修改。具体公开类型/字段形状及冲突、缺失 key 处理由首阶段需求与 Review 确认，不扩展为通用路径操作 DSL。
+- OutputBinding 同步返回 Context Patch 或 None（无修改）。Patch 仅支持新增/替换顶层 key 的 set 及删除顶层 key 的 delete；嵌套编辑由用户构造新的业务值，不允许直接修改 Context 或其已发布子对象。提交前确认整个 Patch 的结构与执行协议；成功时在同一同步结算边界一次发布，失败时无任何 Patch 修改。公开 ContextPatch 使用 set: Mapping[str, Any] 与 delete: Iterable[str]；同 key 同时 set/delete 整体拒绝，删除不存在 key 幂等忽略，重复删除去重，None/空 Patch 不修改。OutputBound 只记录实际提交的修改。不扩展为通用路径操作 DSL。
 - 取消递归 COW、可写代理与 Context 快照管理。Binding 与 Edge Condition 是不同的逻辑发布步骤：Binding 成功后 Condition 失败不回滚已提交 Patch 或已完成 Node。原子性不涵盖开发者违反只读契约的直接修改或外部副作用。
-- Runtime Event OutputBound 记录实际提交的 Patch，不发布整个可变 Live Context 作为历史引用。其他 Full Event 如需当前 Context 的稳定历史内容，隔离会被 Core 原地修改的顶层结构；其只读业务子值可以共享。Recovery 只要求当前 Context，不要求恢复旧版本。
+- Runtime Event OutputBound 记录实际提交的 Patch；InvocationCreated 等由 Core 构造的初始 Context 结构记录隔离会被 Core 原地修改的顶层容器，业务子值直接共享。开发者主动将 Live Context 作为业务值传递时，不额外复制或限制。Recovery 只要求当前 Context，不要求恢复旧版本。
 
 ### 11.3 数据驻存
 
@@ -317,7 +317,7 @@ FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure �
 ### 11.4 执行与序列化分离
 
 - 移除执行层 ValueContract 及绑定于它的校验、序列化和恢复接口；Operator 只保留必要调用协议与原始类型元数据（包括显式声明的迁移）。不保留旧/新双轨兼容层。UI Schema 由外部工具按需生成，不能生成时由外部降级。
-- 正常执行不创建 TypeAdapter、不扫描 Pydantic schema、不要求 JSON 兼容、不校验已构造 Model，不检查 list/dict/Union 的业务类型或上下游兼容性。类型注解用于描述，不作为执行拦截或隐式转换依据。Map 的 list 输入形状、Condition bool、Patch、Suspension 等执行协议仍需正确处理。
+- 正常执行不创建 TypeAdapter、不扫描 Pydantic schema、不要求 JSON 兼容、不校验已构造 Model，不检查 list/dict/Union 的业务类型或上下游兼容性。业务类型注解用于描述，不作为业务数据拦截或隐式转换依据。Entry 参数数量及 Handler 流式身份由调用协议确定；保留既有返回注解声明流的用法，独立解析相关注解，不因无关业务注解无法解析而误判执行协议。OperatorContract 保留当前显式声明约定（input=None 为零参，单参 None 类型用 type(None)，chunk=None 为非流式）。Hook 静态返回注解不作为 Condition/OutputBinding 的拒绝依据；Map 的 list 输入形状、Condition 实际返回 bool、Patch、Suspension 等执行协议仍需正确处理。
 - Serialization/Deserialization 归入 State & Recovery 相关边界，Runtime Event/User Event 不强制编码，外部按需编码。需要编码/解码而不支持类型、缺少能力或无法正确恢复时明确报错，不静默丢失/字符串化/伪造成功；不得因此拒绝普通执行。具体 Codec、record 类型标识、Pydantic 使用方式及恢复验证待 Phase 4.4 确认，不在简化阶段建设。
 
 ## 12. Observation 与 InvocationResult
@@ -336,7 +336,7 @@ InvocationResult
 
 - invocation.result 是所有生命周期下的同步只读观察，不驱动执行。未终止时可为轻量 live view；run/pause/cancel/resume 的返回值是当时稳定边界的独立快照，不随之后运行改变。不能把两种观察语义混淆。
 - SuspensionInfo 暴露 ID 和 request，而非内部 Segment Output。生命周期读取、访问 maintained suspension mapping 为 O(1)，ID 查找预期平均 O(1)；不在每次查询扫描全部节点、复制 RuntimeState 或急切物化全部大值。
-- 业务值查询直接共享原生只读值，调用者负责遵守语义只读。稳定 Result 的结构性快照仍独立，Core 自身不得修改已经发布的业务值。枚举与编码自然随访问数据量增加。
+- 业务值查询直接共享原生只读值，调用者负责遵守语义只读。稳定 Result 的结构性快照仍独立，Core 自身不得错误修改已经发布的业务值；开发者主动提供的动态对象保留其动态行为。枚举与编码自然随访问数据量增加。
 - Outputs 始终为结构性出口 ID 映射（声明顺序），区分不存在与显式 None；Errors 为真实确认错误（确认/执行顺序），不包含 Retry 中间错误、派生失败、取消清理伪错误或内部缺陷的伪业务 ErrorInfo。
 - created 为无成果；running、pausing、cancelling、paused、suspended 均展示当前已提交的累计出口及错误和有效 unresolved requests；终态悬挂集合为空。completed 无确认错误；failed/cancelled 保留此前真实成果。
 - Invocation 执行生命周期与对象/结果生命周期分开。终态释放 RuntimeState、无需求的 IR/Context、挂起数据、调度执行资源和中间值，保留最终 Result 及 ID。已返回快照可由调用者独立持有；Core 不保留完整历史或全局 registry/eviction 服务。
@@ -359,7 +359,7 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 - 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。单调时钟记录实际时间，区分日志开销，不调整既有 Timeout/Retry 或使用虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
 - 记录 24 种 Event（Basic 17 种）。Invocation 独立生命周期事件；Node 仅实际开始、完成、失败、取消；不记录 Ready/Blocked/Skip、pausing/cancelling 或独立 Loop/Watch 生命周期。RoutingResolved 合并一次路由的真实判断及提交事实，EdgeFailed/SchedulerFailed 独立真实错误。OperatorCallSuspended 合并调用结束与登记，SuspensionResponded 对原子接受批次只记一次。自定义 Hook 单条结果；默认聚合和逐 Stream Chunk 不记录。
 - 在采集前判断 Level，每条 Event 生成后立即同步交付，无 Core 缓存、异步 worker、ACK 或 retry。普通 Sink 异常隔离并尽力独立报告，继续执行与后续交付；不将其归为业务失败。同步 Sink 可以阻塞真实执行。存储及缓冲由外部负责。
-- Event 保持时间点语义，直接共享原生语义只读业务值；必要时隔离 Core 自身会修改的结构；Core 不强制序列化、不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
+- Event 记录发布时的执行事实并直接交付原生语义只读业务对象引用；必要时隔离 Core 自身会修改的框架结构，不保证任意动态业务对象的深度历史快照。需要持久化时间点内容的 Sink 在同步接收 Event 时先编码为稳定记录，再放入 Buffer 或异步写入队列；不要求只消费引用或普通日志 Sink 强制编码。该职责同样适用于 User Event。Core 不强制序列化、不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
 
 完整清单、记录位置、字段和验收要求见 [Phase 4.2](requirements/PHASE4.2.md)。Phase 4.3.1 统一为内置可选 LoggingEventSink，支持两类 Event 独立开关、Runtime Level、Logger 和日志严重程度；未传入 Sink 仍全部 Off。
 
@@ -392,7 +392,7 @@ Recovery 与 Runtime Event、User Event、Watch 独立；不以日志重放作�
 ## 14. 后续设计边界（尚非当前契约）
 
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
-- Phase 4 后续：Event 部分已验收。先完成 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 五阶段并验收；Recovery 旧基线原型可独立完成，按 §12.4 验证统一边界与三种记录方案，基于新数据模型复测后再确认正式实现；Replay/Fork 及 Load/Unload 组合验证后续展开。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
+- Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 从 core-simplification 继续，按 §12.4 复核统一边界与三种记录方案，基于新数据模型复测后再确认正式实现；Replay/Fork 及 Load/Unload 组合验证后续展开。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

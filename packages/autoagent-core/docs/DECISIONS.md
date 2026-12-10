@@ -306,7 +306,7 @@
 
 ## DEC-027 — Native Data、语义只读与所有权转移
 
-**状态：负责人已确认目标契约（2026-12-10），分阶段待实现。**
+**状态：已验收（Phase 4.3.2–4.3.6，`e7389ed`）。**
 
 决策：以原生 Python/Pydantic 对象为业务数据表示；Input、Hook 业务值、Result/Request/Event 语义只读。Operator/Continuation/映射/聚合输出、每次 yield、外部 Input/Response、Context 初始值和 Patch 新值等提交后转移所有权，用户不得修改原引用或共享可变子对象。Reducer 局部 State 可写。删除 Frozen 包装及普遍性防御复制；Retry 复用固定只读输入。保留 Core 自身需要的结构隔离、合法并发正确性、结果与事件时间点语义及消费者驱动释放。
 
@@ -314,18 +314,28 @@
 
 ## DEC-028 — Live Context 与显式原子 Patch
 
-**状态：负责人已确认，待实现。**
+**状态：已验收（Phase 4.3.2–4.3.6，`e7389ed`）。**
 
-决策：取消 per-Node/Attempt Context snapshot 及递归 COW；所有 Hook 读取 Live Context，语义只读。OutputBinding 返回顶层 Set/Delete Patch 或 None，由 Runtime 在完整验证 Patch 协议后同步原子提交。直接修改 Context 是用户 Bug；不允许为嵌套编辑自动复制。保持 DEC-022 的 Node/Edge 结算关系；Condition 失败不回滚已提交 Binding。Patch 可作为状态变化事实记录，历史 Event 不得引用会被 Runtime 修改的 live 顶层结构。
+决策：取消 per-Node/Attempt Context snapshot 及递归 COW；所有 Hook 读取 Live Context，语义只读。OutputBinding 返回顶层 Set/Delete Patch 或 None，由 Runtime 在完整验证 Patch 协议后同步原子提交。直接修改 Context 是用户 Bug；不允许为嵌套编辑自动复制。保持 DEC-022 的 Node/Edge 结算关系；Condition 失败不回滚已提交 Binding。Patch 可作为状态变化事实记录；Core 构造的稳定结构记录隔离其自身会修改的 live 顶层容器。开发者主动传递动态业务对象（含 Live Context 视图）的语义由 DEC-030 澄清。
 
 原因：显式写意图兼顾原子性、简洁性和后续状态记录，不为任意原地修改建设编辑事务系统。频繁大列表追加的成本后续按真实需求评估，不预置 DSL。
 
 ## DEC-029 — 执行、类型元数据与序列化解耦
 
-**状态：负责人已确认，待实现。**
+**状态：已验收（Phase 4.3.2–4.3.6，`e7389ed`）。**
 
 决策：不限制 Runtime 业务类型，不重复或防御性校验用户数据，不检查上下游业务类型兼容性；保留单业务输入及双参数 Continuation、类型元数据及必要执行协议。移除 ValueContract 及执行层 Codec；UI Schema 外部按需生成；编码/解码归入 State & Recovery，缺少能力时明确失败，不提前禁止普通执行。原生任意对象能执行不等于承诺其可恢复或资源管理。
 
 原因：数据描述、执行正确性和可序列化性是独立职责，避免 Core 重建 Python/Pydantic 类型系统。全局防御性审查须区分必要协议校验与只为用户误用的保护；未批准的执行语义变更报告 Owner，不擅自删除或新增。
 
-交付：按 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 五阶段重新实现、逐阶段审查验收，历史 Recovery 原型保持其旧基线，正式 Recovery 在新数据模型上重新对齐。
+交付：按 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 重新实现，4.3.2、4.3.3 分别审查，负责人授权 4.3.4–4.3.6 连续开发、统一审查；最终完成修复及示例迁移。历史 Recovery 原型保持旧基线，正式 Recovery 从新数据模型继续。
+
+## DEC-030 — Event 原生引用交付与 Sink 的时间点编码职责
+
+**状态：负责人已确认，Core Simplification 验收对齐（2026-12-10）。**
+
+决策：Runtime Event、User Event 和 Result 的普通业务值直接共享原生语义只读引用。开发者主动将 Live Context 视图、动态 Mapping 等作为业务值传递，保留其本来行为；Core 不负责冻结任意对象，也不保证深度历史快照。Core 自身必要的结构隔离和 Patch 原子性保持不变。需要持久化时间点内容的 Sink 在同步接收时先编码成稳定记录，然后缓冲或异步写入；只消费引用的 Sink 不被要求编码。编码能力、格式和失败处理不提前纳入普通执行层。
+
+原因：避免为了历史记录重新建立已删除的业务复制、冻结及序列化体系；时间点记录由真正需要它的外部消费者负责。
+
+依据：[最终修复审查 §2](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md)；澄清 DEC-023、025、027、028，不改变已确认的 Event 采集与同步交付协议。
