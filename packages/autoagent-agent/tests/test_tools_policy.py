@@ -410,3 +410,10 @@ def test_json_dict_python_roundtrip_immutability_and_invalid_configs() -> None:
 
     with pytest.raises(ValueError, match="Duplicate JSON property"):
         ToolPolicy.from_json('{"default":"allow","default":"deny"}')
+
+    # R14: Overflowed JSON floats like 1e999 / -1e999 must be rejected at parse time.
+    for non_finite in ("1e999", "-1e999", "NaN", "Infinity"):
+        with pytest.raises(ValueError, match="finite"):
+            ToolPolicy.from_json(
+                f'{{"rules":[{{"when":{{"field":"args.x","op":"gt","value":{non_finite}}},"decision":"deny"}}]}}'
+            )

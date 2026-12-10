@@ -19,11 +19,7 @@ from pydantic import (
 )
 
 from autoagent.agent.models._base import Model
-from autoagent.agent.tools._json import (
-    check_finite_json,
-    reject_non_finite,
-    unique_json_object,
-)
+from autoagent.agent.tools._json import check_finite_json, loads_strict_json
 
 type NonEmptyStr = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1)
@@ -406,12 +402,7 @@ class ToolPolicy(Model):
     @classmethod
     def from_json(cls, text: str) -> ToolPolicy:
         """Parse a ToolPolicy from a JSON string, rejecting duplicate keys."""
-        decoded = json.loads(
-            text,
-            object_pairs_hook=unique_json_object,
-            parse_constant=reject_non_finite,
-        )
-        return cls.model_validate(decoded)
+        return cls.model_validate(loads_strict_json(text))
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize this policy to a JSON-compatible dictionary."""

@@ -6,10 +6,19 @@ import dataclasses
 import json
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, get_type_hints
 
 import pydantic_core
-from pydantic import AliasChoices, AliasPath, BaseModel, JsonValue, RootModel
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    JsonValue,
+    RootModel,
+    Secret,
+    SecretBytes,
+    SecretStr,
+)
 from pydantic.fields import FieldInfo
 
 _SCALAR_CONSTRAINTS = frozenset(
@@ -44,6 +53,24 @@ def reject_non_finite(token: str) -> Any:
     raise ValueError(f"JSON numbers must be finite, got {token!r}.")
 
 
+def parse_finite_float(token: str) -> float:
+    """Parse a JSON float while rejecting overflowed non-finite values like 1e999."""
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"JSON numbers must be finite, got {token!r}.")
+    return value
+
+
+def loads_strict_json(raw: str) -> Any:
+    """Parse JSON rejecting duplicate keys and any non-finite float or constant."""
+    return json.loads(
+        raw,
+        object_pairs_hook=unique_json_object,
+        parse_float=parse_finite_float,
+        parse_constant=reject_non_finite,
+    )
+
+
 def check_finite_json(value: Any) -> None:
     """Reject NaN, Infinity, or non-string object keys inside JSON structures."""
     if isinstance(value, float):
@@ -61,9 +88,7 @@ def check_finite_json(value: Any) -> None:
 
 def parse_json_object(raw: str) -> dict[str, JsonValue]:
     """Parse a JSON string into a finite dict, rejecting duplicate keys and non-objects."""
-    decoded = json.loads(
-        raw, object_pairs_hook=unique_json_object, parse_constant=reject_non_finite
-    )
+    decoded = loads_strict_json(raw)
     if not isinstance(decoded, dict):
         raise TypeError("Tool arguments must be a JSON object.")
     return decoded
@@ -117,6 +142,30 @@ def input_field_key(field_name: str, field_info: FieldInfo) -> str:
     return field_info.alias if isinstance(field_info.alias, str) else field_name
 
 
+def _project_fields(
+    value: Any,
+    fields: Mapping[str, FieldInfo],
+    extras: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for field_name, field_info in fields.items():
+        key = input_field_key(field_name, field_info)
+        if key in out:
+            raise ValueError(
+                f"Duplicate policy fact key {key!r} on {type(value).__name__}."
+            )
+        out[key] = project_policy_fact(getattr(value, field_name))
+    for extra_key, extra_val in (extras or {}).items():
+        if not isinstance(extra_key, str):
+            raise TypeError("Policy fact object keys must be strings.")
+        if extra_key in out:
+            raise ValueError(
+                f"Extra key {extra_key!r} conflicts with field on {type(value).__name__}."
+            )
+        out[extra_key] = project_policy_fact(extra_val)
+    return out
+
+
 def project_policy_fact(value: Any) -> Any:
     """Project validated Python values into faithful JSON facts without display serializers."""
     if value is None or isinstance(value, (bool, int, str)):
@@ -125,31 +174,39 @@ def project_policy_fact(value: Any) -> Any:
         if not math.isfinite(value):
             raise ValueError("Policy fact numbers must be finite.")
         return value
+    if isinstance(value, (Secret, SecretStr, SecretBytes)):
+        return project_policy_fact(value.get_secret_value())
     if isinstance(value, RootModel):
         return project_policy_fact(value.root)
     if isinstance(value, BaseModel):
-        out: dict[str, Any] = {}
-        for field_name, field_info in type(value).model_fields.items():
-            key = input_field_key(field_name, field_info)
-            if key in out:
-                raise ValueError(
-                    f"Duplicate policy fact key {key!r} on {type(value).__name__}."
-                )
-            out[key] = project_policy_fact(getattr(value, field_name))
-        for extra_key, extra_val in (value.model_extra or {}).items():
-            if not isinstance(extra_key, str):
-                raise TypeError("Policy fact object keys must be strings.")
-            if extra_key in out:
-                raise ValueError(
-                    f"Extra key {extra_key!r} conflicts with field on {type(value).__name__}."
-                )
-            out[extra_key] = project_policy_fact(extra_val)
-        return out
+        return _project_fields(value, type(value).model_fields, value.model_extra)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
-            f.name: project_policy_fact(getattr(value, f.name))
+        cls = type(value)
+        pydantic_fields = getattr(cls, "__pydantic_fields__", None)
+        if isinstance(pydantic_fields, Mapping):
+            cfg = getattr(cls, "__pydantic_config__", None)
+            extras = (
+                {
+                    k: v
+                    for k, v in getattr(value, "__dict__", {}).items()
+                    if k not in pydantic_fields and not k.startswith("__pydantic_")
+                }
+                if isinstance(cfg, Mapping) and cfg.get("extra") == "allow"
+                else None
+            )
+            return _project_fields(value, pydantic_fields, extras)
+        try:
+            hints = get_type_hints(cls, include_extras=True)
+        except Exception:  # noqa: BLE001
+            hints = {}
+        std_fields = {
+            f.name: FieldInfo.from_annotated_attribute(
+                hints.get(f.name, f.type),
+                ... if f.default is dataclasses.MISSING else f.default,
+            )
             for f in dataclasses.fields(value)
         }
+        return _project_fields(value, std_fields)
     if isinstance(value, Mapping):
         mapped: dict[str, Any] = {}
         for raw_key, item in value.items():

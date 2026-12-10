@@ -141,8 +141,8 @@ class PreparedToolCall:
 
     def __repr__(self) -> str:
         return (
-            f"PreparedToolCall(call={self.call!r}, tool_name={self.tool_name!r}, "
-            f"is_valid={self.is_valid!r})"
+            f"PreparedToolCall(call_id={self.call.call_id!r}, "
+            f"tool_name={self.tool_name!r}, is_valid={self.is_valid!r})"
         )
 
 

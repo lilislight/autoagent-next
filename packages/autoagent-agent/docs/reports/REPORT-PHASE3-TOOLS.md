@@ -1,8 +1,8 @@
 # Phase 3 实现与验证报告 — 工具与权限策略（`tools`）
 
-> 状态：已完成 Phase 3 实现、第一轮合并复审修复（R1、R6、R7、R8/R4、R9/R3）及第二轮复审修复与精简（R10–R13），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
+> 状态：已完成 Phase 3 实现及三轮复审修复（R1、R6–R9、R10–R13、R14–R16），已复跑全部测试、示例与包验证，待最终代码复审与负责人验收。
 >
-> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `2e06f75`（第二轮复审文档）
+> 基线提交：`e5d97e5`（设计定稿）→ `da37d0e`（初轮实现）→ `4d7e023`（第一轮修复）→ `bd7147f`（第二轮修复与精简）→ 本轮（R14–R16 针对性修复）
 >
 > 依据文档：`DESIGN.md` §4.3 / §4.6 / §5 / §6、`DECISIONS.md` AD-005–007、`docs/requirements/PHASE3.md`、`docs/reviews/PHASE3-DESIGN-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW.md`、`docs/reviews/PHASE3-IMPLEMENTATION-REVIEW-2.md`。
 
@@ -25,8 +25,8 @@ packages/autoagent-agent/
 │   │   └── openai_responses.py  # _encode_tool_result 仅消费 content
 │   └── tools/
 │       ├── __init__.py          # 公开 API 导出（61 行）
-│       ├── _json.py             # 严格 JSON 解析、懒投影事实与无回显 JSON Schema 校验（245 行）
-│       ├── policy.py            # ToolDecision、ToolOperation、Condition（regex 25ms 超时）、ToolPolicy（480 行）
+│       ├── _json.py             # 严格 JSON 解析、懒投影事实与无回显 JSON Schema 校验（302 行）
+│       ├── policy.py            # ToolDecision、ToolOperation、Condition（regex 25ms 超时）、ToolPolicy（471 行）
 │       ├── tool.py              # Tool Protocol、FunctionTool、@tool、PreparedToolCall 与组合函数（798 行）
 │       └── toolset.py           # 纯可变工具集合 ToolSet（86 行）
 ├── examples/
@@ -88,20 +88,48 @@ packages/autoagent-agent/
 
 ---
 
-## 3. 实现精简分析
+## 2.5 第三轮针对性修复（R14–R16）
+
+### R14 — 非有限数校验回归（`1e999` / `-1e999`）
+
+- **根因**：第二轮将解析后整树遍历简化为 `json.loads(..., parse_constant=reject_non_finite)` 后，仅能拦截 `NaN`/`Infinity` 常量，无法拦截合法 JSON 浮点字面量溢出为 `±inf` 的表达式（如 `1e999`、`-1e999`）。
+- **修复**：在 `_json.py` 新增 `parse_finite_float` 与统一的 `loads_strict_json`（同时设置 `object_pairs_hook=unique_json_object`、`parse_float=parse_finite_float`、`parse_constant=reject_non_finite`），由 `parse_json_object` 与 `ToolPolicy.from_json` 共用，在 JSON 解析阶段即刻拒绝溢出非有限数，无需恢复解析后整树遍历。
+- **回归**：
+  - `test_tools_policy.py::test_json_dict_python_roundtrip_immutability_and_invalid_configs`：验证 `ToolPolicy.from_json` 拒绝 `1e999`、`-1e999`、`NaN`、`Infinity`。
+  - `test_tools_composition_and_operations.py::test_r14_non_finite_json_float_overflow_rejected_everywhere`：覆盖普通 `float` 参数、嵌套 `BaseModel`、`Any` 嵌套结构及独立非 `FunctionTool` 工具拒绝 `1e999`/`-1e999`，同时确认合法有限大数 `1e308` 正常通过。
+
+### R15 — `SecretStr` / `SecretBytes` / `Secret` 权限事实失真
+
+- **根因**：第二轮将 `SecretStr` 交由 `pydantic_core.to_jsonable_python` 处理，导致不同敏感值在内部权限事实中全部坍缩为相同的 `"**********"` 掩码，权限规则无法区分真实参数。此外 `PreparedToolCall.__repr__` 此前包含完整 `self.call`，调试打印时可能输出原始 `call.arguments`。
+- **修复**：
+  - 在 `_json.py::project_policy_fact` 中增加 `Secret`/`SecretStr`/`SecretBytes` 解包分支（`project_policy_fact(value.get_secret_value())`），使内部可信权限求值始终基于真实有效值；无法忠实投影为 JSON 的敏感值（如非 UTF-8 `SecretBytes`）在绑定 Policy 时明确报错，绝不静默掩码或放行；`policy=None` 时因惰性投影完全不限制执行。
+  - 将 `PreparedToolCall.__repr__` 调整为仅展示 `call_id`、`tool_name`、`is_valid`，避免日志打印原始参数；同时对外返回 `SecretStr`（`encode_json_text`）与 `ToolPolicy.explain()` 保持掩码/不回显真实敏感值。
+- **回归**：`test_tools_composition_and_operations.py::test_r15_secret_values_evaluated_faithfully_without_outward_leak` 及同步更新的 `test_r10_lazy_projection_native_pydantic_types_and_dynamic_policy`，覆盖 `deny`/`allow` 真实链路、`Secret[int]`、`explain()`/`repr()`/对外返回不泄露明文，以及非 UTF-8 `SecretBytes` 在无 Policy 正常执行、有 Policy 明确失败。
+
+### R16 — Dataclass 输入 Alias 与权限事实路径一致
+
+- **根因**：`project_policy_fact` 的 dataclass 分支原先直接使用 `dataclasses.fields()` 的 Python 字段名，未处理 Pydantic Dataclass（`@pydantic.dataclasses.dataclass`）的 `Field(alias=...)` / `AliasChoices` / `alias_generator` / `extra="allow"` 以及普通 `@dataclasses.dataclass` 中 `Annotated[..., Field(alias=...)]` 的输入别名。
+- **修复**：在 `_json.py` 提取共享的 `_project_fields` 供 `BaseModel` 与 Dataclass 共用：
+  - Pydantic Dataclass 直接复用其原生 `__pydantic_fields__` 与 `input_field_key`（仅在 `__pydantic_config__["extra"] == "allow"` 时读取额外字段，避免泄露 `__post_init__` 私有属性）。
+  - 普通 stdlib Dataclass 复用 Pydantic 原生 `FieldInfo.from_annotated_attribute` + `input_field_key` 统一解析字段别名，不引入独立 Dataclass 转换体系。
+- **回归**：`test_tools_composition_and_operations.py::test_r16_dataclass_aliases_match_schema_and_policy`，覆盖 Pydantic Dataclass（`alias`、`AliasChoices`、`exclude=True`、`serialization_alias`、`alias_generator` + `extra="allow"`、`__post_init__` 私有属性隔离）与普通 stdlib Dataclass（带 `Annotated` 别名与无别名），验证声明 Schema、权限判断与 handler 执行完全一致。
+
+---
+
+## 3. 实现精简与源码行数变化分析
 
 ### 3.1 源码行数变化（`wc -l`，含空行与注释）
 
-| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 本轮精简后 | 较第一轮变化 |
-| --- | ---: | ---: | ---: | ---: |
-| `tool.py` | 725 | 901 | **798** | **-103** (-11.4%) |
-| `_json.py` | 80 | 234 | **245** | +11 |
-| `policy.py` | 483 | 489 | **480** | **-9** |
-| `toolset.py` | 86 | 86 | **86** | 0 |
-| `__init__.py` | 61 | 61 | **61** | 0 |
-| **合计** | **1,435** | **1,771** | **1,670** | **-101** (-5.7%) |
+| 文件 | 初轮实现（`da37d0e`） | 第一轮修复（`4d7e023`） | 第二轮精简（`bd7147f`） | 第三轮修复（本轮） | 较第二轮变化 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `tool.py` | 725 | 901 | 798 | **798** | 0 |
+| `_json.py` | 80 | 234 | 245 | **302** | +57 |
+| `policy.py` | 483 | 489 | 480 | **471** | **-9** |
+| `toolset.py` | 86 | 86 | 86 | **86** | 0 |
+| `__init__.py` | 61 | 61 | 61 | **61** | 0 |
+| **合计** | **1,435** | **1,771** | **1,670** | **1,718** | **+48** |
 
-> 说明：本轮在同时新增 R10 惰性投影、R11 `AliasChoices`/`AliasPath`/`RootModel` 与 R13 安全 Schema 错误格式化能力的前提下，整体净减少 101 行（`tool.py` 减少 103 行）。
+> 说明：第三轮仅小范围修改 `_json.py`、`policy.py` 与 `tool.py`（`PreparedToolCall.__repr__`），整体较第二轮净增 48 行，仍低于第一轮修复后的 1,771 行（-53 行）。
 
 ### 3.2 删除与合并的机制及所依托的原生能力
 
@@ -154,9 +182,9 @@ packages/autoagent-agent/
 | 验证命令 | 结果 | 说明 |
 | --- | --- | --- |
 | `uv sync --all-packages` | 通过（exit 0） | 锁文件与环境一致 |
-| `uv run pytest packages/autoagent-agent/tests` | 通过（138 passed, 0 warnings） | 新增 R10–R13 全部综合回归，保留 R1–R9 全部回归 |
-| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（138 passed, 0 warnings） | 独立包依赖隔离验证通过 |
-| `uv run pytest` | 通过（467 passed, 0 warnings） | `autoagent-agent` 138 项 + `autoagent-core` 329 项全部通过 |
+| `uv run pytest packages/autoagent-agent/tests` | 通过（141 passed, 0 warnings） | 新增 R14–R16 全部回归，保留 R1–R13 全部回归 |
+| `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（141 passed, 0 warnings） | 独立包依赖隔离验证通过 |
+| `uv run pytest` | 通过（470 passed, 0 warnings） | `autoagent-agent` 141 项 + `autoagent-core` 329 项全部通过 |
 | `uv run ruff check .` | 通过（All checks passed!） | 全仓库 0 lint 问题 |
 | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples` | 通过（40 files already formatted） | 本轮源码、测试与示例全部格式合规 |
 | `uv run ruff format --check .` | 退出码 1（6 处既有只读文档差异） | 见下方披露，未改动任何只读文档 |
@@ -171,6 +199,7 @@ packages/autoagent-agent/
 
 1. **阶段范围边界（未变）**：审批挂起/恢复（`ApprovalMode` / 审批令牌）、真实资源沙箱/TOCTOU 防护、跨线程策略同步与策略持久化均属于后续编排/宿主阶段，不在 Phase 3 实现。
 2. **自定义不可序列化验证产物与策略组合（R10 已知契约）**：若某工具参数的 validator 产出无法用 JSON 表示的自定义 Python 对象（如 `_OpaqueHandle` 或非 UTF-8 `bytes`），在 `policy=None` 时可正常经 `prepare -> evaluate -> execute` 执行；一旦绑定非空 `policy`，惰性投影将明确抛出 `ValueError`（`PydanticSerializationError`）阻止授权，不会静默丢字段或放行。
-3. **`SecretStr` 在策略事实中的表现（R10）**：为遵守不强制向外部暴露明文的契约，`SecretStr` 经 `pydantic_core.to_jsonable_python` 投影为 `"**********"`，不会因绑定其他字段的策略而报错，也不会将明文写入 `facts["args"]`。
+3. **内部可信权限事实与敏感值边界（R15）**：`SecretStr`/`SecretBytes`/`Secret` 在内部可信权限判断期间解包为真实值参与匹配，不向 `ToolPolicy.explain()`、`PreparedToolCall.__repr__()`、参数校验错误或对外 `LLMToolResult` 泄露；但自定义函数式策略若由用户代码自行打印整个 `facts` 字典，仍需由策略编写者自行遵守日志脱敏规范。
 4. **R2 与 R5 现状保留**：R2 继续保持 V2 `_same_json` 区分 `1` 与 `1.0` 的语义；R5 继续保留 `from __future__ import annotations` 局部前向注解的调用栈 `f_locals` fallback。
 5. **内部保留名参数叠加多段 `AliasPath`（极端边界）**：普通参数及带字符串别名/`AliasChoices` 的 `_` 前缀参数均能精确对齐 validation schema 与 `facts["args"]`；若对 `_` 前缀参数单独使用多段 `AliasPath("a", "b")`（无任何字符串选择），Pydantic validation schema 与 `project_policy_fact` 均会落在内部生成字段名上，属 Pydantic 自身 `AliasPath` schema 限制，实务中罕见。
+6. **stdlib Dataclass 局部前向注解（极端边界）**：在 `from __future__ import annotations` 下，若普通 stdlib `@dataclasses.dataclass`（非 `@pydantic_dataclass`）的字段别名写在指向函数局部变量的前向注解中，`get_type_hints(cls)` 无法解析局部变量而回退字段名；使用模块级定义或 `@pydantic_dataclass` 均可完全规避。

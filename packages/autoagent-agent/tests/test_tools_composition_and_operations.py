@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import datetime
 import json
 import subprocess
@@ -16,13 +17,17 @@ from pydantic import (
     AliasPath,
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
     RootModel,
+    Secret,
+    SecretBytes,
     SecretStr,
     create_model,
     field_serializer,
     model_serializer,
 )
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from autoagent.agent.models import (
     DataSource,
@@ -1140,14 +1145,14 @@ async def test_r10_lazy_projection_native_pydantic_types_and_dynamic_policy() ->
     assert seen_facts == [
         {
             "data": {"1": "hello"},
-            "secret": "**********",
+            "secret": "top-secret-value",
             "delta": "PT30S",
             "raw": "abc",
             "tag": "tag-1",
         }
     ]
-    # Plaintext SecretStr is never exposed into policy facts.
-    assert "top-secret-value" not in json.dumps(seen_facts)
+    # repr(prep) does not dump projected secret facts into logs.
+    assert "top-secret-value" not in repr(prep)
 
 
 async def test_r11_alias_choices_alias_path_and_root_model_consistency() -> None:
@@ -1520,6 +1525,365 @@ async def test_r13_external_schema_errors_never_echo_sensitive_values() -> None:
         assert expected_hint in msg
         assert secret not in msg
     assert not policy_called and not handler_called
+
+
+async def test_r14_non_finite_json_float_overflow_rejected_everywhere() -> None:
+    """R14: JSON floats overflowing to Infinity (1e999, -1e999) are rejected at parse time."""
+    called = False
+
+    class NestedMetric(BaseModel):
+        score: float
+
+    def record_metric(value: float, nested: NestedMetric, raw: Any) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {"value": value, "score": nested.score, "raw": raw}
+
+    class ExternalMetricTool:
+        policy: ToolPolicyLike | None = ToolPolicy()
+
+        @property
+        def definition(self) -> LLMToolDefinition:
+            return LLMToolDefinition(
+                name="ext_metric",
+                parameters={
+                    "type": "object",
+                    "properties": {"v": {"type": "number"}},
+                    "required": ["v"],
+                },
+            )
+
+        async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
+            nonlocal called
+            called = True
+            return LLMToolResult(
+                call_id=call.call_id,
+                name="ext_metric",
+                content=(TextContent(text="ok"),),
+            )
+
+    t_fn = FunctionTool(record_metric, policy=ToolPolicy())
+    t_ext = ExternalMetricTool()
+
+    for idx, bad_json in enumerate(
+        (
+            '{"value": 1e999, "nested": {"score": 1.0}, "raw": 1}',
+            '{"value": -1e999, "nested": {"score": 1.0}, "raw": 1}',
+            '{"value": 1.0, "nested": {"score": 1e999}, "raw": 1}',
+            '{"value": 1.0, "nested": {"score": 1.0}, "raw": {"deep": [1e999]}}',
+        )
+    ):
+        call = LLMToolCall(
+            call_id=f"r14-fn-{idx}", name="record_metric", arguments=bad_json
+        )
+        prep = prepare_tool_call(t_fn, call)
+        assert not prep.is_valid and prep.error is not None and prep.error.is_error
+        assert "finite" in prep.error.content[0].text
+        direct = await t_fn.ainvoke(call)
+        assert direct.is_error and "finite" in direct.content[0].text
+
+    for idx, bad_json in enumerate(('{"v": 1e999}', '{"v": -1e999}')):
+        prep_ext = prepare_tool_call(
+            t_ext,
+            LLMToolCall(
+                call_id=f"r14-ext-{idx}", name="ext_metric", arguments=bad_json
+            ),
+        )
+        assert not prep_ext.is_valid and prep_ext.error is not None
+        assert "finite" in prep_ext.error.content[0].text
+
+    assert not called
+
+    # Finite large float 1e308 remains valid.
+    ok_call = LLMToolCall(
+        call_id="r14-ok",
+        name="record_metric",
+        arguments='{"value": 1e308, "nested": {"score": -1e308}, "raw": [1e308]}',
+    )
+    prep_ok = prepare_tool_call(t_fn, ok_call)
+    assert prep_ok.is_valid
+    assert (await evaluate_tool_policy(t_fn, prep_ok)).action == "allow"
+    res_ok = await execute_tool_call(t_fn, prep_ok)
+    assert not res_ok.is_error
+
+
+async def test_r15_secret_values_evaluated_faithfully_without_outward_leak() -> None:
+    """R15: Policy evaluates real SecretStr/SecretBytes/Secret values without leaking them outward."""
+    executed_keys: list[str] = []
+
+    def call_api(api_key: SecretStr, pin: Secret[int]) -> str:
+        executed_keys.append(api_key.get_secret_value())
+        return f"called-with-len-{len(api_key.get_secret_value())}-pin-{pin.get_secret_value()}"
+
+    policy = ToolPolicy(
+        default="allow",
+        rules=(
+            ToolPolicyRule(
+                id="deny-prod-key",
+                when=FieldCondition(field="args.api_key", op="prefix", value="prod-"),
+                decision="deny",
+                reason="Production API keys are blocked.",
+            ),
+            ToolPolicyRule(
+                id="deny-admin-pin",
+                when=FieldCondition(field="args.pin", op="equals", value=9999),
+                decision="deny",
+                reason="Admin PIN blocked.",
+            ),
+        ),
+    )
+    t = FunctionTool(call_api, policy=policy)
+
+    # 1. Denied production secret key -> policy distinguishes real value and blocks handler.
+    c_deny = LLMToolCall(
+        call_id="r15-deny",
+        name="call_api",
+        arguments='{"api_key": "prod-super-secret-key", "pin": 1}',
+    )
+    p_deny = prepare_tool_call(t, c_deny)
+    d_deny = await evaluate_tool_policy(t, p_deny)
+    assert (
+        d_deny.action == "deny" and d_deny.reason == "Production API keys are blocked."
+    )
+    assert executed_keys == []
+
+    # 2. Denied Secret[int] pin -> real int value matched.
+    c_pin = LLMToolCall(
+        call_id="r15-pin",
+        name="call_api",
+        arguments='{"api_key": "staging-key", "pin": 9999}',
+    )
+    assert (await evaluate_tool_policy(t, prepare_tool_call(t, c_pin))).action == "deny"
+    assert executed_keys == []
+
+    # 3. Allowed staging key -> executes with real SecretStr.
+    c_ok = LLMToolCall(
+        call_id="r15-ok",
+        name="call_api",
+        arguments='{"api_key": "staging-safe-key", "pin": 7}',
+    )
+    p_ok = prepare_tool_call(t, c_ok)
+    assert (await evaluate_tool_policy(t, p_ok)).action == "allow"
+    res_ok = await execute_tool_call(t, p_ok)
+    assert not res_ok.is_error
+    assert res_ok.content == (TextContent(text="called-with-len-16-pin-7"),)
+    assert executed_keys == ["staging-safe-key"]
+
+    # 4. Framework never leaks secret into explain(), repr(), or outward SecretStr return.
+    exp = policy.explain({"args": {"api_key": "prod-super-secret-key", "pin": 1}})
+    assert "prod-super-secret-key" not in exp.model_dump_json()
+    assert "prod-super-secret-key" not in repr(p_deny)
+
+    def return_secret(s: SecretStr) -> SecretStr:
+        return s
+
+    t_ret = FunctionTool(return_secret)
+    res_ret = await t_ret.ainvoke(
+        LLMToolCall(
+            call_id="r15-ret", name="return_secret", arguments='{"s": "my-secret"}'
+        )
+    )
+    assert "my-secret" not in res_ret.content[0].text
+    assert res_ret.content[0].text == '"**********"'
+
+    # 5. Unprojectable SecretBytes (non-UTF-8) succeeds with policy=None, fails closed with policy.
+    def accept_raw(
+        blob: Annotated[str, AfterValidator(lambda _: SecretBytes(b"\xff\xfe"))],
+    ) -> int:
+        return len(blob.get_secret_value())  # type: ignore[attr-defined]
+
+    t_raw = FunctionTool(accept_raw)
+    c_raw = LLMToolCall(call_id="r15-raw", name="accept_raw", arguments='{"blob": "x"}')
+    p_raw = prepare_tool_call(t_raw, c_raw)
+    assert (await evaluate_tool_policy(t_raw, p_raw)).action == "allow"
+    assert (await execute_tool_call(t_raw, p_raw)).content == (TextContent(text="2"),)
+
+    t_raw.policy = ToolPolicy(default="allow")
+    with pytest.raises(ValueError):
+        await evaluate_tool_policy(t_raw, p_raw)
+
+
+async def test_r16_dataclass_aliases_match_schema_and_policy() -> None:
+    """R16: Both Pydantic dataclasses and stdlib dataclasses honor input aliases in policy facts."""
+    executed: list[Any] = []
+
+    @pydantic_dataclass
+    class PydOrder:
+        amount: int = Field(alias="value", serialization_alias="display_value")
+        note: str = Field(
+            default="normal", validation_alias=AliasChoices("memo", "note")
+        )
+        secret_flag: bool = Field(default=False, exclude=True)
+
+        def __post_init__(self) -> None:
+            self._internal_cache = self.amount * 10
+
+    @pydantic_dataclass(
+        config=ConfigDict(alias_generator=lambda s: s.upper(), extra="allow")
+    )
+    class PydUpperOrder:
+        limit: int
+
+    @dataclasses.dataclass
+    class StdOrder:
+        amount: Annotated[int, Field(alias="value")]
+        note: Annotated[str, Field(validation_alias=AliasChoices("memo", "note"))] = (
+            "normal"
+        )
+
+    @dataclasses.dataclass
+    class PlainStdOrder:
+        count: int
+
+    def submit_pyd(order: PydOrder, upper: PydUpperOrder) -> dict[str, Any]:
+        executed.append(("pyd", order.amount, order.note, upper.limit))
+        return {"amount": order.amount, "note": order.note, "limit": upper.limit}
+
+    def submit_std(order: StdOrder, plain: PlainStdOrder) -> dict[str, Any]:
+        executed.append(("std", order.amount, order.note, plain.count))
+        return {"amount": order.amount, "note": order.note, "count": plain.count}
+
+    pyd_policy = ToolPolicy(
+        rules=(
+            ToolPolicyRule(
+                when=FieldCondition(field="args.order.value", op="gt", value=100),
+                decision="deny",
+                reason="Order value too high.",
+            ),
+            ToolPolicyRule(
+                when=FieldCondition(
+                    field="args.order.memo", op="equals", value="urgent"
+                ),
+                decision="ask",
+                reason="Urgent order requires approval.",
+            ),
+            ToolPolicyRule(
+                when=FieldCondition(
+                    field="args.order.secret_flag", op="equals", value=True
+                ),
+                decision="deny",
+                reason="Secret flag denied.",
+            ),
+            ToolPolicyRule(
+                when=FieldCondition(field="args.upper.LIMIT", op="gt", value=50),
+                decision="deny",
+                reason="Upper limit exceeded.",
+            ),
+        )
+    )
+    t_pyd = FunctionTool(submit_pyd, policy=pyd_policy)
+
+    # Schema matches projected keys.
+    pyd_defs = t_pyd.definition.parameters["$defs"]
+    assert {"value", "memo", "secret_flag"} <= set(pyd_defs["PydOrder"]["properties"])
+    assert "LIMIT" in pyd_defs["PydUpperOrder"]["properties"]
+
+    # Deny on aliased amount > 100.
+    p1 = prepare_tool_call(
+        t_pyd,
+        LLMToolCall(
+            call_id="d1",
+            name="submit_pyd",
+            arguments='{"order": {"value": 500}, "upper": {"LIMIT": 10}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_pyd, p1)).action == "deny"
+    # __post_init__ private attribute is NOT leaked into facts when extra != allow.
+    assert p1.arguments is not None and "_internal_cache" not in p1.arguments["order"]
+
+    # Ask on AliasChoices via BOTH "memo" and "note".
+    for raw_note in (
+        '{"memo": "urgent", "value": 10}',
+        '{"note": "urgent", "value": 10}',
+    ):
+        p_note = prepare_tool_call(
+            t_pyd,
+            LLMToolCall(
+                call_id="d2",
+                name="submit_pyd",
+                arguments=f'{{"order": {raw_note}, "upper": {{"LIMIT": 10}}}}',
+            ),
+        )
+        assert (await evaluate_tool_policy(t_pyd, p_note)).action == "ask"
+
+    # Deny on Field(exclude=True) secret_flag.
+    p_flag = prepare_tool_call(
+        t_pyd,
+        LLMToolCall(
+            call_id="d3",
+            name="submit_pyd",
+            arguments='{"order": {"value": 10, "secret_flag": true}, "upper": {"LIMIT": 10}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_pyd, p_flag)).action == "deny"
+
+    # Deny on alias_generator field LIMIT > 50.
+    p_upper = prepare_tool_call(
+        t_pyd,
+        LLMToolCall(
+            call_id="d4",
+            name="submit_pyd",
+            arguments='{"order": {"value": 10}, "upper": {"LIMIT": 99, "extraTag": "x"}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_pyd, p_upper)).action == "deny"
+    assert (
+        p_upper.arguments is not None and p_upper.arguments["upper"]["extraTag"] == "x"
+    )
+
+    # Allowed Pydantic dataclass call executes with real dataclass instances.
+    p_pyd_ok = prepare_tool_call(
+        t_pyd,
+        LLMToolCall(
+            call_id="d5",
+            name="submit_pyd",
+            arguments='{"order": {"value": 25, "note": "ok"}, "upper": {"LIMIT": 10}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_pyd, p_pyd_ok)).action == "allow"
+    assert not (await execute_tool_call(t_pyd, p_pyd_ok)).is_error
+
+    # Stdlib dataclass with Annotated aliases + plain stdlib dataclass.
+    std_policy = ToolPolicy(
+        rules=(
+            ToolPolicyRule(
+                when=FieldCondition(field="args.order.value", op="gt", value=100),
+                decision="deny",
+            ),
+            ToolPolicyRule(
+                when=FieldCondition(field="args.order.memo", op="equals", value="hold"),
+                decision="ask",
+            ),
+            ToolPolicyRule(
+                when=FieldCondition(field="args.plain.count", op="gt", value=5),
+                decision="deny",
+            ),
+        )
+    )
+    t_std = FunctionTool(submit_std, policy=std_policy)
+
+    for raw_args, expected_action in (
+        ('{"order": {"value": 200}, "plain": {"count": 1}}', "deny"),
+        ('{"order": {"value": 10, "note": "hold"}, "plain": {"count": 1}}', "ask"),
+        ('{"order": {"value": 10}, "plain": {"count": 9}}', "deny"),
+    ):
+        p_s = prepare_tool_call(
+            t_std, LLMToolCall(call_id="s-blk", name="submit_std", arguments=raw_args)
+        )
+        assert (await evaluate_tool_policy(t_std, p_s)).action == expected_action
+
+    p_std_ok = prepare_tool_call(
+        t_std,
+        LLMToolCall(
+            call_id="s-ok",
+            name="submit_std",
+            arguments='{"order": {"value": 15, "memo": "go"}, "plain": {"count": 2}}',
+        ),
+    )
+    assert (await evaluate_tool_policy(t_std, p_std_ok)).action == "allow"
+    assert not (await execute_tool_call(t_std, p_std_ok)).is_error
+
+    assert executed == [("pyd", 25, "ok", 10), ("std", 15, "go", 2)]
 
 
 def test_import_isolation_across_agent_models_and_tools() -> None:
