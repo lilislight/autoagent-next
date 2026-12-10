@@ -21,8 +21,8 @@
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收（2026-12-10） |
-| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 2.1 已验收（2026-12-10）；2.2 审查通过，待正式验收；2.3 需求已就绪 |
-| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
+| 2 | Provider 适配层（`providers`） | 否（可并行推进） | 2.1–2.3 已验收（2026-12-10） |
+| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 进入设计讨论 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
 
@@ -40,8 +40,8 @@
 - **目标**：统一 LLMProvider 接口，组合 HTTPX AsyncClient 与 Adapter，支持多模型、多协议连接复用；逐步实现实际协议。
 - **约束**：使用当前已验收 Models 与 Core，不引入厂商 SDK、模型路由、Registry 或自动 Retry；Embedding Provider 暂缓。
 - **Phase 2.1 — 基础设施**：已验收（2026-12-10），代码基线 `7c4f9ae`；[需求](requirements/PHASE2.1.md) · [实现报告](reports/REPORT-PHASE2.1-PROVIDERS.md) · [最终验收](reviews/PHASE2.1-ACCEPTANCE.md)。
-- **Phase 2.2 — 标准 Chat Completions Adapter**：代码审查通过（b0c2cc6），待负责人正式验收；[需求](requirements/PHASE2.2.md)。仅标准必要子集，不要求全模型兼容。
-- **Phase 2.3 — 标准 Responses Adapter**：需求已就绪，待实现；[需求](requirements/PHASE2.3.md)。
+- **Phase 2.2 — 标准 Chat Completions Adapter**：已验收（2026-12-10），代码基线 `b0c2cc6`；[需求](requirements/PHASE2.2.md) · [实现报告](reports/REPORT-PHASE2.2-CHAT-COMPLETIONS.md) · [最终验收](reviews/PHASE2.2-ACCEPTANCE.md)。仅标准必要子集，不要求全模型兼容。
+- **Phase 2.3 — 标准 Responses Adapter**：已验收（2026-12-10），代码基线 `e511551`；[需求](requirements/PHASE2.3.md) · [实现报告](reports/REPORT-PHASE2.3-RESPONSES.md) · [最终验收](reviews/PHASE2.3-ACCEPTANCE.md)。
 - **模型/兼容服务适配**：标准协议之后按实际接入需求处理，不预建扩展框架。
 - **Embedding / SDK / 其他协议**：暂缓，按需另行确定，不预建实现。
 
@@ -49,7 +49,7 @@
 
 - **目标**：建立工具定义与装饰器、Schema 参数校验、`ToolSet` 执行边界、声明式权限策略引擎及运行时上下文注入机制。
 - **约束**：不依赖 `autoagent-core` 未完工能力；不混入产品默认安全策略或宿主审批 UI 逻辑。先输出设计文档评审，确认后再实现。
-- **状态**：待设计。
+- **状态**：Phase 2 基础协议已验收，进入设计讨论。具体分阶段范围与契约待确认。
 
 ### Phase 4 — Core 集成与 Agent 编排（待定义）
 
@@ -63,4 +63,5 @@
 
 1. Phase 1 已验收，保持已确认的精简 Models 契约。
 2. Phase 2.1 已验收，保持组合式 Provider、共享 Client 与最小 Adapter 契约。
-3. Phase 2.2 代码审查通过，待正式验收；按 [PHASE2.3.md](requirements/PHASE2.3.md) 推进标准 Responses，实际模型适配后续按需确定。
+3. Phase 2.2/2.3 已验收，标准协议基础开发结束；模型/兼容服务差异后续按需适配。
+4. 进入 Phase 3 Tools 设计讨论，先明确基础工具定义/执行、工具集合与权限策略的职责和范围，再编写阶段需求。
