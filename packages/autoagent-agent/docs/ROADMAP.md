@@ -20,7 +20,7 @@
 
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
-| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 需求已精简，待重新实现 |
+| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 重建设计已确认，待实现与 Core 集成验证 |
 | 2 | Provider 适配层（`providers`） | 否（可并行推进） | 待设计 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
@@ -30,10 +30,10 @@
 
 ### Phase 1 — 模型与多模态契约（`models`）
 
-- **目标**：建立基础、精简、厂商中立且可扩展的统一数据契约，涵盖请求/响应、消息与工具调用/结果项、多模态内容与来源、流式 Discriminated Union、Embedding 模型与轻量结构化输出解析。
-- **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；保持代码精简，不做过度防御性校验与参数过滤。
-- **状态**：需求已精简，待 Coding Agent 抛弃旧版过重实现并按新版需求重新实现，完成后再行评审与验收。
-- **资料**：[阶段需求](requirements/PHASE1.md) · [初版评审记录](reviews/PHASE1-REVIEW.md)。
+- **目标**：建立基础、精简、厂商中立且可扩展的统一数据契约，涵盖请求/响应、消息与工具调用/结果项、基础文本与多模态内容、流式 Discriminated Union、Embedding 模型与轻量结构化输出解析。
+- **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；使用当前 Core 公开 ValueContract/Workflow/Stream 验证兼容；保持精简，不做过度防御性校验。
+- **状态**：agent-rebuild 重建设计已确认；待按新契约调整 Models 并完成真实 Core 集成验证，尚未验收。
+- **资料**：[阶段需求](requirements/PHASE1.md) · [历史初版评审（仅参考）](reviews/PHASE1-REVIEW.md)。
 
 ### Phase 2 — Provider 适配层（`providers`）
 
@@ -57,5 +57,5 @@
 
 ## 5. 下一步
 
-1. 由 Coding Agent 依据新版 [PHASE1.md](requirements/PHASE1.md) 与 [DESIGN.md](DESIGN.md) §4 抛弃旧实现并完成 Phase 1（`models`）精简重写。
-2. 对新版 Phase 1 实现进行评审与验收，通过后进入 Phase 2（`providers`）设计阶段。
+1. 由 Coding Agent 依据新版 [PHASE1.md](requirements/PHASE1.md) 与 [DESIGN.md](DESIGN.md) §4 调整 Phase 1（`models`）并验证真实 Core Workflow/Stream。
+2. 以代表性测试与实际集成为依据验收 Phase 1，通过后进入 Phase 2（`providers`）设计；不开展无实际需求的重复修复。
