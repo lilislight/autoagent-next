@@ -347,3 +347,126 @@ uv run python packages/autoagent-core/benchmarks/core-simplification/run_simplif
 2. **Live Context & Atomic Patch 适配**：正式 Recovery 只需持久化当前 Live Context 顶层映射（或增量记录 `OutputBinding` 实际提交的 `sets` / `deleted` Patch），无需历史 Context 版本或 COW 树。
 3. **编码失败与执行解耦**：正式 Phase 4.4 引入 Codec 时，对于普通执行合法但不可序列化的对象（如自定义类、闭包、循环引用等），应在 Checkpoint / 记录编码边界明确报告序列化失败，绝不反过来限制未开启持久化或普通内存执行路径。
 4. **独立原型未受影响**：旧基线 Phase 4.4.0 原型工作区（`core-recovery-prototype`）保持完全未触碰；待本次 Core Simplification 验收合入后，正式 Phase 4.4 再基于新数据模型重新核对最小状态与复测选型。
+
+---
+
+## 13. Review Fix 记录（依据 `CORE-SIMPLIFICATION-REVIEW-FIX.md`）
+
+| 项目 | 值 |
+| --- | --- |
+| 审查依据 | [`CORE-SIMPLIFICATION-REVIEW-FIX.md`](../reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)（基线 `88303d9`） |
+| Review Fix 代码提交 SHA | `f4d47bf8b98b3c00aa209ca3c393375f827ab3ef`（`src` 树 `cd63a6e`） |
+| 源码总行数（`packages/autoagent-core/src`） | **6,285 行**（29 文件；相对 `f46ae4f` 净 `-4` 行，相对 4.3.1 累计 `-895` 行 / `-12.5%`） |
+| 复测 Benchmark 脚本与数据 | [`run_simplification_bench_v2.py`](../../benchmarks/core-simplification/run_simplification_bench_v2.py)、`v2-*.json`（历史脚本及原 4 份 JSON 完整保留未覆盖） |
+
+### 13.1 逐项修复内容
+
+1. **R1（已撤销）**：严格遵循文档澄清，不增加任何针对 Live Context、动态 Mapping 或 Event 业务对象的递归扫描、复制、冻结或序列化机制。
+2. **R2（调用协议与业务类型元数据解耦）**：
+   - [`contract.py`](../../src/autoagent/core/contract.py)：以 `inspect_callable()`（仅检查可调用与签名）和 `resolve_annotation()`（按单个注解独立解析，`None → type(None)`，字符串前向引用通过单字段 `get_type_hints` 独立求值并在解析失败时保留原始字符串）替代原整体 `callable_signature()`，彻底消除“一个未解析业务参数导致可解析 Stream 返回注解失效”或“未规范化 `None` 参数注解被误判为零参”的问题。
+   - [`compiler/ir.py`](../../src/autoagent/core/compiler/ir.py)：为 `NodeIR` 新增 `accepts_input`（`bool(self.entry.inputs)`）与 `is_streaming`（源自 `HandlerIR.stream_kind`），均严格由实际签名/生成器协议推导，不再依赖 `OperatorContract.input is not None` 或 `chunk is not None`；`WorkflowIR.control_edges` 同步改为读取 `nodes[edge.target].accepts_input`。
+   - [`compiler/compiler.py`](../../src/autoagent/core/compiler/compiler.py) 与 [`runtime/runtime.py`](../../src/autoagent/core/runtime/runtime.py)：`_operator()`、`_handler()`、`compile()`、`_entry_input()`、`_prepare_node()` 统一以 `HandlerIR` 推导的 `accepts_input` / `is_streaming` 作为唯一执行协议来源，同时保留显式 `OperatorContract` 与真实 Arity/Stream 的一致性检查。
+3. **R3（删除 Condition / OutputBinding 静态返回注解限制）**：
+   - 删除 `compiler/compiler.py` 中的 `_is_output_binding_return()`、未使用的 `ContextPatch` 导入以及对 `Condition`、`OutputBinding` 的静态返回注解白名单检查；`Literal[True]` 或任意业务/未解析返回注解均不再阻断编译，运行时仍保留 `bool` 与 `ContextPatch | None` 实际返回值协议检查。
+   - `_hook()` 仅校验同步非生成器与 Arity，不再解析任何业务类型注解；仅在需要保留返回元数据的 `StreamReducer.finish` 与 `Aggregation` 上通过 `_hook_return()` 独立提取返回注解。
+4. **R4（统一 `ErrorInfo` 构建，移除 `event_error()`）**：
+   - [`errors.py`](../../src/autoagent/core/errors.py) 新增 `error_code(exc)`：仅保留 `type(code) is str` 的 `code`，缺失或非字符串统一置为 `None`（绝不调用任意对象的 `str()`）。
+   - `executor/unit.py::ExecutionFailure.__init__` 与 `runtime/runtime.py::_failure_info` 统一使用 `error_code()`。
+   - 删除 `_event_recording.py::event_error()`、未使用的 `dataclasses.replace` 导入及 `runtime.py` / `_event_recording.py` 中全部 7 处二次清洗调用；同一错误在 `InvocationResult`、`RuntimeEvent`、`UserEventMapper` 中保持完全一致的 `ErrorInfo`。
+5. **R5（局部清理）**：
+   - 删除 `runtime/runtime.py::_prepare_node()` 已无用途的 `workflow: WorkflowIR` 参数及调用传参。
+   - 恢复 `runtime/result.py::SuspensionInfo.request` 的 `field(repr=False)`。
+   - 更新 `errors.py::ContractError`、`runtime/result.py::Observation` 与 `InvocationResult` 的过时 docstring，清晰区分业务对象引用与结构性边界快照。
+   - 保持 `values.py` 原路径与零运行时第三方依赖（`dependencies = []`）。
+6. **R7（README 同步）**：精简重写 [`packages/autoagent-core/README.md`](../../README.md)（英文），移除已废弃的 `ValueContract`、`JsonValue`、`serialize_value`/`deserialize_value`、DTO 限制与旧 COW 示例，同步展示原生对象、`ContextPatch`、`Invocation` 控制、统一 `EventSink` 与标准 `uv` 开发命令。
+
+### 13.2 代码清理与源码统计勘误
+
+- **本次删除清单**：`contract.py::callable_signature`、`compiler/compiler.py::_is_output_binding_return` 及 `ContextPatch` 导入、`_event_recording.py::event_error` 及 `replace` 导入、`runtime/runtime.py::_prepare_node` 冗余 `workflow` 参数、全部 7 处 `event_error(...)` 调用。
+- **全局搜索复核**：对 `packages/autoagent-core/src/` 搜索 `_FrozenModel|_FrozenList|_OwnedMap|_MappingEdit|_ListEdit|ValueContract|JsonValue|serialize_value|deserialize_value|own_value|detach_validated|_detach_typed|materialize|typed_record|shares_validated_input|event_data|event_error|_is_output_binding_return|callable_signature|pydantic|typing_extensions`，结果为 **0 命中**。
+- **§8.1 单文件行数勘误与精确演进**（原 §8.1 总行数 `6,289` 准确，但下方 5 个单文件示例行数存在笔误，现以 `git show` 精确核对如下）：
+
+| 文件（相对 `autoagent/core/`） | 4.3.1 (`1c573ae`) | 4.3.3 (`f80908b`) | 初版 (`f46ae4f`) | 最终修复 (`f4d47bf`) |
+| --- | ---: | ---: | ---: | ---: |
+| `values.py` | 471 | 329 | 56 | 56 |
+| `contract.py` | 363 | 354 | 66 | 78 |
+| `compiler/compiler.py` | 553 | 568 | 449 | 427 |
+| `compiler/ir.py` | 175 | 175 | 161 | 171 |
+| `executor/node.py` | 125 | 120 | 86 | 86 |
+| `executor/unit.py` | 389 | 389 | 375 | 375 |
+| `_event_recording.py` | 509 | 508 | 501 | 492 |
+| `errors.py` | 55 | 55 | 55 | 61 |
+| `runtime/runtime.py` | 1,373 | 1,368 | 1,361 | 1,360 |
+| **全 `src/` 合计（29 文件）** | **7,180** | **7,060** | **6,289** | **6,285** |
+
+### 13.3 回归测试与全量验证结果
+
+新增 / 更新回归测试：
+- `test_compiler.py::test_single_arg_none_annotation_with_unresolved_return_keeps_one_arg_protocol`（不启用 `future annotations` 下的 `def execute(data: None) -> "UnknownType"` 单参执行与元数据区分、显式 `OperatorContract(type(None), ...)` 与零参对比）。
+- `test_compiler.py::test_output_binding_and_condition_skip_static_return_annotation_checks`（覆盖 `Literal[True]`、未解析前向引用、非协议返回注解可编译，以及运行时非法返回值仍按 `condition` / `output_binding` 报 `ContractError`）。
+- `test_contract.py::test_stream_return_annotation_resolves_independently_of_unresolved_param`（启用 `future annotations` 下的同步/异步非生成器流式返回注解独立解析、流式 Continuation、端到端执行与缺失 `Stream` 拒绝）。
+- `test_contract.py::test_suspension_info_repr_omits_request_payload`（验证 `SuspensionInfo.request` 恢复 `repr=False`）。
+- `test_events.py::test_error_info_code_is_consistent_across_result_and_events`（覆盖 `str` `code`、缺失 `code`、非 `str` `int` / 循环列表 `code`，验证 `Result`、`OperatorCallFailed`、`NodeFailed`、`InvocationFailed` 与 `UserEventMapper(error)` 一致性，且 `_event_recording` 无 `event_error`）。
+
+在 `f4d47bf` 上实测结果：
+
+| 验证命令 | 结果 |
+| --- | --- |
+| `uv run pytest packages/autoagent-core/tests` | **669 passed**（3.53s，0 skipped） |
+| `uv run --isolated --package autoagent-core --with pytest --with pytest-asyncio pytest packages/autoagent-core/tests` | **664 passed, 5 skipped**（3.32s，零运行时第三方依赖） |
+| `uv run --isolated --package autoagent-core --with pytest --with pytest-asyncio --with pydantic pytest packages/autoagent-core/tests` | **669 passed**（3.42s，0 skipped） |
+| `uv run pytest` | **669 passed**（3.46s） |
+| `uv run ruff check .` | **All checks passed!** |
+| `uv run ruff format --check packages/autoagent-core/src packages/autoagent-core/tests packages/autoagent-core/benchmarks/core-simplification` | **48 files already formatted**（全仓 `ruff format --check .` 仍仅提示 4 份历史只读文档的代码块，未触碰） |
+| `uv build --package autoagent-core` | 成功产出 `autoagent_core-0.1.0.tar.gz` 与 `autoagent_core-0.1.0-py3-none-any.whl` |
+
+### 13.4 R6 补强后四基线复测结果（`run_simplification_bench_v2.py`）
+
+- **产物文件**（均记录 `script="run_simplification_bench_v2.py"`、准确 SHA / `src_tree`、`measurement_boundary`、样本与 `verified_summary`）：
+  - [`v2-baseline-4.3.1-1c573ae.json`](../../benchmarks/core-simplification/v2-baseline-4.3.1-1c573ae.json)（`peak_rss=204.16 MiB`）
+  - [`v2-baseline-4.3.2-54b8926.json`](../../benchmarks/core-simplification/v2-baseline-4.3.2-54b8926.json)（`peak_rss=203.87 MiB`）
+  - [`v2-baseline-4.3.3-f80908b.json`](../../benchmarks/core-simplification/v2-baseline-4.3.3-f80908b.json)（`peak_rss=167.23 MiB`）
+  - [`v2-candidate-simplification-f4d47bf.json`](../../benchmarks/core-simplification/v2-candidate-simplification-f4d47bf.json)（`peak_rss=142.34 MiB`）
+- **等价性校验结论**：全部 33 项工作负载 + 2,000 轮循环 `weakref` 驻存检查在 4 个版本上 **100% 通过**，`status=="completed"`、`errors==()`、确定性业务输出摘要以及 `runtime_events` / `user_events` 计数在四版本间完全一致；未发现旧 Benchmark 存在静默失败或结果不等价。
+- **综合对比**：**33/33 项全部提速**；相对 4.3.1 中位耗时变化 **-74.26%**，相对 4.3.2 **-74.06%**，相对 4.3.3 **-66.43%**；整进程峰值 RSS `204.16 → 142.34 MiB`（-61.82 MiB）；2,000 轮循环驻存 `alive_prior_items_at_exit=0`、`alive_items_after_release=0`、`tm_peak=304,823 B`。
+
+| 工作负载 | 模式 | 等价结果校验 | 4.3.1 (ms) | 4.3.2 (ms) | 4.3.3 (ms) | Final `f4d47bf` (ms) | vs 4.3.1 | vs 4.3.3 | Events (RT/User) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scalar_chain_2k` | `off` | `n1999=2000` | 68.48 | 70.23 | 67.27 | 63.16 | 1.08x (-7.8%) | 1.07x (-6.1%) | 0/0 |
+| `scalar_chain_2k` | `basic` | `n1999=2000` | 96.92 | 94.45 | 94.06 | 91.12 | 1.06x (-6.0%) | 1.03x (-3.1%) | 6002/0 |
+| `scalar_chain_2k` | `standard` | `n1999=2000` | 116.83 | 117.44 | 115.70 | 111.18 | 1.05x (-4.8%) | 1.04x (-3.9%) | 10002/0 |
+| `scalar_chain_2k` | `full` | `n1999=2000` | 117.35 | 117.94 | 115.07 | 111.67 | 1.05x (-4.8%) | 1.03x (-3.0%) | 10002/0 |
+| `structured_chain_2k` | `off` | `n1999.count=2000` | 137.28 | 136.16 | 111.45 | 74.34 | 1.85x (-45.8%) | 1.50x (-33.3%) | 0/0 |
+| `structured_chain_2k` | `full` | `n1999.count=2000` | 195.03 | 194.90 | 169.29 | 132.29 | 1.47x (-32.2%) | 1.28x (-21.9%) | 12001/0 |
+| `large_object_chain_100` | `off` | `n99.rows=500` | 545.25 | 561.28 | 241.66 | 3.54 | 154.16x (-99.4%) | 68.33x (-98.5%) | 0/0 |
+| `large_object_chain_100` | `full` | `n99.rows=500` | 547.39 | 568.73 | 246.61 | 6.13 | 89.29x (-98.9%) | 40.23x (-97.5%) | 502/0 |
+| `large_object_fanout_32` | `off` | `32x1999` | 122.71 | 127.41 | 40.30 | 0.91 | 134.27x (-99.3%) | 44.10x (-97.7%) | 0/0 |
+| `large_object_fanout_32` | `full` | `32x1999` | 123.04 | 129.28 | 41.35 | 1.54 | 80.07x (-98.8%) | 26.91x (-96.3%) | 136/0 |
+| `map_1k` | `off` | `len=1000,last_v=1998` | 15.10 | 15.10 | 9.85 | 1.59 | 9.49x (-89.5%) | 6.19x (-83.8%) | 0/0 |
+| `map_10k` | `off` | `len=10000,last_v=19998` | 142.63 | 143.35 | 91.06 | 10.48 | 13.60x (-92.6%) | 8.68x (-88.5%) | 0/0 |
+| `map_10k` | `basic` | `len=10000,last_v=19998` | 143.02 | 144.09 | 91.88 | 10.58 | 13.52x (-92.6%) | 8.68x (-88.5%) | 5/0 |
+| `map_10k` | `standard` | `len=10000,last_v=19998` | 211.56 | 212.77 | 150.30 | 62.21 | 3.40x (-70.6%) | 2.42x (-58.6%) | 20005/0 |
+| `map_10k` | `full` | `len=10000,last_v=19998` | 216.63 | 213.73 | 151.01 | 62.14 | 3.49x (-71.3%) | 2.43x (-58.8%) | 20005/0 |
+| `map_100k` | `off` | `len=100000,last_v=199998` | 1586.33 | 1605.96 | 957.01 | 148.68 | 10.67x (-90.6%) | 6.44x (-84.5%) | 0/0 |
+| `map_aggregate_10k` | `off` | `sum=99990000` | 146.59 | 146.38 | 95.28 | 10.47 | 14.00x (-92.9%) | 9.10x (-89.0%) | 0/0 |
+| `stream_dict_100k` | `off` | `sum=299995` | 327.93 | 325.32 | 251.38 | 84.40 | 3.89x (-74.3%) | 2.98x (-66.4%) | 0/0 |
+| `stream_model_100k` | `off` | `sum=299995` | 1130.65 | 1152.45 | 644.02 | 143.24 | 7.89x (-87.3%) | 4.50x (-77.8%) | 0/0 |
+| `nested_dto_10k` | `off` | `len=10000,last_score=10000` | 839.15 | 838.49 | 435.55 | 43.60 | 19.25x (-94.8%) | 9.99x (-90.0%) | 0/0 |
+| `nested_dto_10k` | `full` | `len=10000,last_score=10000` | 932.94 | 931.77 | 532.20 | 100.32 | 9.30x (-89.2%) | 5.31x (-81.2%) | 20005/0 |
+| `repeated_references_dag` | `off` | `n199=233` | 15.44 | 15.51 | 13.11 | 8.16 | 1.89x (-47.1%) | 1.61x (-37.7%) | 0/0 |
+| `context_small_patch_200` | `off` | `n199=598` | 10.91 | 10.36 | 9.66 | 8.28 | 1.32x (-24.1%) | 1.17x (-14.2%) | 0/0 |
+| `context_small_patch_200` | `full` | `n199=598` | 17.29 | 16.80 | 15.76 | 14.29 | 1.21x (-17.3%) | 1.10x (-9.3%) | 1401/0 |
+| `context_large_value_write` | `off` | `n19.rows=2000` | 350.61 | 402.30 | 431.10 | 21.60 | 16.23x (-93.8%) | 19.96x (-95.0%) | 0/0 |
+| `context_large_value_write` | `full` | `n19.rows=2000` | 350.17 | 403.44 | 432.71 | 21.87 | 16.01x (-93.8%) | 19.78x (-94.9%) | 141/0 |
+| `retry_suspend_respond_500` | `off` | `500_rounds_sum=124750` | 65.06 | 65.02 | 58.14 | 47.28 | 1.38x (-27.3%) | 1.23x (-18.7%) | 0/0 |
+| `retry_suspend_respond_500` | `standard` | `500_rounds_sum=124750` | 113.69 | 114.06 | 107.42 | 88.65 | 1.28x (-22.0%) | 1.21x (-17.5%) | 7000/0 |
+| `result_and_event_read_100` | `off` | `32+100x500=50032` | 839.36 | 885.62 | 332.87 | 4.15 | 202.07x (-99.5%) | 80.14x (-98.8%) | 0/0 |
+| `result_and_event_read_100` | `full` | `32+100x500=50032` | 845.07 | 880.21 | 338.69 | 7.31 | 115.53x (-99.1%) | 46.30x (-97.8%) | 638/0 |
+| `user_event_mapper_map_10k` | `user+off` | `len=10000,user_events=10000` | 201.42 | 202.61 | 145.91 | 57.60 | 3.50x (-71.4%) | 2.53x (-60.5%) | 0/10000 |
+| `user_event_mapper_map_10k` | `user+standard` | `len=10000,user_events=10000` | 283.30 | 284.55 | 227.16 | 112.93 | 2.51x (-60.1%) | 2.01x (-50.3%) | 20005/10000 |
+| `long_loop_2k` | `off` | `exit=2000` | 191.26 | 191.42 | 182.34 | 168.40 | 1.14x (-12.0%) | 1.08x (-7.6%) | 0/0 |
+
+### 13.5 剩余说明
+
+- 原 §11.1 中的第 1 项（`event_error` 清洗）与第 3 项（`README.md` 同步）已由本次 R4 与 R7 全部解决；第 2 项（`OperatorContract` 命名是否保持或未来调整）仍按 §11.1 留待最终 Review 确认。
+- 原 4.3.3 Pydantic `_detach_typed` 隔离缺陷、新旧数据所有权契约变化及预构造输入不计入 `tracemalloc` 峰值等披露继续有效。
