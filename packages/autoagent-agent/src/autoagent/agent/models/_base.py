@@ -1,9 +1,9 @@
-"""Base model for AutoAgent Agent data contracts."""
+"""Shared Pydantic base model for AutoAgent Agent data contracts."""
 
 from pydantic import BaseModel, ConfigDict
 
 
 class Model(BaseModel):
-    """Shallow-immutable contract model with strict extra-field rejection."""
+    """Mutable data-only base model aligned with AutoAgent Core contracts."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_default=True)
