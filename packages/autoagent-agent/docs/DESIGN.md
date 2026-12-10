@@ -212,7 +212,7 @@ Provider 提供基于统一 Models 的异步模型调用能力。采用组合式
 
 调用者选择 Provider 和 Adapter；不按模型名自动识别协议，不提供 Registry、Resolver、路由、Fallback、Retry、模型能力数据库或并发调度。Provider 不感知 Core Runtime、Workflow、Invocation、Session 等上层机制。
 
-Phase 2.1 基础设施已验收。Phase 2.2 实现标准 Chat Completions 基础协议，Phase 2.3 暂定实现标准 Responses 协议；具体模型、服务的协议变体与兼容扩展在实际接入时再设计。Embedding Models 保留，但 Embedding Provider 暂缓；不接入厂商 SDK 或 LiteLLM。
+Phase 2.1 基础设施已验收。Phase 2.2 实现标准 Chat Completions 基础协议，Phase 2.3 实现标准 Responses 协议；具体模型、服务的协议变体与兼容扩展在实际接入时再设计。Embedding Models 保留，但 Embedding Provider 暂缓；不接入厂商 SDK 或 LiteLLM。
 
 ### 5.2 统一调用接口（`base.py`）
 
@@ -404,6 +404,17 @@ Usage 映射 prompt_tokens → input_tokens、completion_tokens → output_token
 #### 5.9.6 验证
 
 用标准协议 JSON/SSE fixtures、HTTPX MockTransport 验证请求编码、普通响应、交叉多工具增量、末尾 Usage、工具结果回传与真实 Core Workflow 普通/流式多轮组合。保持原有 Provider 生命周期与错误语义，不为协议实现修改 Core/Models 或引入依赖。真实 API smoke test 仅在凭证和环境可用时执行并记录，不要求多个模型兼容性测试。具体需求见 [PHASE2.2.md](requirements/PHASE2.2.md)。
+
+### 5.10 标准 Responses Adapter（Phase 2.3）
+
+延续 AD-003，新增 `providers/adapters/responses.py`，由 adapters/__init__.py 公开 `ResponsesAdapter(*, path="responses")`，遵循现有 LLMAdapter 三个方法。使用 HTTPX POST JSON/SSE，不持有 Client 或单次调用状态，不修改 ChatCompletionsAdapter、Models、Provider 基础设施和 Core。标准必要子集：文本、user 图片、Function Tool Calling、标准 Reasoning Item 往返、Usage、JSON Schema、Streaming。不覆盖所有模型或兼容服务。
+
+- Request：model/input/instructions/tools/temperature/top_p/max_output_tokens 直接映射；Function Tool 采用平铺结构；output_schema 映射 text.format.json_schema（type=json_schema、name=response、schema 原样传递），不自动改写 Schema、不启用 strict。Function Tool 显式 strict=false，避免服务端默认严格参数模式改变普通 Schema 语义。provider_options 浅层覆盖，原生 input/tools/text 覆盖时跳过对应通用转换，stream 由调用方法决定。不自动添加 store、include、reasoning、previous_response_id、conversation 或其他服务端会话配置。
+- Items：保持输入输出原始顺序，message/function_call/function_call_output/reasoning 分别对应 LLMMessage/LLMToolCall/LLMToolResult/LLMReasoning，无需 Chat Assistant 分组。图片用 input_image data URL；工具参数原始字符串不解析，工具结果用文本 output，call_id 与原生 item id 分离。
+- Native：标准 Responses reasoning 是原生协议 Item，不是厂商兼容扩展。完整原始 reasoning item 保存在 LLMReasoning.native（协议标识 openai.responses 与 data 字典），同协议历史按原样回传，保留 id、summary、encrypted_content 等，不伪造加密数据或 reasoning item。可见 summary 转成 text（没有则 None）。Message/ToolCall 仅保留实际回放所需的原生 id/status、标准 message phase 等字段；正常 DTO 的 text/name/arguments/call_id 权威，不被旧 native 覆盖。拒答转为可见 TextContent，必要时保留原生类型以正确回放。无通用 native 框架、连接身份检查或跨协议历史转换。
+- Response：直接按 output 顺序解码。completed 有 Function ToolCall → tool_calls，否则 stop；incomplete 按 reason 映射 max_output_tokens→length、content_filter→content_filter、未知原因原值（缺失则 incomplete），保留可表达的部分结果及原始 status/incomplete_details。failed/cancelled 或远端 error 为 ProviderAPIError；普通非终态响应不视为成功，不实现后台轮询。标准 Usage 直接映射，缺失保持 None。
+- Streaming：按标准事件输出文本、拒答、推理 summary、工具参数 Delta 与 output_item.done 的完整 Item；item_key 使用协议 item_id，内容索引保持对应。response.completed / response.incomplete 的完整 response 为最终权威结果，复用 parse_response，不从 delta 重建完整 Response，不要求 [DONE]；如果终态前缺失某些 Item done 事件，可从最终 output 补发未产生的 Item，不重复发已发 Item。response.failed/error 或截断无终态不伪造 Completed。保留最终 reasoning 数据，不使用可能不完整的 output_item.added 原生数据作历史。
+- 具体验收与原生字段映射见 [PHASE2.3.md](requirements/PHASE2.3.md)。后续根据真实需求另行设计厂商差异、服务端会话及高级工具。
 
 ## 6. 工具与权限策略（`tools`）
 
