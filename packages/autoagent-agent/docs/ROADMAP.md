@@ -22,7 +22,7 @@
 | --- | --- | --- | --- |
 | 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收（2026-12-10） |
 | 2 | Provider 适配层（`providers`） | 否（可并行推进） | 2.1–2.3 已验收（2026-12-10） |
-| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 3.1 已验收（2026-12-10）；3.2 设计已确认，待实现 |
+| 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 3.1–3.2 已验收；3.3 进入设计讨论 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
 | 5 | 长对话历史与上下文工程 | 视编排接口而定 | 待定义 |
 
@@ -50,8 +50,8 @@
 - **目标**：建立独立工具定义与执行、ToolSet 集合管理及独立权限策略。外部依赖优先使用普通 Python 机制，不预建 Context 注入框架。
 - **约束**：不依赖 `autoagent-core` 未完工能力；不混入产品默认安全策略或宿主审批 UI 逻辑。先输出设计文档评审，确认后再实现。
 - **Phase 3.1 — Tool 基础能力**：已验收（2026-12-10），代码基线 `85e2c46`；[需求](requirements/PHASE3.1.md) · [实现报告](reports/REPORT-PHASE3.1-TOOLS.md) · [最终验收](reviews/PHASE3.1-ACCEPTANCE.md)。Tool Protocol、FunctionTool、@tool，参数 Schema/解析校验、执行、结果转换；取消 PreparedToolCall。
-- **Phase 3.2 — ToolSet**：设计已确认，待实现；[需求](requirements/PHASE3.2.md)。纯集合、同名拒绝、分组组合、动态增删与执行时查找。
-- **Phase 3.3 — Tool Policy**：待设计，独立权限判断与规则；审批执行编排留上层。
+- **Phase 3.2 — ToolSet**：已验收（2026-12-11），代码基线 `dba953f`；[需求](requirements/PHASE3.2.md) · [实现报告](reports/REPORT-PHASE3.2-TOOLSET.md) · [最终验收](reviews/PHASE3.2-ACCEPTANCE.md)。纯集合、同名拒绝、分组组合、动态增删与执行时查找。
+- **Phase 3.3 — Tool Policy**：进入设计讨论，独立权限判断与规则；审批执行编排留上层。
 
 ### Phase 4 — Core 集成与 Agent 编排（待定义）
 
@@ -66,4 +66,4 @@
 1. Phase 1 已验收，保持已确认的精简 Models 契约。
 2. Phase 2.1 已验收，保持组合式 Provider、共享 Client 与最小 Adapter 契约。
 3. Phase 2.2/2.3 已验收，标准协议基础开发结束；模型/兼容服务差异后续按需适配。
-4. Phase 3.1 已验收，按 AD-005 完成简化 Core 兼容迁移（合并后完整测试待复验）；按 [PHASE3.2.md](requirements/PHASE3.2.md) 实现 ToolSet 并验证当前 Core 基线，随后确定 Phase 3.3 Policy 契约。
+4. Phase 3.1–3.2 已验收；简化 Core 合并基线复验 713 项通过，Phase 3.2 实现后 717 项通过（实现报告）。进入 Phase 3.3 Tool Policy 设计讨论，保持现有 Tool/ToolSet 职责边界。
