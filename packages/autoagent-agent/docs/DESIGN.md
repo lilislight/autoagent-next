@@ -212,7 +212,7 @@ Provider 提供基于统一 Models 的异步模型调用能力。采用组合式
 
 调用者选择 Provider 和 Adapter；不按模型名自动识别协议，不提供 Registry、Resolver、路由、Fallback、Retry、模型能力数据库或并发调度。Provider 不感知 Core Runtime、Workflow、Invocation、Session 等上层机制。
 
-Phase 2.1 实现基础设施，用测试用 Adapter 验证执行链。Phase 2.2/2.3 暂定分别实现 Chat Completions 与 Responses，具体协议契约届时确定。Embedding Models 保留，但 Embedding Provider 暂缓；不接入厂商 SDK 或 LiteLLM。
+Phase 2.1 基础设施已验收。Phase 2.2 实现标准 Chat Completions 基础协议，Phase 2.3 暂定实现标准 Responses 协议；具体模型、服务的协议变体与兼容扩展在实际接入时再设计。Embedding Models 保留，但 Embedding Provider 暂缓；不接入厂商 SDK 或 LiteLLM。
 
 ### 5.2 统一调用接口（`base.py`）
 
@@ -272,7 +272,7 @@ class HTTPLLMProvider:
 
 以上为最小公开契约。HTTPRequestSpec 为普通 dataclass，不需要 Pydantic、冻结或校验器；path 使用服务端相对 API 路径，query 传递 HTTPX 支持的普通查询值，不引入任意 JSON 到 URL 的自定义转换。使用 HTTPX 原生 URL 解析、请求参数、认证和连接管理；不编写 URL 拼接/规范化工具。Adapter 可保存稳定协议配置，但不得在实例上共享单次调用的可变状态，不持有 Client/凭证、不执行网络请求。传入原 Request 用于解析上下文（如响应未携带 model）；不增加上下文包装、统一 parse_error、provider_id 参数或强制传入响应 Header。后续真实协议如需扩展，以具体用例为依据。
 
-HTTP Provider 不理解 Models 的业务字段，不处理 provider_options、native、JSON Schema 或具体厂商 SSE 事件。协议编码、provider_options 浅层合并（可覆盖通用编码字段，调用模式最终由方法决定）、原生数据回放、Usage、协议终态及必要的外部协议验证归 Adapter 负责。具体协议映射本阶段不实现。不要重复验证可信 Adapter 的内部输出、增加通用 Chunk 状态机或猜测模型能力。
+HTTP Provider 不理解 Models 的业务字段，不处理 provider_options、native、JSON Schema 或具体厂商 SSE 事件。协议编码、provider_options 浅层合并（可覆盖通用编码字段，调用模式最终由方法决定）、原生数据回放、Usage、协议终态及必要的外部协议验证归 Adapter 负责。具体协议映射按后续阶段逐步实现。不要重复验证可信 Adapter 的内部输出、增加通用 Chunk 状态机或猜测模型能力。
 
 ### 5.4 HTTP Client 生命周期与连接复用
 
@@ -331,11 +331,79 @@ async def iter_sse_events(
 
 ### 5.8 模块组织与 Core 集成
 
-本阶段仅建立 providers/__init__.py、base.py、http.py、errors.py、sse.py；依赖增加 HTTPX，不引入第三方模型 SDK。实际协议开始实现时再建立 adapters/ 等目录，不提前生成空模块。顶层 autoagent.agent 与 models 不主动导入 Provider 实现、不创建 Client。
+Phase 2.1 建立 providers/__init__.py、base.py、http.py、errors.py、sse.py；依赖增加 HTTPX，不引入第三方模型 SDK。Phase 2.2 新增 adapters/ 目录及首个实际协议 Adapter，不提前生成其他空模块。顶层 autoagent.agent 与 models 不主动导入 Provider 实现、不创建 Client。
 
 Provider 是普通 Python 外部依赖。使用闭包或绑定方法构造 Core Operator，直接传递 LLMRequest/LLMResponse/LLMStreamChunk。复用 Core StreamReducer，不增加 ProviderOperator、Runtime 桥接层或 Context 存储机制。实际 Core 验证使用 MockTransport 和测试用 Adapter，不需要真实 API Key。
 
 Phase 2.1 实现与验收见 [PHASE2.1.md](requirements/PHASE2.1.md)。
+
+### 5.9 标准 Chat Completions Adapter（Phase 2.2）
+
+#### 5.9.1 定位与范围
+
+采用基础协议实现 + 按需扩展的方向（方案 C）。本阶段只实现标准 OpenAI Chat Completions 的必要子集，不保证所有 OpenAI 模型或兼容服务都能调用。协议正确性与具体模型能力、厂商兼容性分开。实际差异出现后再决定直接映射、局部继承、组合或独立 Adapter，不预先定义公共扩展点、BaseAdapter、CompatibilityConfig、ModelProfile、插件、模型名匹配或参数能力表。
+
+新增 `providers/adapters/__init__.py` 和 `providers/adapters/chat_completions.py`，公开 `ChatCompletionsAdapter`。保持 Phase 2.1 LLMAdapter / HTTPLLMProvider 契约及 Phase 1 Models 不变。
+
+```python
+class ChatCompletionsAdapter:
+    def __init__(self, *, path: str = "chat/completions") -> None: ...
+
+    def build_request(
+        self, request: LLMRequest, *, stream: bool
+    ) -> HTTPRequestSpec: ...
+
+    def parse_response(
+        self, payload: dict[str, JsonValue], *, request: LLMRequest
+    ) -> LLMResponse: ...
+
+    async def parse_stream(
+        self, events: AsyncIterator[SSEEvent], *, request: LLMRequest
+    ) -> AsyncIterator[LLMStreamChunk]: ...
+```
+
+使用 POST 相对路径；连接、认证及网络执行仍由 HTTPLLMProvider / AsyncClient 负责。Adapter 不持有 Client 或单次调用状态。只实现文本、图片输入、普通多轮消息、Function Tool Calling（含多工具及结果）、标准 Usage、JSON Schema 与 SSE。暂缓音视频、多 Choice、Hosted/Custom Tools、非标准 reasoning 字段、Thought Signature、加密推理、特殊 native 回放及非标准 Usage。Responses、Embedding Provider 和厂商 SDK 不在本阶段。
+
+#### 5.9.2 Request 编码
+
+| 统一字段 | Chat Completions JSON |
+| --- | --- |
+| model | model |
+| instructions | 前置 system message |
+| input | messages |
+| tools | tools（type=function，function.name/description/parameters） |
+| temperature | temperature |
+| top_p | top_p |
+| max_output_tokens | max_completion_tokens |
+| output_schema | response_format（json_schema） |
+| provider_options | 原生 JSON body 字段 |
+| 调用方法 | stream |
+
+None 的可选字段和空 tools 不发送。Function Tool 的参数 Schema 原样传递；output_schema 映射为 {"type":"json_schema","json_schema":{"name":"response","schema":...}}，不默认启用 strict、不自动重写 Schema、不解析业务输出。流式请求默认请求标准 stream_options.include_usage=true，调用者可覆盖该对象；不要求每次响应都包含 Usage。
+
+provider_options 浅层覆盖普通协议字段，允许原生 messages/tools/response_format 等直接覆盖；已覆盖的字段无需先执行对应统一字段编码。stream 最后由调用方法设置。不要修改输入 DTO 或其嵌套对象。原生选项仅进入 JSON body，不转换 SDK 特有参数，不根据模型猜测字段别名、过滤或修复参数。例如需要 max_tokens 的服务由调用者使用 provider_options 且不设置 max_output_tokens；本阶段不维护兼容性规则。
+
+#### 5.9.3 Messages 与 Items
+
+按输入顺序转换。system/developer/user/assistant 保留 role；instructions 前置 system。文本内容按实际顺序编码；用户图片使用 data:<mime_type>;base64,<data> 形式的 image_url，直接使用已有 data，不下载或处理媒体。工具结果为 role=tool、tool_call_id 与文本 content；不把 is_error 编造成非标准协议字段。
+
+连续属于一个生成轮次的 Assistant Message 和 LLMToolCall 合并为一条 assistant message（tool_calls 为 function 类型，原始 arguments 字符串不解析）。仅工具调用可使用 content=null。连续 ToolCall 可组成无文本的 assistant message。遇到非 assistant/ToolCall Item 或新的 Assistant Message 时结束当前分组；保留连续独立 assistant 消息，不按同 role 全局合并。解码统一使用 Message（有文本时）后接 ToolCall 的顺序，下一次请求可自然恢复通常的工具调用历史。不增加 group_id、合成 Message ID 或 Native 分组机制。对不能由本阶段标准子集表达的内容（如 LLMReasoning 输入、音视频、非文本 ToolResult）明确报告未支持；不静默丢弃，不限制 Models 本身，调用者仍可通过原生 messages 覆盖。
+
+#### 5.9.4 Response
+
+标准单 Choice 响应解码为 LLMResponse。保留模型名称、文本内容、Function ToolCall 的 id/name/arguments 原始字符串，以及 finish_reason 原始字符串；不建立枚举归一化或按模型能力判断。有效截断/拒答不是执行错误。可见 refusal 文本作为普通 assistant TextContent，并在 native 保存原始 refusal 信息，不增加独立 Refusal DTO。仅工具调用时不要求生成空 Message。多 Choice 不合并，明确报告不支持；其他不能正确表达的标准协议内容按实际边界报告，不假装支持。
+
+Usage 映射 prompt_tokens → input_tokens、completion_tokens → output_tokens、total_tokens → total_tokens、completion_tokens_details.reasoning_tokens → reasoning_tokens、prompt_tokens_details.cached_tokens → cache_read_tokens。缺失值保持 None，不推算、不填零，cache_write_tokens 暂无标准来源。native 可保留响应 id、原始 Usage 和必要拒答元数据，不规定通用 native envelope，不回放特殊厂商数据，不保存完整原始响应作为第二份历史。响应 model 优先使用服务端字段；缺失时允许按有效请求 model 补充。
+
+#### 5.9.5 Streaming
+
+标准 SSE data JSON 由 Adapter 解析；[DONE] 属于协议终态，SSE Parser 保持不变。单次 parse_stream 局部累积文本、refusal、按 index 区分的 Function ToolCall（id、name、arguments 增量）、model、finish_reason 和 usage。工具参数按片段原样拼接，不解析。正常 usage-only chunk 可以在 finish_reason 后到达且 choices 为空。处理标准远端 error 事件/载荷，JSON 或必要结构无法解析时报告 ProviderProtocolError，远端 API 失败报告 ProviderAPIError，不直接泄漏原始错误正文。
+
+收到文本与工具参数增量时产出 LLMStreamDelta（kind 为 text 或 tool_arguments，item_key 在本次流内稳定且与最终 Item 对应）；拒答文本可作为 text 增量。对应完整 Item 可在最终聚合后统一产出 LLMStreamItem，不要求提前构建状态机。普通和流式尽量复用 Message/Usage 解码；最终 Completed.response 为完整权威结果，包含末尾 Usage。标准成功流须有生成终态及 [DONE]，只产生一个 LLMStreamCompleted 并结束；缺失必要终态或网络中断不伪造成功。不添加兼容 EOF、特殊厂商事件、通用 Accumulator/Decoder 或重复检查可信内部对象的机制。
+
+#### 5.9.6 验证
+
+用标准协议 JSON/SSE fixtures、HTTPX MockTransport 验证请求编码、普通响应、交叉多工具增量、末尾 Usage、工具结果回传与真实 Core Workflow 普通/流式多轮组合。保持原有 Provider 生命周期与错误语义，不为协议实现修改 Core/Models 或引入依赖。真实 API smoke test 仅在凭证和环境可用时执行并记录，不要求多个模型兼容性测试。具体需求见 [PHASE2.2.md](requirements/PHASE2.2.md)。
 
 ## 6. 工具与权限策略（`tools`）
 

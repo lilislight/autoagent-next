@@ -15,3 +15,9 @@
 负责人确认组合式方案 A：LLMProvider 为结构化调用接口，HTTPLLMProvider 是标准 HTTP 实现，组合一个 Adapter 和一个 HTTPX AsyncClient。其他 SDK/本地 Provider 可直接实现 LLMProvider。Adapter 与实际协议对应，不与模型厂商强绑定。一个 Provider 可调用多个同协议模型；多个不同协议 Provider 可共享同一 AsyncClient 与认证/连接池。不新增 Connection 包装、自动 Adapter Resolver 或模型 Registry，调用方自行选择 Provider，路由可在未来以 LLMProvider 组合扩展。
 
 自有 Client 由 Provider 关闭，借用 Client 由所有者管理。HTTP 执行、SSE 通用解析和协议语义分离；可信 Adapter 不需要二次业务校验，外部协议错误及资源释放仍须正确处理。采用最小异常体系，不提前设置 Retry 策略。Phase 2.1 只实现基础设施和测试 Adapter；具体 Chat/Responses 分阶段设计，Embedding Provider 暂缓。保留已验收 Phase 1 Models 不变。
+
+## AD-003 — 标准协议优先，模型差异按需处理（2026-12-10）
+
+负责人确认方案 C：先实现基础协议 Adapter，实际服务/模型差异按需扩展，不提前建立适配框架或厂商子类。Phase 2.2 限定标准 Chat Completions 必要子集，覆盖文本、图片输入、多轮 Function Tool Calling、标准 Usage、结构化输出和 Streaming；不要求覆盖所有模型。请求特殊参数通过 provider_options 原生透传，不做模型能力判断或 Schema 改写。
+
+采用顺序 Assistant Message 分组，不增加 group_id；native 仅保留必要响应元数据，不定义通用回放。暂缓非标准 Reasoning、Gemini 签名及其他厂商特性，实际接入后再决定实现方式。保持已验收 Models、Provider 基础设施及 Core；以标准协议 fixture 和真实 Core 多轮集成验收。
