@@ -24,7 +24,6 @@ type JsonValue = (
 )
 
 EMPTY_CONTEXT: Mapping[str, Any] = MappingProxyType({})
-_SCALARS = {type(None), bool, int, str}
 _DELETED = object()
 
 
@@ -162,22 +161,23 @@ def model_values(value: BaseModel) -> dict[str, Any]:
 
 def freeze(value: Any, *, typed: bool = False) -> Any:
     """Own a JSON tree, optionally allowing models validated by a contract."""
-    if type(value) in _SCALARS:
+    kind = type(value)
+    if kind is str or kind is int or kind is bool or value is None:
         return value
     return _freeze(value, typed, set(), {})
 
 
 def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> Any:
     kind = type(value)
-    if kind in _SCALARS:
+    if kind is str or kind is int or kind is bool or value is None:
         return value
     if kind is float:
         if not math.isfinite(value):
             raise ContractError("Workflow numbers must be finite.")
         return value
-    if isinstance(value, (_FrozenList, _OwnedMap)) and (typed or not value._typed):
+    if (kind is _FrozenList or kind is _OwnedMap) and (typed or not value._typed):
         return value
-    if isinstance(value, _FrozenModel):
+    if kind is _FrozenModel:
         if typed:
             return value
         raise ContractError(
@@ -195,15 +195,22 @@ def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> 
         def child(item: Any) -> Any:
             return _freeze(item, typed, active, memo)
 
-        if isinstance(value, (_MappingEdit, _ListEdit)):
+        if kind is _MappingEdit or kind is _ListEdit:
             result = value.snapshot(child)
-        elif kind in (dict, MappingProxyType) or isinstance(value, _OwnedMap):
+        elif kind is MappingProxyType:
+            items = {}
+            for key, item in _proxy_items(value):
+                if type(key) is not str:
+                    raise ContractError("Workflow mapping keys must be strings.")
+                items[key] = child(item)
+            result = _OwnedMap(items, typed=typed)
+        elif kind is dict or kind is _OwnedMap:
             if any(type(key) is not str for key in value):
                 raise ContractError("Workflow mapping keys must be strings.")
             result = _OwnedMap(
                 {key: child(item) for key, item in value.items()}, typed=typed
             )
-        elif kind is list or isinstance(value, _FrozenList):
+        elif kind is list or kind is _FrozenList:
             result = _FrozenList(map(child, value), typed=typed)
         elif typed and isinstance(value, BaseModel):
             values = model_values(value)
@@ -221,11 +228,26 @@ def _freeze(value: Any, typed: bool, active: set[int], memo: dict[int, Any]) -> 
                 ),
             )
         else:
-            raise ContractError(f"{kind.__name__} is not a supported workflow value.")
+            name = type.__getattribute__(kind, "__name__")
+            raise ContractError(f"{name} is not a supported workflow value.")
         memo[identity] = result
         return result
     finally:
         active.remove(identity)
+
+
+def _proxy_items(value: MappingProxyType[str, Any]) -> Iterator[tuple[str, Any]]:
+    # A mapping proxy can delegate iteration and pair unpacking to user code.
+    try:
+        if any(type(key) is not str for key in value):
+            raise ContractError("Workflow mapping keys must be strings.")
+        for pair in value.items():
+            key, item = pair
+            yield key, item
+    except ContractError:
+        raise
+    except Exception as exc:
+        raise ContractError("Could not read workflow mapping items.") from exc
 
 
 def materialize(value: Any) -> Any:
@@ -277,6 +299,21 @@ def edit_context(context: Mapping[str, Any]) -> MutableMapping[str, Any]:
 
 def commit_context(edit: MutableMapping[str, Any]) -> Mapping[str, Any]:
     return freeze(edit)
+
+
+def context_changes(edit: _MappingEdit, committed: Mapping[str, Any]) -> _OwnedMap:
+    """Describe committed top-level replacements and deletions from an edit."""
+    replacements = {}
+    deleted = []
+    for key, value in edit._changes.items():
+        if value is _DELETED:
+            deleted.append(key)
+        else:
+            replacements[key] = committed[key]
+    for key in edit._children:
+        if committed[key] is not edit._base[key]:
+            replacements[key] = committed[key]
+    return _OwnedMap({"set": _OwnedMap(replacements), "deleted": _FrozenList(deleted)})
 
 
 def _editable(value: Any) -> Any:

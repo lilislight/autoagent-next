@@ -1,0 +1,468 @@
+{
+  "environment": {
+    "revision": "a4e024494d4199fa3dbf30bb0960065afb8def10",
+    "core_source": "/tmp/phase41-core-p_md0p_7/candidate/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/benchmarks/phase3.1-resumable-execution/run_phase11.py",
+      "--revision",
+      "a4e024494d4199fa3dbf30bb0960065afb8def10",
+      "--output",
+      "/home/chengqian/projects/autoagent/autoagent-next/packages/autoagent-core/benchmarks/phase4.1-settlement-semantics/review-fixes/phase41-candidate-first.json",
+      "--repeats",
+      "9",
+      "--quick"
+    ],
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "typing_extensions": "4.16.0",
+    "warmups": 1,
+    "repeats": 9,
+    "logging": "WARNING",
+    "memory": "tracemalloc live and peak allocations during downstream execution"
+  },
+  "timings": {
+    "chain_sync/100/compile": {
+      "samples_ms": [
+        0.652,
+        0.587,
+        0.562,
+        0.622,
+        0.575,
+        0.643,
+        0.626,
+        0.604,
+        0.624
+      ],
+      "median_ms": 0.622
+    },
+    "chain_sync/100": {
+      "samples_ms": [
+        3.471,
+        3.403,
+        3.326,
+        3.506,
+        3.339,
+        3.31,
+        3.292,
+        3.409,
+        3.39
+      ],
+      "median_ms": 3.39
+    },
+    "chain_async/100": {
+      "samples_ms": [
+        3.524,
+        3.553,
+        3.549,
+        3.523,
+        3.533,
+        3.513,
+        3.556,
+        3.651,
+        3.975
+      ],
+      "median_ms": 3.549
+    },
+    "dag_join/100": {
+      "samples_ms": [
+        2.305,
+        2.106,
+        2.188,
+        2.077,
+        2.068,
+        2.112,
+        2.085,
+        2.052,
+        2.066
+      ],
+      "median_ms": 2.085
+    },
+    "chain_sync/500/compile": {
+      "samples_ms": [
+        2.755,
+        2.788,
+        2.623,
+        2.601,
+        2.647,
+        2.656,
+        9.113,
+        2.758,
+        3.523
+      ],
+      "median_ms": 2.755
+    },
+    "chain_sync/500": {
+      "samples_ms": [
+        16.608,
+        16.679,
+        17.042,
+        16.716,
+        16.571,
+        16.718,
+        16.646,
+        16.577,
+        16.713
+      ],
+      "median_ms": 16.679
+    },
+    "chain_async/500": {
+      "samples_ms": [
+        20.241,
+        17.984,
+        18.38,
+        17.853,
+        17.801,
+        17.814,
+        17.71,
+        17.822,
+        17.849
+      ],
+      "median_ms": 17.849
+    },
+    "dag_join/500": {
+      "samples_ms": [
+        9.727,
+        9.73,
+        9.885,
+        9.836,
+        9.615,
+        9.669,
+        9.783,
+        9.705,
+        9.626
+      ],
+      "median_ms": 9.727
+    },
+    "fixed_loop/100": {
+      "samples_ms": [
+        10.71,
+        9.062,
+        8.996,
+        9.121,
+        9.027,
+        9.105,
+        8.984,
+        9.205,
+        9.205
+      ],
+      "median_ms": 9.105
+    },
+    "map_sync/100": {
+      "samples_ms": [
+        0.464,
+        0.438,
+        0.458,
+        0.434,
+        0.425,
+        0.429,
+        0.519,
+        0.445,
+        0.425
+      ],
+      "median_ms": 0.438
+    },
+    "map_async_immediate/100": {
+      "samples_ms": [
+        0.455,
+        0.474,
+        0.43,
+        0.437,
+        0.427,
+        0.458,
+        0.458,
+        0.428,
+        0.435
+      ],
+      "median_ms": 0.437
+    },
+    "map_async_suspended/100": {
+      "samples_ms": [
+        0.555,
+        0.555,
+        0.566,
+        0.549,
+        0.552,
+        0.555,
+        0.596,
+        0.54,
+        0.545
+      ],
+      "median_ms": 0.555
+    },
+    "fixed_loop/500": {
+      "samples_ms": [
+        44.591,
+        45.473,
+        46.486,
+        46.204,
+        45.731,
+        44.812,
+        44.683,
+        44.732,
+        44.754
+      ],
+      "median_ms": 44.812
+    },
+    "map_sync/500": {
+      "samples_ms": [
+        1.544,
+        1.494,
+        1.478,
+        1.49,
+        1.478,
+        1.482,
+        1.488,
+        1.478,
+        1.482
+      ],
+      "median_ms": 1.482
+    },
+    "map_async_immediate/500": {
+      "samples_ms": [
+        1.514,
+        1.503,
+        1.524,
+        1.592,
+        1.507,
+        1.531,
+        1.516,
+        1.518,
+        1.509
+      ],
+      "median_ms": 1.516
+    },
+    "map_async_suspended/500": {
+      "samples_ms": [
+        2.108,
+        2.069,
+        2.083,
+        2.088,
+        2.082,
+        2.08,
+        2.073,
+        2.121,
+        2.054
+      ],
+      "median_ms": 2.082
+    },
+    "fixed_loop/1000": {
+      "samples_ms": [
+        89.654,
+        88.917,
+        88.947,
+        88.684,
+        88.919,
+        88.976,
+        89.109,
+        88.885,
+        88.845
+      ],
+      "median_ms": 88.919
+    },
+    "map_sync/1000": {
+      "samples_ms": [
+        2.814,
+        2.838,
+        2.81,
+        2.798,
+        2.792,
+        2.794,
+        2.782,
+        2.842,
+        2.791
+      ],
+      "median_ms": 2.798
+    },
+    "map_async_immediate/1000": {
+      "samples_ms": [
+        2.869,
+        2.837,
+        2.86,
+        2.944,
+        2.823,
+        2.852,
+        2.861,
+        2.871,
+        2.864
+      ],
+      "median_ms": 2.861
+    },
+    "map_async_suspended/1000": {
+      "samples_ms": [
+        4.105,
+        4.005,
+        3.989,
+        3.97,
+        3.997,
+        3.968,
+        4.027,
+        4.006,
+        3.988
+      ],
+      "median_ms": 3.997
+    },
+    "parallel_loop/8": {
+      "samples_ms": [
+        14.46,
+        14.269,
+        14.795,
+        14.289,
+        14.314,
+        14.307,
+        14.22,
+        14.284,
+        14.255
+      ],
+      "median_ms": 14.289
+    },
+    "parallel_loop/32": {
+      "samples_ms": [
+        43.952,
+        44.02,
+        47.373,
+        44.04,
+        44.044,
+        44.323,
+        44.129,
+        44.079,
+        44.059
+      ],
+      "median_ms": 44.059
+    },
+    "payload_chain/model": {
+      "samples_ms": [
+        57.915,
+        57.643,
+        57.685,
+        57.719,
+        57.569,
+        57.756,
+        57.566,
+        57.482,
+        59.779
+      ],
+      "median_ms": 57.685
+    },
+    "payload_conversion/model": {
+      "samples_ms": [
+        16.132,
+        14.826,
+        14.651,
+        14.711,
+        14.851,
+        14.237,
+        14.322,
+        14.361,
+        14.345
+      ],
+      "median_ms": 14.651
+    },
+    "payload_chain/typed_dict": {
+      "samples_ms": [
+        42.338,
+        42.547,
+        42.298,
+        42.341,
+        42.258,
+        42.315,
+        42.181,
+        43.156,
+        44.462
+      ],
+      "median_ms": 42.338
+    },
+    "payload_conversion/typed_dict": {
+      "samples_ms": [
+        5.828,
+        5.439,
+        5.454,
+        5.518,
+        5.379,
+        5.468,
+        5.414,
+        5.43,
+        5.489
+      ],
+      "median_ms": 5.454
+    },
+    "context/mapping": {
+      "samples_ms": [
+        11.342,
+        11.387,
+        11.406,
+        11.329,
+        11.358,
+        11.326,
+        11.198,
+        11.345,
+        11.328
+      ],
+      "median_ms": 11.342
+    },
+    "context/list": {
+      "samples_ms": [
+        12.616,
+        11.406,
+        11.5,
+        11.409,
+        12.206,
+        12.037,
+        11.854,
+        11.723,
+        11.629
+      ],
+      "median_ms": 11.723
+    },
+    "context/list_read": {
+      "samples_ms": [
+        10.885,
+        10.826,
+        11.034,
+        10.862,
+        10.932,
+        10.966,
+        10.834,
+        10.883,
+        10.917
+      ],
+      "median_ms": 10.885
+    },
+    "parallel_invocations/8x1000": {
+      "samples_ms": [
+        214.916,
+        217.388,
+        214.077,
+        213.587,
+        214.444,
+        213.034,
+        215.732,
+        212.479,
+        212.242
+      ],
+      "median_ms": 214.077
+    }
+  },
+  "retention": {
+    "output": {
+      "payload_bytes": 1000000,
+      "live_bytes": 15074,
+      "peak_bytes": 1012918
+    },
+    "map_input": {
+      "payload_bytes": 1000000,
+      "live_bytes": 15784,
+      "peak_bytes": 1015873
+    }
+  },
+  "event_loop_latency_ms": {
+    "samples": 30030,
+    "p95": 0.187,
+    "max": 0.711
+  }
+}

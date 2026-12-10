@@ -13,6 +13,14 @@ from .errors import (
     WorkflowNoOutput,
     WorkflowStalled,
 )
+from .events import (
+    EventSink,
+    LoggingEventSink,
+    RuntimeEvent,
+    RuntimeEventLevel,
+    RuntimeEventTiming,
+    RuntimeEventType,
+)
 from .operator import Operator
 from .runtime import (
     Invocation,
@@ -23,6 +31,15 @@ from .runtime import (
     SuspensionInfo,
 )
 from .suspension import RuntimeAPI, Suspension
+from .user_events import (
+    UserEvent,
+    UserEventContext,
+    UserEventHandler,
+    UserEventMapper,
+    UserEventPhase,
+    UserEvents,
+    UserEventSpec,
+)
 from .values import JsonValue, deserialize_value, serialize_value
 from .workflow import (
     Aggregation,
@@ -57,6 +74,7 @@ __all__ = [
     "ContractError",
     "Edge",
     "ErrorInfo",
+    "EventSink",
     "FailurePolicy",
     "InputMapping",
     "InputMappingContext",
@@ -67,6 +85,7 @@ __all__ = [
     "InvocationState",
     "InvocationStatus",
     "JsonValue",
+    "LoggingEventSink",
     "LoopControlError",
     "Map",
     "Node",
@@ -76,6 +95,10 @@ __all__ = [
     "OutputBindingContext",
     "RetryPolicy",
     "RuntimeAPI",
+    "RuntimeEvent",
+    "RuntimeEventLevel",
+    "RuntimeEventTiming",
+    "RuntimeEventType",
     "Stream",
     "StreamContext",
     "StreamReducer",
@@ -84,6 +107,13 @@ __all__ = [
     "SuspensionInfo",
     "TimeoutPolicy",
     "UnitTimeoutError",
+    "UserEvent",
+    "UserEventContext",
+    "UserEventHandler",
+    "UserEventMapper",
+    "UserEventPhase",
+    "UserEventSpec",
+    "UserEvents",
     "ValueContract",
     "Workflow",
     "WorkflowCompileError",

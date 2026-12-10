@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any, Literal
 
 from ..contract import OperatorContract, ValueContract
+from ..user_events import UserEvents
 from ..workflow import Edge, FailurePolicy, Node
 
 StreamKind = Literal["sync", "async"]
@@ -31,6 +32,7 @@ class NodeIR:
     output_contract: ValueContract
     entry: HandlerIR
     continuations: Mapping[str, HandlerIR]
+    user_events: UserEvents | None = None
 
     @property
     def id(self) -> str:
