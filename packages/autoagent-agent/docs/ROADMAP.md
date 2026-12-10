@@ -20,7 +20,7 @@
 
 | Phase | 名称 | 是否依赖未完工 Core 能力 | 状态 |
 | --- | --- | --- | --- |
-| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 重建设计已确认，待实现与 Core 集成验证 |
+| 1 | 模型与多模态契约（`models`） | 否（可并行推进） | 已验收（2026-12-10） |
 | 2 | Provider 适配层（`providers`） | 否（可并行推进） | 待设计 |
 | 3 | 工具与权限策略（`tools`） | 否（可并行推进） | 待设计 |
 | 4 | Core 集成与 Agent 编排 | 是（视 `core` 进度而定） | 待定义 |
@@ -32,8 +32,8 @@
 
 - **目标**：建立基础、精简、厂商中立且可扩展的统一数据契约，涵盖请求/响应、消息与工具调用/结果项、基础文本与多模态内容、流式 Discriminated Union、Embedding 模型与轻量结构化输出解析。
 - **约束**：不依赖 `autoagent-core` 未完工能力，不绑定任何第三方 Provider SDK；使用当前 Core 公开 ValueContract/Workflow/Stream 验证兼容；保持精简，不做过度防御性校验。
-- **状态**：agent-rebuild 重建设计已确认；待按新契约调整 Models 并完成真实 Core 集成验证，尚未验收。
-- **资料**：[阶段需求](requirements/PHASE1.md) · [历史初版评审（仅参考）](reviews/PHASE1-REVIEW.md)。
+- **状态**：重建实现及真实 Core 集成验证已完成，代码审查通过，负责人于 2026-12-10 确认验收；代码基线 `07d49a0`。
+- **资料**：[阶段需求](requirements/PHASE1.md) · [历史初版评审（仅参考）](reviews/PHASE1-REVIEW.md) · [重建实现报告](reports/REPORT-PHASE1-MODELS.md) · [重建最终验收](reviews/PHASE1-REBUILD-ACCEPTANCE.md)。
 
 ### Phase 2 — Provider 适配层（`providers`）
 
@@ -57,5 +57,5 @@
 
 ## 5. 下一步
 
-1. 由 Coding Agent 依据新版 [PHASE1.md](requirements/PHASE1.md) 与 [DESIGN.md](DESIGN.md) §4 调整 Phase 1（`models`）并验证真实 Core Workflow/Stream。
-2. 以代表性测试与实际集成为依据验收 Phase 1，通过后进入 Phase 2（`providers`）设计；不开展无实际需求的重复修复。
+1. Phase 1 已验收，保持已确认的精简 Models 契约。
+2. 进入 Phase 2（`providers`）设计，以实际 Provider 调用及 Core 集成为依据逐步实现；具体设计待确认，不开展无实际需求的重复修复。
