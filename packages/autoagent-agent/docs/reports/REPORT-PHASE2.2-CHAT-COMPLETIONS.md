@@ -1,8 +1,8 @@
 # Phase 2.2 实现与验证报告 — 标准 Chat Completions Adapter（`agent-rebuild`）
 
-> 状态：已完成 `agent-rebuild` 分支 Phase 2.2 标准 `ChatCompletionsAdapter` 实现及真实 `autoagent-core` 集成验证，提交供代码评审与项目负责人验收（本报告不代表最终验收）。
+> 状态：已完成 `agent-rebuild` 分支 Phase 2.2 标准 `ChatCompletionsAdapter` 实现、流式跨 Chunk 多 Choice 审查修复及真实 `autoagent-core` 集成验证，提交供代码评审与项目负责人验收（本报告不代表最终验收）。
 >
-> 需求基线：`8069803`（基于已验收 Phase 1 `07d49a0` 与 Phase 2.1 `7c4f9ae` / 验收 `353469f`）
+> 需求基线：`8069803` → 初轮实现 `a47b093` → 本轮审查修复（流式跨 Chunk `choice.index` 多 Choice 拒绝）
 >
 > 依据文档：仓库根目录 `AGENTS.md`、`packages/autoagent-agent/AGENTS.md`、[DESIGN.md](../DESIGN.md) §5.9、[DECISIONS.md](../DECISIONS.md) AD-003、[PHASE2.2.md](../requirements/PHASE2.2.md)。
 
@@ -12,12 +12,12 @@
 
 严格遵循 [DESIGN.md](../DESIGN.md) §5.9 与 [PHASE2.2.md](../requirements/PHASE2.2.md)，仅新增 `providers/adapters/` 目录与标准 `ChatCompletionsAdapter`，未修改已验收的 Phase 1 Models、Phase 2.1 Provider 基础设施、`packages/autoagent-core/`、`pyproject.toml`、`uv.lock` 或任何只读文档。
 
-### 1.1 源码结构（2 个文件，合计 574 行）
+### 1.1 源码结构（2 个文件，合计 587 行）
 
 | 文件 | 行数 | 职责与公开契约 |
 | --- | ---: | --- |
 | `src/autoagent/agent/providers/adapters/__init__.py` | 5 | 公开导出 `ChatCompletionsAdapter` |
-| `src/autoagent/agent/providers/adapters/chat_completions.py` | 569 | 实现 `ChatCompletionsAdapter(path="chat/completions")` 及 `build_request`、`parse_response`、`parse_stream` 三个标准 `LLMAdapter` 方法 |
+| `src/autoagent/agent/providers/adapters/chat_completions.py` | 582 | 实现 `ChatCompletionsAdapter(path="chat/completions")` 及 `build_request`、`parse_response`、`parse_stream` 三个标准 `LLMAdapter` 方法 |
 
 ### 1.2 实现的协议子集与边界
 
@@ -34,7 +34,11 @@
   - 映射标准 `LLMUsage`（`prompt_tokens`、`completion_tokens`、`total_tokens`、`completion_tokens_details.reasoning_tokens`、`prompt_tokens_details.cached_tokens`），缺失值保持 `None`。
   - `parse_stream` 使用局部状态按 `index` 累积多工具调用与文本/拒答增量，产出稳定 `item_key`（`"message"`、`"tool_call_<index>"`）的 `LLMStreamDelta`、最终 `LLMStreamItem` 及唯一 `LLMStreamCompleted`；支持末尾 `choices: []` 的 usage-only chunk，并要求存在 `finish_reason` 与 `[DONE]` 才视为完整成功流。
 - **明确不支持的边界（不静默丢弃、不假装支持）**：
-  - `LLMReasoning` 输入、音视频内容、非 user 图片、非文本 `LLMToolResult`、多 Choice 响应、非 `function` 类型工具调用及音频输出均显式抛出 `ProviderProtocolError`；流式远端错误（`event: error` 或 `{"error": ...}`）抛出安全说明的 `ProviderAPIError`，不透出原始错误正文。
+  - `LLMReasoning` 输入、音视频内容、非 user 图片、非文本 `LLMToolResult`、多 Choice 响应（含单 Chunk 多元素与跨 SSE Chunk 不同 `choice.index`）、非 `function` 类型工具调用及音频输出均显式抛出 `ProviderProtocolError`；流式远端错误（`event: error` 或 `{"error": ...}`）抛出安全说明的 `ProviderAPIError`，不透出原始错误正文。
+
+### 1.3 审查修复记录（基于 `a47b093`）
+
+- **流式跨 Chunk 多 Choice 识别**：`ChatCompletionsAdapter.parse_stream()` 此前仅检查 `len(choices) > 1`，无法拦截不同 `choice.index` 分别位于独立 SSE Chunk 中的多 Choice 响应。现校验每个流式 `choice` 的 `index`（缺省按 `0` 处理，拒绝非整数/布尔/负数及任何 `index != 0`），命中非零 `choice.index` 时立即抛出既有 `ProviderProtocolError("Chat Completions standard adapter does not support multiple choices")`，防止不同 Choice 内容被错误拼接。
 
 ---
 
@@ -42,12 +46,13 @@
 
 > 说明：本轮所有验证均使用标准 Chat Completions JSON/SSE fixtures 与 `httpx.MockTransport` 离线完成，**未执行**真实远端 OpenAI API Key 联调。
 
-1. **Adapter 单元测试（`packages/autoagent-agent/tests/test_adapter_chat_completions.py`，6 项用例）**：
+1. **Adapter 单元测试（`packages/autoagent-agent/tests/test_adapter_chat_completions.py`，7 项用例）**：
    - 标准非流式请求与响应（`instructions`、`developer`/`user` 文本与图片 data URL、`max_completion_tokens`、省略可选空字段、完整/缺失 `LLMUsage`、响应 `model` 缺省回退有效请求 `model`）。
    - `provider_options` 覆盖与原样 Schema 透传（验证不修改输入 Schema、不默认加 `strict`，覆盖 `messages`/`tools`/`response_format`/`stream_options` 时跳过对应统一编码，且 `stream` 始终由调用方法决定）。
    - 多轮多工具调用与边界（单轮返回 2 个工具调用含非法原始 JSON 参数、回传关联 `tool_call_id`、无文本工具组 `content=None`、连续独立 Assistant Message 保持独立边界）。
    - 流式交叉多工具增量聚合、末尾 usage-only chunk、稳定 `item_key`、唯一 `LLMStreamCompleted`、与普通响应严格等价以及拒答/截断正常返回。
-   - 外部错误与不支持范围（畸形 JSON、缺失 `[DONE]`、缺失 `finish_reason`、多 Choice、远端流 error 不泄漏原文、不支持的输入/输出类型）。
+   - 外部错误与不支持范围（畸形 JSON、缺失 `[DONE]`、缺失 `finish_reason`、单 Chunk 多 Choice、远端流 error 不泄漏原文、不支持的输入/输出类型）。
+   - 流式跨 Chunk 不同 `choice.index` 回归（`test_streaming_separate_choice_indices_rejected`：覆盖 `index=0` 后到达 `index=1` 及首个 Chunk 即 `index=1` 两种场景，均抛出 `ProviderProtocolError`）。
    - 共享 Adapter 与共享 Client 下的并发 `ainvoke` + `astream` 状态隔离。
 2. **真实 Core Workflow 跨包集成测试（`tests/test_chat_completions_core_integration.py`）**：
    - 通过真实 `Workflow`、`Invocation`、`Operator`、`Condition`、`Stream` 与 `StreamReducer`，直接使用 `HTTPLLMProvider(ChatCompletionsAdapter(), client=...)` 完成**普通与流式两种模式**的两轮多工具调用（Turn 1 返回 2 个并行工具调用 → 模拟工具节点执行并构造 Turn 2 `LLMRequest` → Turn 2 解析 `CityReport` 结构化输出并保留末尾 Usage），断言 Turn 2 发出的 `messages` 精确分组为 `["system", "user", "assistant", "tool", "tool"]` 且包含 2 个 `tool_calls`。
@@ -63,9 +68,9 @@
 | 检查项 | 执行命令 | 结果 | 说明 |
 | --- | --- | --- | --- |
 | 依赖同步 | `uv sync --all-packages` | 通过（exit 0） | 无依赖与 lockfile 变动 |
-| 包单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（25 passed, 0 warnings） | Phase 1 (9) + Phase 2.1 (10) + Phase 2.2 (6) |
-| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（25 passed, 0 warnings） | 独立包依赖隔离验证通过 |
-| 全量工作区测试 | `uv run pytest` | 通过（706 passed, 0 warnings） | 25 项 agent + 5 项根 `tests/` Core 集成 + 676 项 `autoagent-core` |
+| 包单元测试 | `uv run pytest packages/autoagent-agent/tests` | 通过（26 passed, 0 warnings） | Phase 1 (9) + Phase 2.1 (10) + Phase 2.2 (7) |
+| 隔离包测试 | `uv run --isolated --package autoagent-agent --with pytest --with pytest-asyncio pytest packages/autoagent-agent/tests` | 通过（26 passed, 0 warnings） | 独立包依赖隔离验证通过 |
+| 全量工作区测试 | `uv run pytest` | 通过（707 passed, 0 warnings） | 26 项 agent + 5 项根 `tests/` Core 集成 + 676 项 `autoagent-core` |
 | Lint 检查 | `uv run ruff check .` | 通过（All checks passed!） | 全仓 0 lint 问题 |
 | 本次变更格式检查 | `uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples tests/` | 通过（27 files already formatted） | 全部源码、测试与示例格式合规 |
 | 全仓格式检查 | `uv run ruff format --check .` | 退出码 1（5 处既有只读文档差异） | 见下方披露，未修改任何只读文档 |

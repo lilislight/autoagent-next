@@ -742,6 +742,58 @@ async def test_external_errors_and_unsupported_boundaries() -> None:
             assert "secret-internal-detail" not in str(exc_info.value)
 
 
+async def test_streaming_separate_choice_indices_rejected() -> None:
+    """Multi-choice streams delivering different choice indices in separate chunks are rejected."""
+    cases = [
+        _sse_bytes(
+            [
+                {"choices": [{"index": 0, "delta": {"content": "from-0"}}]},
+                {
+                    "choices": [
+                        {
+                            "index": 1,
+                            "delta": {"content": "from-1"},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                "[DONE]",
+            ]
+        ),
+        _sse_bytes(
+            [
+                {
+                    "choices": [
+                        {
+                            "index": 1,
+                            "delta": {"content": "from-1-first"},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+                "[DONE]",
+            ]
+        ),
+    ]
+    queue = iter(cases)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=next(queue))
+
+    req = LLMRequest(
+        model="gpt-4.1",
+        input=[LLMMessage(role="user", content=[TextContent(text="hi")])],
+    )
+    async with httpx.AsyncClient(
+        base_url="https://api.openai.com/v1/",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        provider = HTTPLLMProvider(ChatCompletionsAdapter(), client=client)
+        for _ in cases:
+            with pytest.raises(ProviderProtocolError, match="multiple choices"):
+                _ = [c async for c in provider.astream(req)]
+
+
 async def test_concurrent_requests_share_adapter_without_state_crosstalk() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)

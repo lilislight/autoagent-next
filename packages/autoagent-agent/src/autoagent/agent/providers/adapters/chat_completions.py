@@ -416,6 +416,19 @@ class ChatCompletionsAdapter:
             choice = choices[0]
             if not isinstance(choice, dict):
                 raise ProviderProtocolError("Chat Completions choice must be an object")
+            choice_index = choice.get("index", 0)
+            if (
+                isinstance(choice_index, bool)
+                or not isinstance(choice_index, int)
+                or choice_index < 0
+            ):
+                raise ProviderProtocolError(
+                    "Chat Completions choice index must be a non-negative integer"
+                )
+            if choice_index != 0:
+                raise ProviderProtocolError(
+                    "Chat Completions standard adapter does not support multiple choices"
+                )
 
             delta = choice.get("delta")
             if delta is not None:
