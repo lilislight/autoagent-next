@@ -1,0 +1,59 @@
+{
+  "source_tree": "7fec57128492bedb7adef97d837d7bbbc87944ca",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "placements": 16,
+  "length": 64,
+  "warmups": 2,
+  "repeats": 7,
+  "cases": {
+    "manual": {
+      "event_count_full": 5122,
+      "result": {
+        "box15/n63": 1024
+      },
+      "compile": {
+        "samples_ms": [
+          4.228586,
+          4.182358,
+          4.178306,
+          4.213769,
+          4.209706,
+          4.200958,
+          4.184009
+        ],
+        "median_ms": 4.200958,
+        "peak_python_bytes": 1224052,
+        "retained_python_bytes": 0
+      },
+      "off": {
+        "samples_ms": [
+          32.943445,
+          32.823331,
+          32.977771,
+          33.280088,
+          34.138195,
+          33.956464,
+          33.132904
+        ],
+        "median_ms": 33.132904,
+        "peak_python_bytes": 128593,
+        "retained_python_bytes": 160
+      },
+      "full": {
+        "samples_ms": [
+          57.744973,
+          58.049042,
+          61.97686,
+          58.655565,
+          57.827167,
+          57.746462,
+          57.578039
+        ],
+        "median_ms": 57.827167,
+        "peak_python_bytes": 129537,
+        "retained_python_bytes": 160
+      }
+    }
+  }
+}

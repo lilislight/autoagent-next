@@ -33,6 +33,7 @@ class NodeIR:
     entry: HandlerIR
     continuations: Mapping[str, HandlerIR]
     user_events: UserEvents | None = None
+    _incoming_edge_ids: Mapping[str, str] | None = field(default=None, repr=False)
 
     @property
     def id(self) -> str:
@@ -74,6 +75,7 @@ class WorkflowIR:
     loop_regions: tuple[LoopRegionIR, ...] = ()
     failure_policy: FailurePolicy = "fail_fast"
     version: str = "1"
+    _condition_sources: Mapping[str, str] | None = field(default=None, repr=False)
     _nodes: Mapping[str, NodeIR] = field(init=False, repr=False, compare=False)
     _edges: Mapping[str, EdgeIR] = field(init=False, repr=False, compare=False)
     _incoming: Mapping[str, tuple[EdgeIR, ...]] = field(

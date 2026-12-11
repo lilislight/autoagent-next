@@ -1396,7 +1396,7 @@ def _prepare_node(
         prepared = prepare_input(
             node,
             state.context,
-            state.incoming(occurrence),
+            state.incoming(occurrence, node._incoming_edge_ids),
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
         )
@@ -1461,8 +1461,11 @@ def _settle_outgoing(
             if routing is not None:
                 routing.evaluations[edge.id] = True
             continue
-        if ctx is None:
-            ctx = ConditionContext(state.context, node_id, output)
+        source_id = node_id
+        if (sources := workflow._condition_sources) is not None:
+            source_id = sources.get(edge.id, node_id)
+        if ctx is None or ctx.source_node_id != source_id:
+            ctx = ConditionContext(state.context, source_id, output)
         started = monotonic_ns() if timed else None
         try:
             decision = call_hook(edge.condition, ctx)

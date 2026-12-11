@@ -148,9 +148,19 @@ class Edge:
 
 
 @dataclass(frozen=True, slots=True)
+class SubWorkflow:
+    """Embed one Workflow at compile time through a selected entry and exit."""
+
+    id: str
+    workflow: Workflow
+    entry_node_id: str | None = None
+    exit_node_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Workflow:
     id: str
-    nodes: tuple[Node, ...]
+    nodes: tuple[Node | SubWorkflow, ...]
     edges: tuple[Edge, ...]
     failure_policy: FailurePolicy = "fail_fast"
     version: str = "1"

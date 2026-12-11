@@ -1,0 +1,107 @@
+{
+  "source_tree": "8525090d5a7994060d4585c8ec86a4d31ae374a7",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "placements": 16,
+  "length": 64,
+  "warmups": 2,
+  "repeats": 7,
+  "cases": {
+    "manual": {
+      "event_count_full": 5122,
+      "result": {
+        "box15/n63": 1024
+      },
+      "compile": {
+        "samples_ms": [
+          4.307107,
+          4.30168,
+          4.32046,
+          4.323461,
+          4.278398,
+          4.302657,
+          4.354643
+        ],
+        "median_ms": 4.307107,
+        "peak_python_bytes": 1224180,
+        "retained_python_bytes": 0
+      },
+      "off": {
+        "samples_ms": [
+          32.969593,
+          37.418164,
+          33.09113,
+          32.918596,
+          33.282468,
+          33.033233,
+          33.812709
+        ],
+        "median_ms": 33.09113,
+        "peak_python_bytes": 128593,
+        "retained_python_bytes": 160
+      },
+      "full": {
+        "samples_ms": [
+          57.312968,
+          57.77346,
+          59.508166,
+          57.226268,
+          57.980964,
+          58.381006,
+          57.38303
+        ],
+        "median_ms": 57.77346,
+        "peak_python_bytes": 129537,
+        "retained_python_bytes": 160
+      }
+    },
+    "subworkflow": {
+      "event_count_full": 5122,
+      "result": {
+        "box15/n63": 1024
+      },
+      "compile": {
+        "samples_ms": [
+          9.887014,
+          9.817924,
+          9.852723,
+          10.144164,
+          9.857894,
+          9.790632,
+          9.933511
+        ],
+        "median_ms": 9.857894,
+        "peak_python_bytes": 1549686,
+        "retained_python_bytes": 0
+      },
+      "off": {
+        "samples_ms": [
+          32.908644,
+          32.598947,
+          33.013116,
+          32.987227,
+          32.843522,
+          32.61798,
+          32.825594
+        ],
+        "median_ms": 32.843522,
+        "peak_python_bytes": 127673,
+        "retained_python_bytes": 160
+      },
+      "full": {
+        "samples_ms": [
+          57.030701,
+          59.080797,
+          57.411399,
+          57.403709,
+          57.646287,
+          57.328728,
+          59.708566
+        ],
+        "median_ms": 57.411399,
+        "peak_python_bytes": 129233,
+        "retained_python_bytes": 160
+      }
+    }
+  }
+}

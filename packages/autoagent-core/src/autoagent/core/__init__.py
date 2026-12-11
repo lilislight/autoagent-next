@@ -61,6 +61,7 @@ from .workflow import (
     Stream,
     StreamContext,
     StreamReducer,
+    SubWorkflow,
     TimeoutPolicy,
     Workflow,
 )
@@ -106,6 +107,7 @@ __all__ = [
     "Stream",
     "StreamContext",
     "StreamReducer",
+    "SubWorkflow",
     "Suspension",
     "SuspensionID",
     "SuspensionInfo",

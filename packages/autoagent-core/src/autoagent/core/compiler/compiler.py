@@ -31,7 +31,9 @@ from ..errors import ContractError, WorkflowCompileError
 from ..operator import Operator
 from ..suspension import Suspension
 from ..user_events import UserEventPhase, UserEvents
-from ..workflow import Workflow
+from ..workflow import SubWorkflow, Workflow
+from .expansion import expand
+from .expansion import identifier as _identifier
 from .graph import analyze_loops
 from .ir import HandlerIR, NodeIR, StreamKind, WorkflowIR
 
@@ -61,6 +63,12 @@ class WorkflowCompiler:
             )
         nodes = tuple(workflow.nodes)
         edges = tuple(workflow.edges)
+        local_edge_ids: dict[str, str] = {}
+        local_condition_sources: dict[str, str] = {}
+        if any(isinstance(node, SubWorkflow) for node in nodes):
+            nodes, edges, local_edge_ids, local_condition_sources = expand(
+                workflow, nodes, edges
+            )
         node_ids: dict[str, None] = {}
         for node in nodes:
             _identifier(node.id, "Node")
@@ -173,8 +181,30 @@ class WorkflowCompiler:
                 raise WorkflowCompileError(
                     f"Node {node.id!r}: {exc}", code="NODE_CONTRACT_INVALID"
                 ) from exc
+            incoming_edge_ids = None
+            if local_edge_ids and node.input_mapping is not None:
+                names = {
+                    edge.id: local_edge_ids.get(edge.id, edge.id)
+                    for edge in incoming.get(node.id, ())
+                }
+                # A mapper uses one namespace for every possible activation.
+                if len(set(names.values())) == len(names):
+                    aliases = {
+                        edge_id: name
+                        for edge_id, name in names.items()
+                        if edge_id != name
+                    }
+                    if aliases:
+                        incoming_edge_ids = MappingProxyType(aliases)
             compiled[node.id] = NodeIR(
-                node, contract, unit_output, final, entry, continuations, user_events
+                node,
+                contract,
+                unit_output,
+                final,
+                entry,
+                continuations,
+                user_events,
+                incoming_edge_ids,
             )
 
         for target_id, predecessors in incoming.items():
@@ -196,12 +226,12 @@ class WorkflowCompiler:
             loops,
             failure_policy=workflow.failure_policy,
             version=workflow.version,
+            _condition_sources=(
+                MappingProxyType(local_condition_sources)
+                if local_condition_sources
+                else None
+            ),
         )
-
-
-def _identifier(value: str, label: str) -> None:
-    if not isinstance(value, str) or not value.strip():
-        raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
 
 
 def _user_event_mappers(mappers: UserEvents | None) -> UserEvents | None:

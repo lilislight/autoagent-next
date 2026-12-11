@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
 from time import monotonic_ns
@@ -166,7 +167,16 @@ class RuntimeState:
             execution.enqueue(unit)
             self.runnable[key] = None
 
-    def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
+    def incoming(
+        self, occurrence: Occurrence, edge_ids: Mapping[str, str] | None = None
+    ) -> dict[str, Any]:
+        if edge_ids is not None:
+            return {
+                edge_ids.get(item.edge_id, item.edge_id): self.outputs[
+                    item.source_occurrence_id
+                ]
+                for item in occurrence.activations
+            }
         return {
             item.edge_id: self.outputs[item.source_occurrence_id]
             for item in occurrence.activations

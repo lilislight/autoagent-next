@@ -1,0 +1,194 @@
+"""Resolve static Workflow references before compiling the execution graph."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
+
+from ..errors import WorkflowCompileError
+from ..workflow import Edge, Node, SubWorkflow, Workflow
+
+
+@dataclass(frozen=True, slots=True)
+class _AuthoredEdge:
+    edge: Edge
+    local_id: str
+    local_source: str
+
+
+@dataclass(slots=True)
+class _Frame:
+    workflow: Workflow
+    prefix: str
+    placement: SubWorkflow | None
+    definitions: Iterator[Node | SubWorkflow]
+    declared: set[str] = field(default_factory=set)
+    endpoints: dict[str, tuple[str, str]] = field(default_factory=dict)
+    nodes: list[Node] = field(default_factory=list)
+    edges: list[_AuthoredEdge] = field(default_factory=list)
+
+
+def expand(
+    workflow: Workflow, nodes: tuple[Node | SubWorkflow, ...], edges: tuple[Edge, ...]
+) -> tuple[tuple[Node, ...], tuple[Edge, ...], dict[str, str], dict[str, str]]:
+    """Flatten in declaration order and retain only the Hook identity overrides."""
+    root = _Frame(workflow, "", None, iter(nodes))
+    stack = [root]
+    ancestors = {id(workflow)}
+    while stack:
+        frame = stack[-1]
+        for node in frame.definitions:
+            identifier(node.id, "Node")
+            _require_unique(frame.declared, node.id, "Node")
+            node_id = frame.prefix + node.id
+            if isinstance(node, SubWorkflow):
+                child = node.workflow
+                if not isinstance(child, Workflow):
+                    raise WorkflowCompileError(
+                        f"SubWorkflow {node_id!r} must reference a Workflow.",
+                        code="SUBWORKFLOW_INVALID",
+                    )
+                if id(child) in ancestors:
+                    raise WorkflowCompileError(
+                        f"Recursive Workflow reference at {node_id!r}.",
+                        code="SUBWORKFLOW_RECURSION",
+                    )
+                ancestors.add(id(child))
+                stack.append(_Frame(child, node_id + "/", node, iter(child.nodes)))
+                break
+            else:
+                frame.nodes.append(replace(node, id=node_id) if frame.prefix else node)
+                frame.endpoints[node.id] = (node_id, node_id)
+        else:
+            stack.pop()
+            ancestors.remove(id(frame.workflow))
+            node_ids = _add_edges(frame, frame.workflow.edges if stack else edges)
+            if stack:
+                entry, exit, reachable = _select(frame, node_ids)
+                parent = stack[-1]
+                parent.endpoints[frame.placement.id] = (entry, exit)
+                parent.nodes.extend(
+                    node for node in frame.nodes if node.id in reachable
+                )
+                parent.edges.extend(
+                    item for item in frame.edges if item.edge.source in reachable
+                )
+
+    return (
+        tuple(root.nodes),
+        tuple(item.edge for item in root.edges),
+        {
+            item.edge.id: item.local_id
+            for item in root.edges
+            if item.edge.id != item.local_id
+        },
+        {
+            item.edge.id: item.local_source
+            for item in root.edges
+            if item.edge.condition is not None and item.edge.source != item.local_source
+        },
+    )
+
+
+def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
+    node_ids: set[str] = set()
+    for node in frame.nodes:
+        _require_unique(node_ids, node.id, "Node")
+    edge_ids: set[str] = set()
+    for item in frame.edges:
+        _require_unique(edge_ids, item.edge.id, "Edge")
+
+    for edge in edges:
+        identifier(edge.id, "Edge")
+        edge_id = frame.prefix + edge.id
+        _require_unique(edge_ids, edge_id, "Edge")
+        source = _endpoint(frame, node_ids, edge.source, 1)
+        target = _endpoint(frame, node_ids, edge.target, 0)
+        resolved = (
+            edge
+            if (edge_id, source, target) == (edge.id, edge.source, edge.target)
+            else replace(edge, id=edge_id, source=source, target=target)
+        )
+        frame.edges.append(_AuthoredEdge(resolved, edge.id, edge.source))
+    return node_ids
+
+
+def _endpoint(frame: _Frame, nodes: set[str], original: str, index: int) -> str:
+    if not isinstance(original, str):
+        return original
+    if (endpoints := frame.endpoints.get(original)) is not None:
+        return endpoints[index]
+    qualified = frame.prefix + original
+    # Keep explicit references to expanded IDs available to normal graph validation.
+    return qualified if qualified in nodes else original
+
+
+def _select(frame: _Frame, nodes: set[str]) -> tuple[str, str, set[str]]:
+    placement = frame.placement
+    incoming: set[str] = set()
+    outgoing: dict[str, list[str]] = defaultdict(list)
+    for item in frame.edges:
+        edge = item.edge
+        incoming.add(edge.target)
+        outgoing[edge.source].append(edge.target)
+
+    entries = {
+        name: entry
+        for name, (entry, _) in frame.endpoints.items()
+        if entry not in incoming
+    }
+    subject = frame.prefix.removesuffix("/")
+    entry = _boundary("entry", placement.entry_node_id, entries, subject)
+    reachable: set[str] = set()
+    pending = [entry]
+    while pending:
+        current = pending.pop()
+        if current not in reachable:
+            reachable.add(current)
+            pending.extend(
+                target for target in outgoing.get(current, ()) if target in nodes
+            )
+    exits = {
+        name: exit
+        for name, (_, exit) in frame.endpoints.items()
+        if exit in reachable and exit not in outgoing
+    }
+    exit = _boundary("exit", placement.exit_node_id, exits, subject)
+    return entry, exit, reachable
+
+
+def _boundary(
+    kind: str, selector: str | None, candidates: dict[str, str], subject: str
+) -> str:
+    if isinstance(selector, str) and selector in candidates:
+        return candidates[selector]
+    if selector is None and len(candidates) == 1:
+        return next(iter(candidates.values()))
+    if selector is not None:
+        detail = f"selected {kind} {selector!r} is not a valid boundary"
+        reason = "INVALID"
+    elif candidates:
+        detail = f"select a structural {kind} explicitly"
+        reason = "REQUIRED"
+    else:
+        detail = f"no structural {kind} is available"
+        reason = "MISSING"
+    raise WorkflowCompileError(
+        f"SubWorkflow {subject!r}: {detail}. Candidates: {tuple(candidates)!r}.",
+        code=f"SUBWORKFLOW_{kind.upper()}_{reason}",
+    )
+
+
+def identifier(value: str, label: str) -> None:
+    if not isinstance(value, str) or not value.strip():
+        raise WorkflowCompileError(f"{label} ID must be a non-empty string.")
+
+
+def _require_unique(ids: set[str], name: str, label: str) -> None:
+    if name in ids:
+        raise WorkflowCompileError(
+            f"Duplicate {label.lower()} ID {name!r}.",
+            code=f"{label.upper()}_ID_DUPLICATE",
+        )
+    ids.add(name)
