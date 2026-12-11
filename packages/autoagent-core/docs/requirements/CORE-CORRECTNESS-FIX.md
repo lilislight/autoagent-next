@@ -18,7 +18,7 @@ Phase 1–5 已验收，Core 处于稳定维护。本次仅修复已确认的正
 - continue_running_node：停止后续出边评估和新 Node 准入；按现有规则允许已开始的 Node 完成。
 - continue_running_branch：继续其他出边评估，结算实际成功、正常不选、失败边；只允许依赖合法的独立分支继续。仍受循环与 Scope 边界约束。
 - 失败不等于 False；False 不等于失败。同一 Source 的其他正常边不能仅因某条 Condition 失败被一律改成失败，也不能仅因一次 False 被无条件视为整个循环已经永久结算。按照真正的 Scope 归属和依赖结算决定传播范围：独立已完成的边保留事实，受失败 Scope 影响而无法正常结算的未完成依赖传播失败；不得提前向 Join 发布永久 Skip。已确认失败依赖的 Join 不运行。
-- R4：对照报告中的共享 Header / 单循环、直接出口 True / False 及三种 FailurePolicy，验证实际依赖是否已独立完成、是否仍由循环边界拥有、是否受失败 Scope 影响。不能按 Header 数量、Edge ID、True/False 单独设置特例。负责人要求以 FailurePolicy 为准，并未单独指定该图在 continue_running_branch 下 J 必须执行或禁止执行；若根据已有契约仍不能唯一判定该具体出边的归属，记录明确的事实、现有规则与两种结果，提交负责人决定，不擅自引入新规则。其他确认缺陷不因 R4 尚待细节确认而搁置。
+- R4：对照报告中的共享 Header / 单循环、直接出口 True / False 及三种 FailurePolicy，验证实际依赖是否已独立完成、是否仍由循环边界拥有、是否受失败 Scope 影响。不能按 Header 数量、Edge ID、True/False 单独设置特例。验收补充（2026-12-11）：负责人接受 Review 建议，保留报告中 12 项组合的当前语义。fail_fast / continue_running_node 首次失败后不准入 J；continue_running_branch 中，位于父 Scope、实际独立结算的共享 Header 直接边 True/False 保留正常事实，J 按真实入边运行；单循环中归实际失败 Scope 的出口仍按失败边界阻断 J。此确认基于实际 Scope 归属，不推广为 Header 数量或真假值特例，不修改 R4 源码。
 
 ### 2.2 R1 / R2：真实准入与边界结算
 

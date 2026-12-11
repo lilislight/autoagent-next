@@ -406,7 +406,7 @@
 
 ## DEC-036 — 全模块正确性维护：FailurePolicy 优先与保留简单执行边界
 
-**状态：负责人已确认（2026-12-11），待实施维护修复。**
+**状态：负责人已确认并验收（2026-12-11），源码基线 `d4d6da8`。**
 
 依据 [原始审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)（`1072988`，生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`），修复 R1/R2/R3/R8/R9/R10b/R11/R14a/R14b/R15。R4 按已确认 FailurePolicy 和实际 Scope/依赖归属处理；不因 Header 失败新设策略，也不直接把所有 False 改为失败。具体存在争议的 continue_running_branch 图的 Join 结果须以现有契约核实，无法唯一确定时报告。R3 允许后续健康 Scope 合法再次进入兄弟循环，按策略与实际依赖准入，不复活同一已失败结算的下游逻辑实例、不永久封禁 Region。
 
@@ -415,3 +415,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 原因：实际复现支持明确正确性维护，但不支持把所有静态推演和优化建议当成缺陷；应遵循已有策略、逻辑执行身份和 SDK 信任边界。
 
 后果：Core 仍处于维护，不新增开发 Phase 或功能。必要状态仅按实际生命周期保留，若涉及恢复须同步保持 Checkpoint 正确性。按 [维护需求](requirements/CORE-CORRECTNESS-FIX.md) 实现、验证及 Review 后由负责人验收。
+
+### 维护验收补充
+
+负责人确认本轮验收并接受 Review 建议：R4 保持现有行为。continue_running_branch 下处于父 Scope 且实际已独立结算的共享 Header 直接边（含 False）保留正常结果；实际失败 Scope 所拥有的出口仍服从其失败结算。没有新增特殊 FailurePolicy 或按 Header 数量判断的规则。R3 复用 loop_failed_entries 的空集合记录已消费的失败入口，按真实父 Scope 生命周期释放；含该记录的新 Checkpoint 不支持旧 reader 降级，旧数据已经丢失的失败事实无法自动恢复，不承诺跨版本迁移。R14b 的原生层 TypeError 分类限制保留并披露。详见 [验收审查](reviews/CORE-CORRECTNESS-FIX-ACCEPTANCE.md)。本次验收不授权分支合并、不启动其他功能。

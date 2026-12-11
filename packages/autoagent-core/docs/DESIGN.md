@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `1aaedb1d97702a63674b8805f0163e229335b9a5`（生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立；Phase 4.4 已验收，范围收敛为稳定边界 Checkpoint、Load/Unload 及统一 JSON Serialization，不采用原型的运行中记录方案。本文描述已确认契约，实施进度见 ROADMAP。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `d4d6da8d9347cac83779e0827a66c98ec0ed2638`（生产源码树 `5bf9bb9b298e30db39e9fcfa7d454edab0098d16`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立；Phase 4.4 已验收，范围收敛为稳定边界 Checkpoint、Load/Unload 及统一 JSON Serialization，不采用原型的运行中记录方案。本文描述已确认契约，实施进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -122,7 +122,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 - Loop 以 Scope 隔离每一轮。保留自环、合法嵌套、跨层 Back Edge/Exit、共享 Header 的合法兄弟循环切换与 Join 行为；独立分支不应被其他轮次的输出污染。
 - 进入有效循环后需有合法 Back Edge 或 Exit 决策。互斥的继续/退出、关闭不一致的 Scope 等确切控制冲突属于 LoopControlError；不得通过额外图形限制替代调度正确性。
 - 跨 Scope 的退出与兄弟循环的未完成依赖按实际边界结算；不得提前向外部 Join 发布永久 Skip，导致后续合法输入丢失。
-- 已确认失败的 Scope 按 FailurePolicy 完成当前仍允许的工作，不能继续下一轮或经失败边界切换兄弟 Scope；向外传播失败，独立 Scope 可继续。健康 Scope 后续合法选择兄弟循环仍允许准入，不因该静态 Region 曾有失败入口而永久禁止；同一已失败结算的下游逻辑依赖不能因迟到解析复活，真实独立新 Scope 不受历史失败限制。正常 False 及失败传播按真实依赖与边界结算，不设置共享 Header 专用失败策略。具体 R4 依赖归属有疑义时按现有契约核实，不能臆造额外规则。
+- 已确认失败的 Scope 按 FailurePolicy 完成当前仍允许的工作，不能继续下一轮或经失败边界切换兄弟 Scope；向外传播失败，独立 Scope 可继续。健康 Scope 后续合法选择兄弟循环仍允许准入，不因该静态 Region 曾有失败入口而永久禁止；同一已失败结算的下游逻辑依赖不能因迟到解析复活，真实独立新 Scope 不受历史失败限制。正常 False 及失败传播按真实依赖与边界结算，不设置共享 Header 专用失败策略。R4 验收确认：continue_running_branch 下，处于父 Scope 的共享 Header 已独立结算的直接出边（含 False）保留其正常结果，不因失败兄弟而撤销；位于实际失败 Scope 内的出口仍服从该 Scope 的失败结算。仅按真实归属处理，不为 Header 数量或 True/False 建立特例。
 - 挂起或 response-ready 的 Attempt 仍是未完成工作；没有活跃 Task 不等于 Node、Scope 已完成。保留必要的依赖和当前轮次状态，已关闭且无消费者的 Scope 及时释放。
 - 真正无法推进的调度状态为 Stall；合法的外部挂起不是 Stall，也不能掩盖已可确认的独立 Stall。不要求预测任意未来业务条件。
 
@@ -437,6 +437,6 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 - Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 已在 core-simplification 实现并验收 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5 仅保留静态 SubWorkflow。动态 Operator Resolver/Binding 暂缓，不预建动态解析接口、执行反馈、绑定状态及恢复设施；普通 Operator 内部的业务动态选择仍由开发者自行实现。Capability、Registry、Provider、负载均衡等不属于 Core。
 - 静态 SubWorkflow 已实现并验收（§4.3、Phase 5、DEC-035）。Spawn/Await Workflow 仍由外部模块实现，不属于 SubWorkflow。
-- SubWorkflow 已完成设计、实现、审查及负责人验收，Core 进入稳定维护阶段；本轮暂不补充 Examples；针对已复现缺陷执行 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)，不重新开启功能开发，完成维护修复后转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
+- SubWorkflow 已完成设计、实现、审查及负责人验收，Core 进入稳定维护阶段；本轮暂不补充 Examples；[Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md) 已完成并验收，不重新开启功能开发；开发重点转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

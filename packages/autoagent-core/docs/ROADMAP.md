@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `1aaedb1d97702a63674b8805f0163e229335b9a5`，生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `d4d6da8d9347cac83779e0827a66c98ec0ed2638`，生产源码树 `5bf9bb9b298e30db39e9fcfa7d454edab0098d16`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
 
 ## 2. 里程碑总览
 
@@ -204,6 +204,6 @@ Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持
 
 ## 8. 下一步
 
-Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。负责人决定暂不补充 Examples。基于 [原始全模块审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [实际复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)，开展 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)：修复 10 个已确认缺陷、按既有 FailurePolicy 核对 R4，R7/R13 保持现状（DEC-036）。维护需求已确认，待实现、审查和负责人验收；不新设 Phase，不扩展功能。完成后转入其他模块独立设计。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
+Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。负责人决定暂不补充 Examples。基于 [原始全模块审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [实际复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)，开展 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)：修复 10 个已确认缺陷、按既有 FailurePolicy 核对 R4，R7/R13 保持现状（DEC-036）。维护修复已于 2026-12-11 经负责人验收，R4 保持父 Scope 独立直接出边语义。源码基线 `d4d6da8`；[实现报告](reports/REPORT-CORE-CORRECTNESS-FIX.md) · [最终验收](reviews/CORE-CORRECTNESS-FIX-ACCEPTANCE.md)。不新设 Phase，不扩展功能。下一步建议将已验收 Core 同步至主分支及 Agent 开发分支，验证集成后继续 Agent 模块；分支合并另经授权。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
