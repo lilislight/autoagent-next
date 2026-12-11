@@ -1,6 +1,8 @@
 """Cross-package Core + Provider + Tool / ToolSet integration tests."""
 
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -16,7 +18,15 @@ from autoagent.agent.models import (
 )
 from autoagent.agent.providers import HTTPLLMProvider
 from autoagent.agent.providers.adapters import ChatCompletionsAdapter
-from autoagent.agent.tools import FunctionTool, ToolSet, tool
+from autoagent.agent.tools import (
+    FunctionTool,
+    PolicyContext,
+    ToolDecision,
+    ToolOperation,
+    ToolSet,
+    evaluate_tool_policy,
+    tool,
+)
 from autoagent.core import (
     ConditionContext,
     Edge,
@@ -339,3 +349,241 @@ async def test_toolset_definitions_and_dynamic_lookup_in_core_workflow() -> None
     assert (
         captured_bodies[1]["tools"][0]["function"]["description"] == "Fetch v2 weather."
     )
+
+
+@dataclass
+class _PolicyEvaluation:
+    call: LLMToolCall
+    decision: ToolDecision
+
+
+async def test_tool_policy_branching_default_fallback_and_dynamic_binding_in_core_workflow() -> (
+    None
+):
+    executed_writes: list[tuple[str, str]] = []
+
+    def write_note(title: str, body: str) -> str:
+        """Write a note to storage."""
+        executed_writes.append((title, body))
+        return f"saved:{title}"
+
+    def resolve_note_ops(
+        args: dict[str, Any], ctx: Mapping[str, Any]
+    ) -> list[ToolOperation]:
+        return [
+            ToolOperation(
+                action="note.write",
+                resource=args["title"],
+                attributes={"role": ctx.get("role", "guest")},
+            )
+        ]
+
+    def block_secret_policy(ctx: PolicyContext) -> ToolDecision | None:
+        if any(
+            op.action == "note.write" and op.resource == "secret"
+            for op in ctx.operations
+        ):
+            return ToolDecision(action="deny", reason="Secret notes are read-only")
+        return None
+
+    def default_ask_policy(ctx: PolicyContext) -> ToolDecision:
+        return ToolDecision(action="ask", reason="Default approval required")
+
+    write_tool = FunctionTool(
+        write_note,
+        policies=[block_secret_policy],
+        operation_resolver=resolve_note_ops,
+    )
+    tools = ToolSet([write_tool])
+
+    async def run_scenario(title: str, role: str) -> tuple[LLMResponse, list[str]]:
+        observed_branches: list[str] = []
+
+        def mock_server(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            tool_msgs = [m for m in body["messages"] if m.get("role") == "tool"]
+            if not tool_msgs:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "cmpl-pol-1",
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": f"call_{title}",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_note",
+                                                "arguments": json.dumps(
+                                                    {"title": title, "body": "hello"}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-pol-2",
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": f"final:{tool_msgs[0]['content']}",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+
+        async def check_policy(response: LLMResponse) -> _PolicyEvaluation:
+            call = response.tool_calls[0]
+            selected = tools.get(call.name)
+            assert selected is not None
+            decision = await evaluate_tool_policy(
+                selected,
+                call,
+                context={"role": role},
+                default_policy=default_ask_policy,
+            )
+            return _PolicyEvaluation(call=call, decision=decision)
+
+        async def run_allowed_tool(ev: _PolicyEvaluation) -> LLMToolResult:
+            observed_branches.append("allow")
+            selected = tools.get(ev.call.name)
+            assert selected is not None
+            return await selected.ainvoke(ev.call)
+
+        def handle_ask(ev: _PolicyEvaluation) -> LLMToolResult:
+            observed_branches.append("ask")
+            return LLMToolResult(
+                call_id=ev.call.call_id,
+                name=ev.call.name,
+                content=[TextContent(text=f"approval_required:{ev.decision.reason}")],
+                is_error=True,
+            )
+
+        def handle_deny(ev: _PolicyEvaluation) -> LLMToolResult:
+            observed_branches.append("deny")
+            return LLMToolResult(
+                call_id=ev.call.call_id,
+                name=ev.call.name,
+                content=[TextContent(text=f"denied:{ev.decision.reason}")],
+                is_error=True,
+            )
+
+        def build_turn2(ctx: InputMappingContext) -> LLMRequest:
+            turn1_resp = ctx.incoming["turn1_resp"]
+            tool_res = (
+                ctx.incoming.get("allow_res")
+                or ctx.incoming.get("ask_res")
+                or ctx.incoming.get("deny_res")
+            )
+            assert isinstance(turn1_resp, LLMResponse)
+            assert isinstance(tool_res, LLMToolResult)
+            return LLMRequest(
+                model=turn1_resp.model,
+                instructions="Manage notes.",
+                input=[*initial_req.input, *turn1_resp.output, tool_res],
+                tools=tools.definitions,
+            )
+
+        async with httpx.AsyncClient(
+            base_url="https://api.openai.com/v1/",
+            transport=httpx.MockTransport(mock_server),
+        ) as client:
+            provider = HTTPLLMProvider(ChatCompletionsAdapter(), client=client)
+            workflow = Workflow(
+                id="tool-policy-core-flow",
+                nodes=(
+                    Node("turn1", Operator("llm1", provider.ainvoke)),
+                    Node("policy", Operator("policy_check", check_policy)),
+                    Node("exec_allow", Operator("exec_allow", run_allowed_tool)),
+                    Node("handle_ask", Operator("handle_ask", handle_ask)),
+                    Node("handle_deny", Operator("handle_deny", handle_deny)),
+                    Node(
+                        "turn2",
+                        Operator("llm2", provider.ainvoke),
+                        input_mapping=build_turn2,
+                    ),
+                ),
+                edges=(
+                    Edge("e_policy", "turn1", "policy"),
+                    Edge(
+                        "e_allow",
+                        "policy",
+                        "exec_allow",
+                        condition=lambda c: c.output.decision.action == "allow",
+                    ),
+                    Edge(
+                        "e_ask",
+                        "policy",
+                        "handle_ask",
+                        condition=lambda c: c.output.decision.action == "ask",
+                    ),
+                    Edge(
+                        "e_deny",
+                        "policy",
+                        "handle_deny",
+                        condition=lambda c: c.output.decision.action == "deny",
+                    ),
+                    Edge("turn1_resp", "turn1", "turn2"),
+                    Edge("allow_res", "exec_allow", "turn2"),
+                    Edge("ask_res", "handle_ask", "turn2"),
+                    Edge("deny_res", "handle_deny", "turn2"),
+                ),
+            )
+            initial_req = LLMRequest(
+                model="gpt-4.1-mini",
+                instructions="Manage notes.",
+                input=[
+                    LLMMessage(
+                        role="user", content=[TextContent(text=f"Write note {title}")]
+                    )
+                ],
+                tools=tools.definitions,
+            )
+            result = await Invocation(workflow, input=initial_req).run()
+
+        assert result.state.status == "completed"
+        final_resp = result.outputs["turn2"]
+        assert isinstance(final_resp, LLMResponse)
+        return final_resp, observed_branches
+
+    # 1. Default policy fallback: block_secret_policy returns None -> default_ask_policy returns ask; tool not executed.
+    resp_ask, branches_ask = await run_scenario("roadmap", role="editor")
+    assert branches_ask == ["ask"]
+    assert resp_ask.text == "final:approval_required:Default approval required"
+    assert executed_writes == []
+
+    # 2. Dynamic policy binding: add editor allow policy -> subsequent run executes tool on allow branch.
+    def allow_editor_policy(ctx: PolicyContext) -> ToolDecision | None:
+        if ctx.context.get("role") == "editor":
+            return ToolDecision(action="allow", reason="Editor role allowed")
+        return None
+
+    write_tool.policies.append(allow_editor_policy)
+    resp_allow, branches_allow = await run_scenario("roadmap", role="editor")
+    assert branches_allow == ["allow"]
+    assert resp_allow.text == "final:saved:roadmap"
+    assert executed_writes == [("roadmap", "hello")]
+
+    # 3. Deny beats allow even for editor when writing "secret"; tool is not executed.
+    resp_deny, branches_deny = await run_scenario("secret", role="editor")
+    assert branches_deny == ["deny"]
+    assert resp_deny.text == "final:denied:Secret notes are read-only"
+    assert executed_writes == [("roadmap", "hello")]

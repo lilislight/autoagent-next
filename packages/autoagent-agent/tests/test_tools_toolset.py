@@ -1,6 +1,8 @@
 """Unit tests for ToolSet collection, grouping, composition, and dynamic lookup."""
 
 import itertools
+import json
+from typing import Any
 
 import pytest
 
@@ -12,7 +14,13 @@ from autoagent.agent.models import (
     LLMToolResult,
     TextContent,
 )
-from autoagent.agent.tools import FunctionTool, ToolSet, tool
+from autoagent.agent.tools import (
+    FunctionTool,
+    OperationResolver,
+    ToolPolicy,
+    ToolSet,
+    tool,
+)
 
 
 class _CustomTool:
@@ -25,10 +33,18 @@ class _CustomTool:
             parameters={"type": "object", "properties": {}},
         )
         self._reply = reply
+        self.policies: list[ToolPolicy] = []
+        self.operation_resolver: OperationResolver | None = None
 
     @property
     def definition(self) -> LLMToolDefinition:
         return self._definition
+
+    def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]:
+        raw = json.loads(call.arguments)
+        if not isinstance(raw, dict):
+            raise ValueError("Expected JSON object")  # noqa: TRY004
+        return raw
 
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
         return LLMToolResult(

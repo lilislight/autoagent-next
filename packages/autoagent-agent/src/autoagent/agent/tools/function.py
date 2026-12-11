@@ -2,7 +2,7 @@
 
 import inspect
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, get_type_hints
 
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
@@ -17,6 +17,7 @@ from autoagent.agent.models import (
     TextContent,
     VideoContent,
 )
+from autoagent.agent.tools.policy import OperationResolver, ToolPolicy
 
 _CONTENT_TYPES = (TextContent, ImageContent, AudioContent, VideoContent)
 _UNSUPPORTED_PARAM_KINDS = frozenset(
@@ -76,6 +77,8 @@ class FunctionTool:
         *,
         name: str | None = None,
         description: str | None = None,
+        policies: Iterable[ToolPolicy] = (),
+        operation_resolver: OperationResolver | None = None,
     ) -> None:
         if not callable(function):
             raise TypeError("FunctionTool requires a callable")
@@ -120,30 +123,34 @@ class FunctionTool:
             description=resolved_description,
             parameters=parameters,
         )
+        self.policies: list[ToolPolicy] = list(policies)
+        self.operation_resolver: OperationResolver | None = operation_resolver
 
     @property
     def definition(self) -> LLMToolDefinition:
         """Declarative LLMToolDefinition generated from the wrapped function."""
         return self._definition
 
+    def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]:
+        """Parse JSON arguments, validate them, and return native Python kwargs."""
+        raw_args = json.loads(call.arguments)
+        if not isinstance(raw_args, dict):
+            raise ValueError(  # noqa: TRY004
+                f"Invalid tool arguments: expected JSON object, got {type(raw_args).__name__}"
+            )
+        validated = self._args_model.model_validate(raw_args)
+        return {name: getattr(validated, name) for name in self._param_names}
+
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult:
         """Parse and validate JSON arguments, invoke the function, and convert its result."""
         try:
-            raw_args = json.loads(call.arguments)
-        except ValueError as exc:
+            kwargs = self.parse_arguments(call)
+        except json.JSONDecodeError as exc:
             return _error_result(call, f"Invalid tool arguments JSON: {exc}")
-        if not isinstance(raw_args, dict):
-            return _error_result(
-                call,
-                f"Invalid tool arguments: expected JSON object, got {type(raw_args).__name__}",
-            )
-
-        try:
-            validated = self._args_model.model_validate(raw_args)
         except ValidationError as exc:
             return _error_result(call, _format_validation_error(exc))
-
-        kwargs = {name: getattr(validated, name) for name in self._param_names}
+        except ValueError as exc:
+            return _error_result(call, str(exc))
 
         try:
             raw_result = self._function(**kwargs)

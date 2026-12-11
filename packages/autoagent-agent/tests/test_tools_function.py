@@ -326,7 +326,20 @@ assert "autoagent.agent.tools" not in sys.modules
 import autoagent.agent.models as models
 assert "autoagent.agent.tools" not in sys.modules
 import autoagent.agent.tools as tools
-assert set(tools.__all__) == {"FunctionTool", "Tool", "ToolSet", "tool"}
+assert set(tools.__all__) == {
+    "FunctionTool",
+    "OperationResolver",
+    "PolicyContext",
+    "PolicyResult",
+    "Tool",
+    "ToolAction",
+    "ToolDecision",
+    "ToolOperation",
+    "ToolPolicy",
+    "ToolSet",
+    "evaluate_tool_policy",
+    "tool",
+}
 """
     proc = subprocess.run(
         [sys.executable, "-c", script],

@@ -1,7 +1,10 @@
-"""Offline Core Workflow example combining ToolSet, FunctionTool/@tool, and HTTPLLMProvider."""
+"""Offline Core Workflow example combining ToolSet, FunctionTool, ToolPolicy, and HTTPLLMProvider."""
 
 import asyncio
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
 
 import httpx
 from pydantic import BaseModel
@@ -16,7 +19,15 @@ from autoagent.agent.models import (
 )
 from autoagent.agent.providers import HTTPLLMProvider
 from autoagent.agent.providers.adapters import ChatCompletionsAdapter
-from autoagent.agent.tools import FunctionTool, ToolSet, tool
+from autoagent.agent.tools import (
+    FunctionTool,
+    PolicyContext,
+    ToolDecision,
+    ToolOperation,
+    ToolSet,
+    evaluate_tool_policy,
+    tool,
+)
 from autoagent.core import (
     Edge,
     InputMappingContext,
@@ -191,6 +202,204 @@ async def main() -> None:
         assert isinstance(final_resp, LLMResponse)
         assert final_resp.text == "Tokyo is 24C (clear v2, 40% humidity)."
         print(f"[workflow] {final_resp.text}")
+
+    # 3. Real Core Workflow with independent ToolPolicy evaluation and Condition branching
+    @dataclass
+    class PolicyCheck:
+        call: LLMToolCall
+        decision: ToolDecision
+
+    def write_note(title: str, body: str) -> str:
+        """Write a note."""
+        return f"saved:{title}"
+
+    def resolve_note(
+        args: dict[str, Any], ctx: Mapping[str, Any]
+    ) -> list[ToolOperation]:
+        return [ToolOperation(action="note.write", resource=args["title"])]
+
+    def deny_secret(ctx: PolicyContext) -> ToolDecision | None:
+        if any(op.resource == "secret" for op in ctx.operations):
+            return ToolDecision(action="deny", reason="Secret note protected")
+        return None
+
+    def default_ask(ctx: PolicyContext) -> ToolDecision:
+        return ToolDecision(action="ask", reason="Approval required by default")
+
+    note_tool = FunctionTool(
+        write_note,
+        policies=[deny_secret],
+        operation_resolver=resolve_note,
+    )
+    policy_tools = ToolSet([note_tool])
+
+    async def run_policy_demo(title: str) -> str:
+        def policy_mock_server(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            tool_msgs = [m for m in body["messages"] if m.get("role") == "tool"]
+            if not tool_msgs:
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "cmpl-pol-demo-1",
+                        "model": body["model"],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call_note_1",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "write_note",
+                                                "arguments": json.dumps(
+                                                    {"title": title, "body": "demo"}
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-pol-demo-2",
+                    "model": body["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": tool_msgs[0]["content"],
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+
+        async def check_policy(response: LLMResponse) -> PolicyCheck:
+            call = response.tool_calls[0]
+            selected = policy_tools.get(call.name)
+            assert selected is not None
+            decision = await evaluate_tool_policy(
+                selected,
+                call,
+                context={"role": "editor"},
+                default_policy=default_ask,
+            )
+            return PolicyCheck(call=call, decision=decision)
+
+        async def run_allowed(check: PolicyCheck) -> LLMToolResult:
+            selected = policy_tools.get(check.call.name)
+            assert selected is not None
+            return await selected.ainvoke(check.call)
+
+        def block_call(check: PolicyCheck) -> LLMToolResult:
+            return LLMToolResult(
+                call_id=check.call.call_id,
+                name=check.call.name,
+                content=[
+                    TextContent(text=f"{check.decision.action}:{check.decision.reason}")
+                ],
+                is_error=True,
+            )
+
+        def build_turn2(ctx: InputMappingContext) -> LLMRequest:
+            turn1_resp = ctx.incoming["turn1_resp"]
+            tool_res = ctx.incoming.get("allow_res") or ctx.incoming.get("blocked_res")
+            assert isinstance(turn1_resp, LLMResponse)
+            assert isinstance(tool_res, LLMToolResult)
+            return LLMRequest(
+                model=turn1_resp.model,
+                input=[
+                    LLMMessage(
+                        role="user", content=[TextContent(text=f"Write {title}")]
+                    ),
+                    *turn1_resp.output,
+                    tool_res,
+                ],
+                tools=policy_tools.definitions,
+            )
+
+        async with httpx.AsyncClient(
+            base_url="https://api.openai.com/v1/",
+            transport=httpx.MockTransport(policy_mock_server),
+        ) as client:
+            provider = HTTPLLMProvider(ChatCompletionsAdapter(), client=client)
+            flow = Workflow(
+                id="tools-policy-example",
+                nodes=(
+                    Node("turn1", Operator("llm_1", provider.ainvoke)),
+                    Node("policy", Operator("policy_check", check_policy)),
+                    Node("exec_allow", Operator("exec_allow", run_allowed)),
+                    Node("handle_blocked", Operator("handle_blocked", block_call)),
+                    Node(
+                        "turn2",
+                        Operator("llm_2", provider.ainvoke),
+                        input_mapping=build_turn2,
+                    ),
+                ),
+                edges=(
+                    Edge("e_pol", "turn1", "policy"),
+                    Edge(
+                        "e_allow",
+                        "policy",
+                        "exec_allow",
+                        condition=lambda c: c.output.decision.action == "allow",
+                    ),
+                    Edge(
+                        "e_block",
+                        "policy",
+                        "handle_blocked",
+                        condition=lambda c: c.output.decision.action != "allow",
+                    ),
+                    Edge("turn1_resp", "turn1", "turn2"),
+                    Edge("allow_res", "exec_allow", "turn2"),
+                    Edge("blocked_res", "handle_blocked", "turn2"),
+                ),
+            )
+            req = LLMRequest(
+                model="gpt-4.1-mini",
+                input=[
+                    LLMMessage(
+                        role="user", content=[TextContent(text=f"Write {title}")]
+                    )
+                ],
+                tools=policy_tools.definitions,
+            )
+            res = await Invocation(flow, input=req).run()
+            assert res.state.status == "completed"
+            out = res.outputs["turn2"]
+            assert isinstance(out, LLMResponse)
+            return out.text
+
+    ask_out = await run_policy_demo("meeting")
+    assert ask_out == "ask:Approval required by default"
+    print(f"[policy-default] {ask_out}")
+
+    # Dynamically bind an editor allow policy; deny_secret still wins for "secret".
+    note_tool.policies.append(
+        lambda ctx: (
+            ToolDecision(action="allow")
+            if ctx.context.get("role") == "editor"
+            else None
+        )
+    )
+    allow_out = await run_policy_demo("meeting")
+    assert allow_out == "saved:meeting"
+    print(f"[policy-allow] {allow_out}")
+
+    deny_out = await run_policy_demo("secret")
+    assert deny_out == "deny:Secret note protected"
+    print(f"[policy-deny] {deny_out}")
 
 
 if __name__ == "__main__":
