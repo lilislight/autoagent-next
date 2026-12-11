@@ -366,7 +366,7 @@
 
 ## DEC-033 — 收敛 Core 后续开发范围，完成两项扩展后转入维护
 
-**状态：负责人已确认方向（2026-12-11）；Phase 5.1/5.2 具体功能契约待独立设计与验收。**
+**状态：历史规划决策（2026-12-11）；当前收尾范围由 DEC-034 进一步收敛，动态 Operator 延期。**
 
 决策：Phase 4.4 已验收，当前 Core 最后一轮计划内功能开发仅保留动态 Operator Resolver/Binding 与编译期 SubWorkflow。前者由 Core 定义必要接口及执行集成，外部实现解析与选择策略，不引入 Capability、Provider、Registry 等应用层概念；后者服务定义层复用，Compiler 展开为同一 WorkflowIR 的普通 Node/Edge，不在 Runtime 创建独立 Invocation 或特殊执行类型。Spawn/Await Workflow 与跨 Invocation/Worker 协调仍由外部模块组合。
 
@@ -375,3 +375,15 @@
 后果：State Operation、运行中 Checkpoint、Commit Point、Replay/Fork、自动故障恢复及节点级远程执行延期；原 Phase 4.5 不启动，4.6 不作为独立开发阶段，必要稳定性和组合验证并入 Phase 5 最终验收。两项功能分别确定详细需求，完成实现、审查和负责人验收后，暂时结束主动 Core 架构设计，转向其他模块开发；Core 继续接受基于真实缺陷与需求的修复和扩展。此决策不提前确认 Resolver 名称/签名、解析边界、绑定恢复格式、SubWorkflow 公开契约或展开细节，也不授权在详细需求确认前编码。
 
 依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；延续 DEC-021 的外部组合边界和 DEC-031–032 的显式恢复与序列化契约。
+
+## DEC-034 — 暂缓动态 Operator，仅以编译期 SubWorkflow 完成 Core 收尾
+
+**状态：负责人已确认（2026-12-11）；SubWorkflow 具体契约待详细设计。**
+
+决策：动态 Operator Resolver/Binding 移出当前开发里程碑，暂不提供相关 Core API。此前关于动态引用、解析粒度、失败反馈、绑定恢复等讨论均未形成已批准契约，不预建接口或内部结构。仅保留静态 SubWorkflow，原 Phase 5.2 简化为 Phase 5。普通 Operator 内部的业务选择不受影响。
+
+原因：动态解析需处理 Attempt、Continuation、Retry/Timeout、失败反馈和跨进程绑定恢复等复杂契约；当前不优先支持此类高级能力，优先完成具有直接定义层复用价值的 SubWorkflow，尽快转入其他模块开发。
+
+后果：SubWorkflow 仍为编译期展开，不引入独立 Invocation、专用 Runtime 状态或 Spawn/Await 语义。完成其详细设计、实现、审查和负责人验收后，Core 暂时进入维护阶段。其余延期能力及外部组合边界保持 DEC-033 的原则；只有实际需求明确时再评估动态 Operator。本决策不提前锁定 SubWorkflow 的接口、连接规则或编译算法。
+
+依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；部分替代 DEC-033 的计划内功能范围。
