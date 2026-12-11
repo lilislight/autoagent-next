@@ -16,6 +16,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 
 - [Core Simplification 分阶段需求](requirements/PHASE4.3.2-4.3.6.md)、[最终修复审查](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合实现报告](reports/REPORT-CORE-SIMPLIFICATION.md)：Native Data、所有权、Live Context、类型元数据与全局防御性审查。
 - [Phase 4.4.0 原型需求](requirements/PHASE4.4.0.md)：历史独立实验，不是当前生产契约。
 - [Phase 4.4 需求](requirements/PHASE4.4.md)：稳定边界 Checkpoint、Unload/Load 与统一 JSON Serialization。
+- [Phase 5 需求](requirements/PHASE5.md)：编译期 SubWorkflow，沿用 V2 展开语义（设计已确认，待实现）。
 - Phase 1 的[基础验证](reports/REPORT.md)、[整合与稳定性](reports/REPORT-CONSOLIDATION.md)、[数据处理](reports/REPORT-DATA-PROCESSING.md)和[失败策略](reports/REPORT-FAILURE-POLICY.md)报告，及公开定义、源码与行为测试。
 - 已确认的历史设计讨论。历史材料未能完全恢复的地方不凭空补足，不把新推测写成已批准的设计。
 
@@ -46,7 +47,8 @@ Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 
 
 | 概念 | 含义 |
 | --- | --- |
-| Workflow | 静态有向图定义，由 Node、Edge 与 Workflow 级策略组成 |
+| Workflow | 静态有向图定义，由 Node、可选 SubWorkflow、Edge 与 Workflow 级策略组成 |
+| SubWorkflow | 定义层直接嵌入 Workflow 的组合占位符，编译期展开，不是 Runtime 执行类型 |
 | Operator | 可复用执行能力，包含 Entry Handler、类型元数据和可选命名 Continuation |
 | Node | 在 Workflow 中使用一个 Operator，并配置 Hook、Map、Stream、Retry、Timeout 等策略 |
 | Edge | 从 Source Node 到 Target Node 的连接，可带同步 Condition |
@@ -84,6 +86,7 @@ Workflow / Operator / Type Metadata
 
 - Workflow 由 ID、Version、Nodes、Edges 和 FailurePolicy 组成；Version 由开发者管理，并传递到 WorkflowIR。支持 DAG、条件分支、Join 和可约循环，包含合法嵌套及共享 Header 的循环。
 - Node 持有 Operator，可独立配置 InputMapping、OutputBinding、Map、Stream、RetryPolicy、TimeoutPolicy；Edge 可配置 Condition。没有单独的 LLM/Tool/System Command 执行类型。
+- Workflow 可通过 SubWorkflow 占位符直接嵌入其他 Workflow，定义层复用在编译期展开，详见 §4.3。
 - Workflow 拥有结构性入口和出口。存在多个结构入口时，Invocation 创建需显式选择入口；结果按结构出口 Node ID 组织，不按是否只有一个出口改变类型。
 - 运行期间不动态修改已经编译的图。多个 Invocation 可共享同一 WorkflowIR，但输入、Context、运行状态、结果和控制彼此独立。
 
@@ -97,6 +100,18 @@ Compiler 负责定义合法性、标识和引用、Hook/Handler 调用协议、�
 - Suspension 是控制结果，不属于最终业务输出。仅挂起的 Handler 不要求产生终态业务值。
 - 已有明确调用协议时，不能仅因业务注解无法解析或无法证明业务类型兼容而禁止合法流式 Continuation，或要求证明动态目标和分支终止。缺失 Schema 能力不是执行错误。合法长期挂起无须终止 Handler。不得为了预判无 Continuation 的非法返回而额外增加未批准的静态禁令；实际非法 Suspension 仍需拒绝。
 - 编译结果应可复用，不为每次 Invocation 重复编译或重新解释不变的定义。具体索引、图算法及内部结构以源码为准。
+
+### 4.3 编译期 SubWorkflow（Phase 5 已确认设计）
+
+沿用 [V2 expansion.py](https://github.com/lilislight/AutoAgent/blob/a3e776207c0e676488ca5a00feb29d950860b45e/autoagent/core/compiler/expansion.py) 的编译语义，适配当前声明式 Python 定义与 Native Data Model。SubWorkflow 引用 Workflow 对象，具有实例 ID 和可选的入口、出口选择器。它可与普通 Node 混合定义、嵌套、重复复用，不带独立执行 Hook、策略或 UserEvents。外层 Edge 正常连接占位符。
+
+- Compiler 在普通编译前递归展开，按嵌入实例路径使用 `/` 限定 Node/Edge ID，父边保留其定义层 ID/Condition 并重写真实端点。保留声明顺序，不修改源定义或复制 Operator。允许重复引用，拒绝真实递归、实际 ID 冲突与非法端点；不为命名便利限制原有合法普通图。
+- 每个嵌入选一个结构性入口和一个可达结构性出口；单候选自动选择，多候选明确选择，无效选择报错。先按选定入口的结构可达性裁剪节点/边，再选择出口；可达非法引用仍验证。选择出口仅重写外部出边，不裁剪其他可达出口、不隐式 Join、不要求选定出口必然执行。嵌套边界使用定义层局部 ID 递归解析，最终完整图重新分析入口出口、Loop 与调度索引。
+- 保留 V2 的 Hook 局部身份原则：InputMapping.incoming 用真实来边的作者定义 Edge ID；Condition.source_node_id 用该边原定义的 source ID（从占位符出发仍为占位符 ID）。编译期生成必要的最小适配，不恢复 V2 全局 Output Lookup，不静默覆盖冲突输入。普通未嵌入图行为不变；真实调度、错误、Event、Result、Checkpoint 均使用全局展开 ID。
+- 不建立子 Invocation、Context、Scope、FailurePolicy、独立状态或虚拟入口出口；所有内部 Node 共用原 Invocation 的 Live Context，正常 Hook、数据所有权、失败策略、Map/Stream、Retry/Timeout、Suspension/Continuation 按现有契约。嵌入入口消费实际父边数据，只有真正 Invocation entry 使用 invocation_input，不自动虚构子输入映射。
+- 同一确定性展开图按现有 Workflow ID + Version 与 Checkpoint 机制恢复，不新增版本/指纹或子图管理事件。编译后的普通执行路径不增加子图状态机、重新展开或额外历史数据。
+
+具体公开定义、展开与测试要求见 [Phase 5](requirements/PHASE5.md)、DEC-035。实现细节以最小机制为原则；不引入动态 Operator、Spawn/Await 或 V2 旧架构。
 
 ## 5. Scheduler 与 Scope
 
@@ -421,7 +436,7 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
 - Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 已在 core-simplification 实现并验收 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5 仅保留静态 SubWorkflow。动态 Operator Resolver/Binding 暂缓，不预建动态解析接口、执行反馈、绑定状态及恢复设施；普通 Operator 内部的业务动态选择仍由开发者自行实现。Capability、Registry、Provider、负载均衡等不属于 Core。
-- 静态 SubWorkflow：Workflow 定义层组合能力，由 Compiler 展开为同一 WorkflowIR 的普通 Node/Edge；Runtime 不引入新的执行类型、独立 Invocation 或专用状态机，共用原 Invocation 的 Context 和调度。嵌套与多次复用为设计目标；入口出口、命名空间、Hook/Context 组合、编译及验证规则待详细确认。Spawn/Await Workflow 仍由外部模块实现，不属于 SubWorkflow。
+- 静态 SubWorkflow 的详细设计已确认（§4.3、Phase 5、DEC-035），待实现。Spawn/Await Workflow 仍由外部模块实现，不属于 SubWorkflow。
 - SubWorkflow 完成设计、实现、审查及负责人验收后，Core 暂时进入稳定维护阶段，开发重点转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

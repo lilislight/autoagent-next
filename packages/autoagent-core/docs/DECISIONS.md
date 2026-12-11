@@ -378,7 +378,7 @@
 
 ## DEC-034 — 暂缓动态 Operator，仅以编译期 SubWorkflow 完成 Core 收尾
 
-**状态：负责人已确认（2026-12-11）；SubWorkflow 具体契约待详细设计。**
+**状态：负责人已确认（2026-12-11）；SubWorkflow 具体契约由 DEC-035 确认。**
 
 决策：动态 Operator Resolver/Binding 移出当前开发里程碑，暂不提供相关 Core API。此前关于动态引用、解析粒度、失败反馈、绑定恢复等讨论均未形成已批准契约，不预建接口或内部结构。仅保留静态 SubWorkflow，原 Phase 5.2 简化为 Phase 5。普通 Operator 内部的业务选择不受影响。
 
@@ -387,3 +387,15 @@
 后果：SubWorkflow 仍为编译期展开，不引入独立 Invocation、专用 Runtime 状态或 Spawn/Await 语义。完成其详细设计、实现、审查和负责人验收后，Core 暂时进入维护阶段。其余延期能力及外部组合边界保持 DEC-033 的原则；只有实际需求明确时再评估动态 Operator。本决策不提前锁定 SubWorkflow 的接口、连接规则或编译算法。
 
 依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；部分替代 DEC-033 的计划内功能范围。
+
+## DEC-035 — 继承 V2 的编译期 SubWorkflow 组合语义
+
+**状态：负责人已确认（2026-12-11，Phase 5），待实现与验收。**
+
+决策：以 V2 固定提交 `a3e776207c0e676488ca5a00feb29d950860b45e` 的 [展开实现](https://github.com/lilislight/AutoAgent/blob/a3e776207c0e676488ca5a00feb29d950860b45e/autoagent/core/compiler/expansion.py) 和测试为参考。SubWorkflow 直接引用 Workflow，按嵌入实例递归展开；单入口/出口自动选择，多候选显式选择；先按入口结构可达范围裁剪，再选择对外连接出口，保留其他可达出口。使用 `/` 路径形成唯一真实 Node/Edge ID，重写父边，普通编译器重新分析完整图。
+
+原因：V2 已验证定义层组合、复用、嵌套和边界选择，不需要重新构造执行抽象。现有 Core 已移除全局历史输出访问及物理业务值包装，只需适配 InputMapping 的局部 Edge ID 和 Condition 的作者源 Node ID；真实运行/观测/恢复身份仍用展开 ID。
+
+后果：SubWorkflow 不是新执行类型，不产生独立 Invocation、Context、Scope、Retry/Timeout/Map/Stream、Policy 或事件；共享外层 Context、FailurePolicy 与既有执行/恢复机制。嵌入入口遵守当前 incoming 和 invocation_input 契约，不迁移 V2 的数据查找、Capability、Pydantic、Registry 或 Revision。通过必要的编译、运行、恢复与性能测试后结束 Core 计划内功能开发。动态 Operator 继续延期，Spawn/Await 继续由外部实现。
+
+依据：[DESIGN §4.3](DESIGN.md)、[Phase 5](requirements/PHASE5.md)；延续 DEC-034 的收尾边界。具体内部字段与算法由实现决定；遇到未明确的实际契约冲突提交负责人确认，不通过扩大功能或限制合法图来解决。

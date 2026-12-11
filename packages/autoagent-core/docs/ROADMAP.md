@@ -32,7 +32,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 
 | 4.4 | Checkpoint, Load/Unload & Serialization | 已验收：de6b4dc |
 | 4.5 | Replay & Fork | 暂缓，不属于当前收尾范围 |
 | 4.6 | Lifecycle & Stabilization | 暂不独立启动；必要集成验证纳入 Phase 5 验收，外部组合由上层验证 |
-| 5 | Compile-time SubWorkflow | 最后一项计划内 Core 功能开发；待详细设计 |
+| 5 | Compile-time SubWorkflow | 需求已确认，待实现（最后一项计划内 Core 功能） |
 
 ## 3. Phase 1 — 基础执行内核
 
@@ -194,7 +194,7 @@ Phase 4.4 已提供稳定边界的 Checkpoint/Load/Unload 与跨进程验证。�
 
 目标：提高 Workflow 定义阶段的组合与复用便利性。SubWorkflow 作为静态定义层概念，由 Compiler 展开到同一 WorkflowIR 的普通 Node/Edge 中；Runtime 不新增 SubWorkflow 执行类型、不创建独立 Invocation，共用原 Invocation 的 Context、调度及状态管理。支持嵌套及同一个 SubWorkflow 的多次复用作为设计目标。
 
-待确认：入口/出口连接、节点和边的命名空间、InputMapping/OutputBinding 的组合、Context Key 使用规则、嵌套/循环/失败语义、编译后身份与 Event/Checkpoint 契约。避免提前创建独立运行时或隐式 Context 隔离。具体公开定义、展开规则及验收需求待详细设计批准。
+状态：**需求已确认（2026-12-11），待实现，未验收。** 以 V2 固定提交的 SubWorkflow 实现及测试为参考，保留边界选择、入口可达裁剪、出口连接、命名空间、嵌套复用和 Hook 局部身份，适配当前 Core。资料：[Phase 5 需求](requirements/PHASE5.md) · DESIGN §4.3 · DEC-035。
 
 Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持久化协调等继续由外部模块组合，不属于静态 SubWorkflow，也不进入 Phase 5 Core 功能范围。
 
@@ -204,6 +204,6 @@ Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持
 
 ## 8. 下一步
 
-Phase 4.4 已验收。下一项为 Phase 5 编译期 SubWorkflow 的详细设计，尚未授权直接编码。原 Phase 5.1 动态 Operator Resolution 已移出当前里程碑，原 Phase 5.2 简化为 Phase 5（两者均未进入实现，无需迁移已交付阶段编号）。完成 SubWorkflow 并最终验收后暂停主动扩展 Core，继续其他模块独立设计。旧 `core` 及独立原型等历史分支继续保留；本次路线调整不合并或删除分支。
+Phase 4.4 已验收。下一项按已确认的 [Phase 5 需求](requirements/PHASE5.md) 实现编译期 SubWorkflow，完成验证后提交 Review。原 Phase 5.1 动态 Operator Resolution 已移出当前里程碑，原 Phase 5.2 简化为 Phase 5（两者均未进入实现，无需迁移已交付阶段编号）。完成 SubWorkflow 并最终验收后暂停主动扩展 Core，继续其他模块独立设计。旧 `core` 及独立原型等历史分支继续保留；本次路线调整不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
