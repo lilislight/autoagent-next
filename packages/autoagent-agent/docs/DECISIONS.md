@@ -43,3 +43,13 @@ Agent Models/Provider 的 JSON 字段改用已有 Pydantic JsonValue，保持当
 负责人确认 ToolSet 内同名工具必须拒绝重复添加，不采用覆盖语义；支持分组组合，执行时使用当前集合查找，不冻结 LLM 请求时的集合。采用普通 dict[str, Tool] 与 Iterable[Tool] 构造/迭代，使独立 ToolSet 可作为分组通过 Python 展开或 chain 组合，新集合拥有独立成员关系并共享实际 Tool 实例；组合冲突同样拒绝。不引入专用分组树、命名空间、Registry、锁、版本或执行管理器。
 
 ToolSet 只管理运行时资源，definitions 提供当前定义列表，get 返回当前 Tool 或 None。动态移除不取消已经获取的引用或在途执行；调用方处理找不到的工具。保持工具定义/调用/结果的可序列化业务契约，ToolSet 与函数实例不纳入持久化，恢复时由外部重新绑定。具体接口及缺失/重复行为见 DESIGN §6.7 与 PHASE3.2。
+
+## AD-007 — 函数式 Tool Policy、有效参数与默认回退（2026-12-11）
+
+负责人确认仅取消旧版声明式规则引擎，不删除权限业务语义。Tool/FunctionTool 持有可变 policies 列表和可选 OperationResolver，多工具可复用同一普通同步/异步 Policy 函数；PolicyContext 直接提供 Tool Definition、有效 Args、完整 Operations 列表及外部 Context。不需要 JSON Facts 投影或中间准备对象。每个 Tool 独立持有列表，ToolSet 保持纯集合。
+
+从 ainvoke 提取 parse_arguments，权限阶段与执行阶段分别解析，不恢复 PreparedToolCall，不特殊处理动态默认值或预建缓存。有效参数直接使用 Pydantic 解析所得的原生 Python 值。OperationResolver 接收 args/context，可同步或异步，完整操作列表交给每个 Policy，而非逐 Operation 重复调用。
+
+Policy 返回 ToolDecision 或 None（未匹配）；依次评估全部工具绑定的 Policy，匹配决定按 deny > ask > allow 合并。未匹配时使用调用方提供的 Default Policy（必须作出明确决定）；没有 Default Policy 时 Allow，无任何权限配置时跳过解析与 Resolver。权限异常传播，不吞掉为 Allow；ainvoke 保持原错误结果契约且不隐式执行权限判断。真实授权与执行目标一致性及审批期间变更由业务和上层编排处理。PolicyContext/解析 kwargs 临时使用；Decision/Operation 支持按需序列化，运行时函数和工具重新绑定。
+
+不引入声明式规则、条件表达式、OperationSchema、Explain、PolicyManager、审批状态或 Codec。AD-004 中待定的权限参数与策略绑定由本决策明确，Phase 3.1 的独立执行语义保留。接口与验收见 DESIGN §6.8、PHASE3.3。

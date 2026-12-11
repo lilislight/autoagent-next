@@ -424,21 +424,26 @@ Tools 提供独立的工具定义与执行能力，不绑定特定 Provider、�
 
 - Phase 3.1：Tool Protocol、FunctionTool 与 @tool，函数参数 Schema、解析校验、执行、结果转换。
 - Phase 3.2：ToolSet，纯工具集合、动态添加/移除/查找、定义列表、分组与组合；同名工具禁止重复添加，执行时查找当前集合。
-- Phase 3.3：Tool Policy，独立权限判断（allow/ask/deny）。参数事实、默认值与类型转换对权限的影响届时明确；审批、挂起、执行调度由上层 Workflow 编排。
+- Phase 3.3：Tool Policy，工具绑定多个同步/异步权限函数，基于有效 Args、Operations、外部 Context 判断（allow/ask/deny），合并匹配结果及 Default Policy 回退；审批、挂起、执行调度由上层 Workflow 编排。
 
-Tool 只负责执行，Policy 只负责决策，ToolSet 只负责集合管理。Phase 3.1 不增加 PreparedToolCall、prepare/execute_prepared、check_permission 或 ToolContext；不为后续权限功能预建中间对象、参数快照或执行接口。外部依赖优先由闭包、绑定方法等普通 Python 机制提供，不引入上下文注入框架。后续策略不得仅凭未经解析的参数与实际生效参数一致的假设作权限判断。
+Tool 持有执行能力与可选的权限绑定，Policy 只负责决策，ToolSet 只负责集合管理。ainvoke 不隐式执行权限判断；权限入口独立。保持取消 PreparedToolCall、prepare/execute_prepared、check_permission 与 ToolContext 的决定；通过 parse_arguments 复用既有参数解析。外部资源优先由闭包、绑定方法提供，权限判断可接收调用方的外部 Context；不引入上下文注入框架。
 
-### 6.2 Tool Protocol（Phase 3.1）
+### 6.2 Tool Protocol（Phase 3.1 基础，Phase 3.3 扩展）
 
 ```python
 class Tool(Protocol):
     @property
     def definition(self) -> LLMToolDefinition: ...
 
+    policies: list[ToolPolicy]
+    operation_resolver: OperationResolver | None
+
+    def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]: ...
+
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult: ...
 ```
 
-结构化协议，无强制继承、runtime_checkable、额外属性或同步调用接口。调用者负责选择正确工具；不在单个 Tool 内实现名称路由、集合管理或权限判断。未来其他工具类型可直接实现 Protocol，不依赖 FunctionTool。
+结构化协议，无强制继承、runtime_checkable 或同步执行接口。Phase 3.3 新增 policies、operation_resolver、parse_arguments（见 §6.8），已有自定义 Tool 实现按新协议迁移；无权限时提供空 policies、None resolver。调用者负责选择正确工具；不在单个 Tool 内实现名称路由、集合管理或权限执行。未来其他工具类型可直接实现 Protocol，不依赖 FunctionTool。
 
 ### 6.3 FunctionTool 与声明
 
@@ -450,10 +455,17 @@ class FunctionTool:
         *,
         name: str | None = None,
         description: str | None = None,
+        policies: Iterable[ToolPolicy] = (),
+        operation_resolver: OperationResolver | None = None,
     ) -> None: ...
 
     @property
     def definition(self) -> LLMToolDefinition: ...
+
+    policies: list[ToolPolicy]
+    operation_resolver: OperationResolver | None
+
+    def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]: ...
 
     async def ainvoke(self, call: LLMToolCall) -> LLMToolResult: ...
 
@@ -467,9 +479,9 @@ FunctionTool 接收普通同步/异步 Python 函数（含绑定方法、闭包�
 
 ### 6.4 调用与参数边界
 
-ainvoke 内完成 JSON 参数解析 → 参数模型校验 → 取实际 Python kwargs → 执行函数 → 转换结果。不暴露任何中间准备对象。
+ainvoke 调用 parse_arguments 完成 JSON 参数解析 → 参数模型校验 → 取实际 Python kwargs，再执行函数并转换结果。parse_arguments 同时供权限入口使用，解析失败直接抛出原生异常；ainvoke 保持 §6.5 的错误结果语义。不暴露任何中间准备对象。
 
-arguments 是原始 JSON 字符串，解析结果须为 JSON Object（无参函数使用 {}）。使用 Pydantic 正常类型转换及默认值，拒绝未知参数（extra="forbid"），不静默忽略 LLM 提供的额外字段。使用校验后的实际字段值调用 function(**kwargs)，保留嵌套 Pydantic Model/Enum 等 Python 类型，不用 model_dump 把参数再转换为普通字典。不重复校验或自行实现类型转换、默认值机制。
+arguments 是原始 JSON 字符串，解析结果须为 JSON Object（无参函数使用 {}）。使用 Pydantic 正常类型转换及默认值，拒绝未知参数（extra="forbid"），不静默忽略 LLM 提供的额外字段。使用校验后的实际字段值调用 function(**kwargs)，保留嵌套 Pydantic Model/Enum 等 Python 类型，不用 model_dump 把参数再转换为普通字典。单次 parse_arguments 不重复校验或自行实现类型转换、默认值机制；权限判断与 ainvoke 可分别解析一次，不缓存有效参数，不为动态默认值等非确定性解析增加特殊一致性机制。
 
 同步函数在当前执行线程直接调用，异步函数 await；不默认使用线程池、不创建任务、不实现并发控制、Retry 或 Timeout。调用状态与参数模型实例为单次调用局部状态，不缓存跨调用参数。函数的外部副作用与自身并发安全由实现者负责。
 
@@ -492,7 +504,7 @@ arguments 是原始 JSON 字符串，解析结果须为 JSON Object（无参函�
 
 ### 6.6 模块与集成
 
-Phase 3.1 仅新增 tools/__init__.py、base.py、function.py，公开 Tool、FunctionTool、tool。复用现有 Pydantic 与 Models，不增加依赖，不修改 Core 或 Provider。直接将 tool.ainvoke 作为 Core Operator 的执行函数，定义通过 tool.definition 放入 LLMRequest.tools。使用真实 Core Workflow 验证 LLMToolCall → Tool → LLMToolResult 及 Provider 多轮调用；不实现 ReAct Agent、ToolSet、Policy、MCP 或审批流程。详见 [PHASE3.1.md](requirements/PHASE3.1.md)。
+Phase 3.1 历史交付仅新增 tools/__init__.py、base.py、function.py，公开 Tool、FunctionTool、tool。复用现有 Pydantic 与 Models，不增加依赖，不修改 Core 或 Provider。直接将 tool.ainvoke 作为 Core Operator 的执行函数，定义通过 tool.definition 放入 LLMRequest.tools。使用真实 Core Workflow 验证 LLMToolCall → Tool → LLMToolResult 及 Provider 多轮调用；不实现 ReAct Agent、ToolSet、Policy、MCP 或审批流程。详见 [PHASE3.1.md](requirements/PHASE3.1.md)。
 
 ### 6.7 ToolSet（Phase 3.2）
 
@@ -535,6 +547,115 @@ if selected is not None:
 ```
 
 实现仅新增 tools/toolset.py 与更新 tools/__init__.py 的公开导出。使用真实 Core Workflow + 已有 Provider 验证定义列表、动态集合变化与执行时查找；ToolSet 通过闭包/绑定资源提供，不作为恢复数据。参见 [PHASE3.2.md](requirements/PHASE3.2.md)。
+
+### 6.8 Tool Policy（Phase 3.3）
+
+仅提供函数式权限判断，保留旧版工具绑定、有效参数、业务 Operation、外部 Context、多个权限组合与 Default Policy 的能力，不实现声明式规则引擎。独立于 Core 执行接口及 Provider 协议。
+
+#### 6.8.1 数据类型与函数契约
+
+```python
+ToolAction = Literal["allow", "ask", "deny"]
+
+
+class ToolDecision(Model):
+    action: ToolAction
+    reason: str | None = None
+
+
+class ToolOperation(Model):
+    action: str
+    resource: str | None = None
+    attributes: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+@dataclass
+class PolicyContext:
+    tool: LLMToolDefinition
+    args: dict[str, Any]
+    operations: list[ToolOperation]
+    context: Mapping[str, Any]
+
+
+PolicyResult = ToolDecision | None
+ToolPolicy = Callable[[PolicyContext], PolicyResult | Awaitable[PolicyResult]]
+OperationResolver = Callable[
+    [dict[str, Any], Mapping[str, Any]],
+    list[ToolOperation] | Awaitable[list[ToolOperation]],
+]
+```
+
+ToolDecision 与 ToolOperation 使用已有 Model/Pydantic JsonValue；不附加 action/resource 业务枚举、非空限制或自定义校验。PolicyContext 是单次判断的原生临时 dataclass，tool 是原 LLMToolDefinition，args 是 parse_arguments 返回的原生 kwargs（包括嵌套 Model、Enum、有效默认值），operations 是整个 Operation 列表，context 是调用方给出的原生 Mapping（未提供则空 dict）。不进行 JSON 投影、冻结、深拷贝或内部序列化。Resolver 与 Policy 将输入当作只读数据使用，业务资源可由闭包/绑定方法提供。ToolOperation 不要求框架解释其 action 或 resource；无 Resolver 或返回空列表时仍可根据其他字段判断。
+
+#### 6.8.2 绑定与参数解析
+
+Tool Protocol 和 FunctionTool 的扩展见 §6.2–6.4。FunctionTool 构造时对 policies Iterable 做一次 list 构造，每个 Tool 持有独立列表，复用其中的实际函数对象；可追加、移除、替换整个列表，operation_resolver 可替换或置 None。@tool 保留已有直接装饰形式，产生 FunctionTool 后通过属性绑定权限；有构造选项时直接使用 FunctionTool，不扩展参数化装饰器。ToolSet 不增加权限注册/组合接口，多个工具直接共享同一个 Policy 函数。
+
+parse_arguments(call) 提取并复用当前 FunctionTool JSON Object 解析、Pydantic 校验和真实 kwargs 获取逻辑。JSON 语法、非 Object 与参数校验错误按原生 ValueError（含 JSONDecodeError、ValidationError）等传播，不执行工具。ainvoke 在参数解析边界把这些错误转换为原有可读 is_error=True ToolResult；保留之前正常执行、返回值转换、异常及取消语义。不要为权限阶段引入额外参数模型、schema 校验或动态默认值处理。两次解析的一致性由开发者及实际执行逻辑保证；权限参数不自动成为执行参数。
+
+#### 6.8.3 独立权限判断与默认回退
+
+```python
+async def evaluate_tool_policy(
+    tool: Tool,
+    call: LLMToolCall,
+    *,
+    context: Mapping[str, Any] | None = None,
+    default_policy: ToolPolicy | None = None,
+) -> ToolDecision: ...
+```
+
+- 无绑定 Policy 且未提供 Default Policy 时直接返回 ToolDecision(action="allow")，不解析参数、不调用 Resolver；正常 ainvoke 仍校验外部参数。这是显式未配置权限判断的 SDK 语义，不是对任意工具的安全保证。
+- 其他情况：parse_arguments 一次，构建外部 context（None 时为空字典）；可选 Resolver 调用一次，直接调用同步函数、await 异步结果。构建一次 PolicyContext；所有绑定 Policy 与可能调用的 Default Policy 共享这一判断输入，整个 operations 列表一次性传给每个函数，不按 Operation 重复执行。
+- 按绑定顺序串行调用全部 Policy，支持同步返回和 Awaitable，不因前面已有决定而跳过后续 Policy；不创建 Task 或并发调度。None 表示未匹配，不是第四种决策。对所有非 None 决策按 deny > ask > allow 合并，与绑定顺序无关（reason 的顺序除外）。最高优先级决定的非空 reason 按绑定顺序用 "; " 连接；无原因时为 None，不合并低优先级原因。
+- 仅当所有绑定 Policy 返回 None 或没有绑定时，调用提供的 Default Policy 一次。Default Policy 使用相同的 PolicyContext 和同步/异步机制，但必须返回明确 ToolDecision；若返回 None，直接抛 ValueError，不把未匹配误当作 Allow。未提供 Default Policy 时最终回退 Allow。Default Policy 不参与普通决策的优先级竞争。
+- 参数解析、Resolver、Policy、Default Policy 的异常正常传播，不吞掉、不转换为 Allow 或未匹配、不自动构造工具错误结果；取消正常传播。除 Default Policy 不允许 None 的必要契约外，信任开发者遵守函数返回类型，不重复校验、转换结果。调用方负责处理未知工具与权限判断异常，不在 evaluator 执行工具。
+- 每次新判断读取当前工具绑定及外部 Context，不维持历史版本、冻结列表、锁或并发修改保障；开发者不应在同一次在途判断期间修改其依赖的权限列表或判断数据。动态修改在随后判断中生效。执行阶段仍由调用方选择已授权的实际 Tool；审批期间工具、参数或权限变化导致的授权关联由上层编排解决，不自动将旧授权应用到新工具。
+
+#### 6.8.4 使用方式与职责边界
+
+```python
+def resolve_write(args, context):
+    return [
+        ToolOperation(
+            action="file.write",
+            resource=args["path"],
+        )
+    ]
+
+
+def filesystem_policy(ctx: PolicyContext) -> ToolDecision | None:
+    if any(op.action == "file.write" for op in ctx.operations):
+        return ToolDecision(action="ask", reason="File modification")
+    return None
+
+
+def default_policy(ctx: PolicyContext) -> ToolDecision:
+    return ToolDecision(action="ask", reason="No explicit permission matched")
+
+
+write_tool = FunctionTool(
+    write_file,
+    policies=[filesystem_policy],
+    operation_resolver=resolve_write,
+)
+tools = ToolSet([write_tool])
+selected = tools.get(call.name)
+if selected is not None:
+    decision = await evaluate_tool_policy(
+        selected,
+        call,
+        context={"workspace": "/project", "role": "developer"},
+        default_policy=default_policy,
+    )
+    if decision.action == "allow":
+        result = await selected.ainvoke(call)
+    # ask / deny are handled by the caller.
+```
+
+上述 Operation 仅示意业务意图，不构成资源安全隔离；真实工具需确保权限依据与实际操作一致。Policy 不执行审批、挂起、工具调用或结果回传；上层可通过真实 Core Operator/Condition/Suspension 组合。ToolDecision、ToolOperation 可在必要时按 Pydantic 序列化，LLMToolCall/Result 使用已有 DTO；PolicyContext、解析后的 kwargs、Policy/Resolver、Tool 实例和 ToolSet 不作为必须持久化的运行时数据，恢复时重新构建或绑定。正常执行不做额外编码，暂不实现 Codec。
+
+Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py，导出 ToolAction、ToolDecision、ToolOperation、PolicyContext、PolicyResult、ToolPolicy、OperationResolver、evaluate_tool_policy。保持 ToolSet 实现、Models、Providers、Core 与依赖不变；迁移现有自定义 Tool 测试实现及公开导出断言。不得恢复 PreparedToolCall、声明式条件/路径/正则引擎、OperationSchema、PolicyExplanation、额外权限管理器或审批运行时。详见 [PHASE3.3.md](requirements/PHASE3.3.md)。
 
 ## 7. Core 集成与 Agent 编排
 
