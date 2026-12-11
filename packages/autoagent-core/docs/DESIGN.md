@@ -122,7 +122,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 - Loop 以 Scope 隔离每一轮。保留自环、合法嵌套、跨层 Back Edge/Exit、共享 Header 的合法兄弟循环切换与 Join 行为；独立分支不应被其他轮次的输出污染。
 - 进入有效循环后需有合法 Back Edge 或 Exit 决策。互斥的继续/退出、关闭不一致的 Scope 等确切控制冲突属于 LoopControlError；不得通过额外图形限制替代调度正确性。
 - 跨 Scope 的退出与兄弟循环的未完成依赖按实际边界结算；不得提前向外部 Join 发布永久 Skip，导致后续合法输入丢失。
-- 已确认失败的 Scope 按 FailurePolicy 完成当前仍允许的工作，不能继续下一轮或经失败边界切换兄弟 Scope；向外传播失败，独立 Scope 可继续。
+- 已确认失败的 Scope 按 FailurePolicy 完成当前仍允许的工作，不能继续下一轮或经失败边界切换兄弟 Scope；向外传播失败，独立 Scope 可继续。健康 Scope 后续合法选择兄弟循环仍允许准入，不因该静态 Region 曾有失败入口而永久禁止；同一已失败结算的下游逻辑依赖不能因迟到解析复活，真实独立新 Scope 不受历史失败限制。正常 False 及失败传播按真实依赖与边界结算，不设置共享 Header 专用失败策略。具体 R4 依赖归属有疑义时按现有契约核实，不能臆造额外规则。
 - 挂起或 response-ready 的 Attempt 仍是未完成工作；没有活跃 Task 不等于 Node、Scope 已完成。保留必要的依赖和当前轮次状态，已关闭且无消费者的 Scope 及时释放。
 - 真正无法推进的调度状态为 Stall；合法的外部挂起不是 Stall，也不能掩盖已可确认的独立 Stall。不要求预测任意未来业务条件。
 
@@ -257,7 +257,7 @@ run/pause/cancel/resume 等待真实稳定边界结果，而非仅 ACK；respond
 
 ## 9. Runtime API、Suspend 与 Continuation
 
-普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。
+普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。同一有效流式 Segment/Task 的 Reducer、Chunk Mapper/Sink 保留当前 RuntimeAPI 可见性；流式 Segment 始终不能 Suspend，不增加逐 Chunk 的访问隔离。
 
 ```python
 def prepare(value: int) -> Suspension:
@@ -384,7 +384,7 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 
 ### 12.3 User Event
 
-User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
+User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步重入 respond 时 User Event 可能先生成 responded 后生成 suspended；保留实际生成及即时交付，不承诺同一 Suspension 的额外因果排序，不增设通知队列。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
 
 ### 12.4 Serialization、Checkpoint 与 Load/Unload（Phase 4.4 已确认设计）
 
@@ -437,6 +437,6 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 - Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 已在 core-simplification 实现并验收 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5 仅保留静态 SubWorkflow。动态 Operator Resolver/Binding 暂缓，不预建动态解析接口、执行反馈、绑定状态及恢复设施；普通 Operator 内部的业务动态选择仍由开发者自行实现。Capability、Registry、Provider、负载均衡等不属于 Core。
 - 静态 SubWorkflow 已实现并验收（§4.3、Phase 5、DEC-035）。Spawn/Await Workflow 仍由外部模块实现，不属于 SubWorkflow。
-- SubWorkflow 已完成设计、实现、审查及负责人验收，Core 进入稳定维护阶段；后续先补充实用 Examples，再将功能开发重点转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
+- SubWorkflow 已完成设计、实现、审查及负责人验收，Core 进入稳定维护阶段；本轮暂不补充 Examples；针对已复现缺陷执行 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)，不重新开启功能开发，完成维护修复后转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

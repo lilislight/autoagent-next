@@ -204,6 +204,6 @@ Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持
 
 ## 8. 下一步
 
-Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。下一步补充面向使用者的可运行 Examples，覆盖主要公开 API 和典型组合场景；具体清单另行讨论，不新增 Core 功能或依赖。之后转入其他模块独立设计。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
+Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。负责人决定暂不补充 Examples。基于 [原始全模块审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [实际复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)，开展 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)：修复 10 个已确认缺陷、按既有 FailurePolicy 核对 R4，R7/R13 保持现状（DEC-036）。维护需求已确认，待实现、审查和负责人验收；不新设 Phase，不扩展功能。完成后转入其他模块独立设计。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

@@ -403,3 +403,15 @@
 ### Phase 5 验收补充
 
 负责人在实现讨论中确定：若一个 Node 的结构入边作者局部 ID 存在重复，该 Node 的 incoming 在编译期统一确定为全局 Edge ID；其余 Node 仍使用局部 ID。该选择避免值覆盖及动态命名切换，不新增 RuntimeState 或公开 API。详见 [PHASE5 §4](requirements/PHASE5.md)。2026-12-11 负责人确认验收，Core 结束计划内功能开发，进入稳定维护；例子补充属于使用层工作。验收依据及端点回退的待明确边界见 [Phase 5 Review](reviews/PHASE5-REVIEW.md)。
+
+## DEC-036 — 全模块正确性维护：FailurePolicy 优先与保留简单执行边界
+
+**状态：负责人已确认（2026-12-11），待实施维护修复。**
+
+依据 [原始审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)（`1072988`，生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`），修复 R1/R2/R3/R8/R9/R10b/R11/R14a/R14b/R15。R4 按已确认 FailurePolicy 和实际 Scope/依赖归属处理；不因 Header 失败新设策略，也不直接把所有 False 改为失败。具体存在争议的 continue_running_branch 图的 Join 结果须以现有契约核实，无法唯一确定时报告。R3 允许后续健康 Scope 合法再次进入兄弟循环，按策略与实际依赖准入，不复活同一已失败结算的下游逻辑实例、不永久封禁 Region。
+
+R7 选择简单的现有同步即时事件交付：不为重入情况下 User Event 顺序引入队列/额外保证。R13 保留 Segment/Task 级 RuntimeAPI 可见性及流式禁止 Suspend 的规则，不增加逐 Chunk 权限切换。R5、R6、R10a/c、R12、R16 保持现状，不借缺陷修复引入无关优化或新约束。Examples 暂不补充。
+
+原因：实际复现支持明确正确性维护，但不支持把所有静态推演和优化建议当成缺陷；应遵循已有策略、逻辑执行身份和 SDK 信任边界。
+
+后果：Core 仍处于维护，不新增开发 Phase 或功能。必要状态仅按实际生命周期保留，若涉及恢复须同步保持 Checkpoint 正确性。按 [维护需求](requirements/CORE-CORRECTNESS-FIX.md) 实现、验证及 Review 后由负责人验收。
