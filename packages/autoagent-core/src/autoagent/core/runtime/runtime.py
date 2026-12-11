@@ -384,50 +384,52 @@ class Invocation:
 
     async def resume(self, responses: Mapping[SuspensionID, Any]) -> InvocationResult:
         """Atomically accept responses and wait for the resulting drive boundary."""
-        owner, state = self._accept_responses(
+        owner, state, batch = self._response_batch(
             "resume", ("running", "paused", "suspended"), responses
         )
         del responses
-        if self._terminal is not None:
-            return self._terminal
         drive = self._active
         if drive is None:
-            return await self._drive(owner, state)
+            driving = self._drive(owner, state, batch)
+            del batch
+            return await driving
+        self._accept_responses(state, batch)
+        del batch
         return await asyncio.shield(drive.boundary)
 
     def respond(self, responses: Mapping[SuspensionID, Any]) -> None:
         """Atomically stage responses without driving or waiting for execution."""
-        self._accept_responses(
+        _, state, batch = self._response_batch(
             "respond", ("running", "pausing", "paused", "suspended"), responses
         )
+        self._accept_responses(state, batch)
 
-    def _accept_responses(
+    def _response_batch(
         self,
         operation: str,
         allowed: tuple[InvocationStatus, ...],
         responses: Mapping[SuspensionID, Any],
-    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState]:
+    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState, dict[SuspensionID, Any]]:
         owner, state = self._admit(operation, allowed)
         self._settling += 1
         try:
-            self._commit_responses(operation, allowed, responses, state)
+            batch = self._validate_responses(operation, allowed, responses, state)
         finally:
             self._settling -= 1
-        return owner, state
+        return owner, state, batch
 
-    def _commit_responses(
+    def _validate_responses(
         self,
         operation: str,
         allowed: tuple[InvocationStatus, ...],
         responses: Mapping[SuspensionID, Any],
         state: RuntimeState,
-    ) -> None:
+    ) -> dict[SuspensionID, Any]:
         if not isinstance(responses, Mapping):
             raise InvocationControlError(
                 f"{operation.capitalize()} requires a non-empty response mapping."
             )
 
-        ir = self._ir
         batch: dict[SuspensionID, Any] = {}
         for suspension_id, response in responses.items():
             if not isinstance(suspension_id, str) or suspension_id in batch:
@@ -453,6 +455,21 @@ class Invocation:
                 raise InvocationControlError(
                     f"Unknown suspension ID {suspension_id!r}."
                 )
+        return batch
+
+    def _accept_responses(
+        self, state: RuntimeState, batch: dict[SuspensionID, Any]
+    ) -> None:
+        self._settling += 1
+        try:
+            self._commit_responses(state, batch)
+        finally:
+            self._settling -= 1
+
+    def _commit_responses(
+        self, state: RuntimeState, batch: dict[SuspensionID, Any]
+    ) -> None:
+        ir = self._ir
         events = state.events
         ready_ns = monotonic_ns() if events is not None and events.standard else None
         user_responses = None
@@ -530,7 +547,12 @@ class Invocation:
             raise InvocationControlError(
                 f"Cannot {operation} an invocation in state {status!r}."
             )
-        owner = asyncio.get_running_loop()
+        try:
+            owner = asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise InvocationControlError(
+                f"Cannot {operation} outside a running event loop."
+            ) from exc
         self._check_owner(operation, owner)
         return owner, state
 
@@ -577,7 +599,10 @@ class Invocation:
         return result
 
     async def _drive(
-        self, owner: asyncio.AbstractEventLoop, state: RuntimeState
+        self,
+        owner: asyncio.AbstractEventLoop,
+        state: RuntimeState,
+        responses: dict[SuspensionID, Any] | None = None,
     ) -> InvocationResult:
         ir = self._ir
         previous = state.observation.status
@@ -595,6 +620,11 @@ class Invocation:
         try:
             try:
                 state.observation.set_status("running")
+                if responses is not None:
+                    # Reentrant controls see this drive before acceptance events
+                    # can run user code. No segments have been admitted yet.
+                    self._accept_responses(state, responses)
+                    del responses
                 if (events := state.events) is not None:
                     if first:
                         events.emit("InvocationStarted")
@@ -974,11 +1004,7 @@ async def _run_slot(
             except ExecutionFailure as exc:
                 stopped = monotonic_ns() if call is not None else None
                 exc.detach()
-                if (
-                    execution.abandoned
-                    or state.observation.status == "cancelling"
-                    or asyncio.current_task().cancelling()
-                ):
+                if execution.abandoned or state.observation.status == "cancelling":
                     if call is not None:
                         _cancelled_call(call, state, execution, stopped)
                     return

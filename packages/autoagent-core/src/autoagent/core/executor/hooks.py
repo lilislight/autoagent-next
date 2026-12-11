@@ -7,6 +7,10 @@ from typing import Any
 from ..errors import ContractError
 
 
+class HookResultError(ContractError):
+    """A hook returned a value that violates its synchronous protocol."""
+
+
 def call_hook(hook: Callable[..., Any], *args: Any) -> Any:
     result = hook(*args)
     if result is None:
@@ -18,5 +22,5 @@ def call_hook(hook: Callable[..., Any], *args: Any) -> Any:
     ):
         if inspect.iscoroutine(result) or inspect.isgenerator(result):
             result.close()
-        raise ContractError("Workflow hooks must return synchronously.")
+        raise HookResultError("Workflow hooks must return synchronously.")
     return result

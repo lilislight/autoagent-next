@@ -24,7 +24,12 @@ def check_quiescence(workflow: WorkflowIR, state: RuntimeState) -> None:
     scopes.update(
         item.loop_scope for item in state.boundaries.values() if item.selected
     )
-    if not (blocked or state.dag_failed_inputs or state.loop_failed_entries or scopes):
+    if not (
+        blocked
+        or state.dag_failed_inputs
+        or any(state.loop_failed_entries.values())
+        or scopes
+    ):
         return
 
     if state.suspensions:
@@ -99,7 +104,7 @@ def _possible_resolutions(
             return
         key = edge.target, scope
         arrivals[key].add(edge_id)
-        if key in potential:
+        if key in potential or key in state.loop_failed_entries:
             return
         if state.uses_loops:
             expected = loop.expected_incoming(workflow, *key)

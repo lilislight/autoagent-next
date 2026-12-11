@@ -406,6 +406,7 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
                 or state.boundaries
                 or state.completed_root_nodes
                 or state.failed_loop_roots
+                or state.loop_failed_entries
                 or state.failed_scopes
                 or state.activated_scopes
             ),
@@ -462,7 +463,10 @@ def _restore_schedule(state: RuntimeState, ir: WorkflowIR, value: Checkpoint) ->
         _require(type(count) is int and count > 0, "invalid DAG failure count")
     for key, edges in value.loop_failed_entries.items():
         _check_occurrence(ir, key)
-        _require(type(edges) is frozenset and bool(edges), "invalid Loop failed inputs")
+        _require(
+            bool(key[1]) and bool(ir.header_loops(key[0])) and type(edges) is frozenset,
+            "invalid Loop failed inputs",
+        )
         for edge_id in edges:
             ir.edge(edge_id)
     if value.failed_scope_choices is not None:

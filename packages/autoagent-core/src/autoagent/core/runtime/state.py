@@ -128,6 +128,8 @@ class RuntimeState:
         self.dag_inputs: Counter[str] = Counter()
         self.dag_failed_inputs: dict[str, int] = {}
         self.loop_inputs: Counter[OccurrenceKey] = Counter()
+        # An empty set records a failed entry with no outstanding inputs.
+        # Its parent Scope still owns any subsequent resolution of that entry.
         self.loop_failed_entries: dict[OccurrenceKey, frozenset[str]] = {}
         self.boundaries: dict[BoundaryKey, LoopBoundaryResolution] = {}
         self.by_scope: dict[ExecutionScope, set[OccurrenceKey]] = defaultdict(set)
@@ -353,11 +355,7 @@ class RuntimeState:
                     self.dag_failed_inputs[target] = remaining
                 else:
                     self.dag_failed_inputs.pop(target, None)
-            for key, remaining_edges in failure.loop_failed_entries:
-                if remaining_edges:
-                    self.loop_failed_entries[key] = remaining_edges
-                else:
-                    self.loop_failed_entries.pop(key, None)
+            self.loop_failed_entries.update(failure.loop_failed_entries)
         for item in delta.boundary_resolutions:
             if item.loop_scope not in self.failed_scopes:
                 self._retain(item.activation)
