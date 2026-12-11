@@ -53,3 +53,11 @@ ToolSet 只管理运行时资源，definitions 提供当前定义列表，get �
 Policy 返回 ToolDecision 或 None（未匹配）；依次评估全部工具绑定的 Policy，匹配决定按 deny > ask > allow 合并。未匹配时使用调用方提供的 Default Policy（必须作出明确决定）；没有 Default Policy 时 Allow，无任何权限配置时跳过解析与 Resolver。权限异常传播，不吞掉为 Allow；ainvoke 保持原错误结果契约且不隐式执行权限判断。真实授权与执行目标一致性及审批期间变更由业务和上层编排处理。PolicyContext/解析 kwargs 临时使用；Decision/Operation 支持按需序列化，运行时函数和工具重新绑定。
 
 不引入声明式规则、条件表达式、OperationSchema、Explain、PolicyManager、审批状态或 Codec。AD-004 中待定的权限参数与策略绑定由本决策明确，Phase 3.1 的独立执行语义保留。接口与验收见 DESIGN §6.8、PHASE3.3。
+
+## AD-008 — 完整 Agent SDK：合并 Harness 能力与重新规划开发顺序（2026-12-11）
+
+负责人确认不再独立规划 Harness 包，通用 Harness 能力由 autoagent-agent 统一提供。Core 保持通用 Workflow Runtime；Agent 是完整、可组合、宿主无关的 Agent SDK；具体产品及宿主管理 Session、存储、用户配置、UI、服务接口、租户治理等。此决定替代早期仅五部分的范围规划，不改变已确认的 Models、Provider、Tool、ToolSet、Policy 契约。
+
+Agent 规划为 Models、Providers、Tools、Environment、Built-in Tools、MCP、Skills、Context Engineering、Orchestration 九个功能域，保持一个 Package、唯一工作区依赖 Core，重型 SDK 按需可选。先开发实际环境与预定义工具，再规划 MCP、Skills、Context，最后设计 Agent Orchestration。Context 放在编排之前以避免先建立临时 Agent Loop 接口再重构；Phase 4 重新定义为 Environment & Built-in Tools，原 Phase 4/5 尚无实现的编排/上下文分别调整为 Phase 8/7，新增 Phase 5 MCP、Phase 6 Skills。Phase 1–3 的历史编号、需求及验收证据保留。
+
+本次确认架构范围和开发顺序，不批准 Environment 后端抽象、预定义工具清单的具体契约、MCP/Skills/Context/Orchestration API 或立即开发所有模块。Phase 4 首先讨论 Environment 与 Built-in Tools 边界和本地文件、搜索、终端的最小可用范围，不提前创建目录、依赖或抽象；具体要求另行确认后再实现。

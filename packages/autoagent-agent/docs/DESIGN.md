@@ -10,21 +10,27 @@
 
 ### 2.1 定位与目标
 
-`autoagent-agent` 是 `autoagent-next` 体系中的通用 Agent 基础设施包，提供构建 Agent 及 Agent 应用所需的核心抽象与可复用能力：
+`autoagent-agent` 是 `autoagent-next` 体系中完整、宿主无关、可组合的 Agent SDK，既包含 Agent 基础设施，也包含构建 Agent Harness 所需的通用能力。不再独立规划 Harness 包；Core 负责通用 Workflow Runtime，Agent 负责 AI Agent 能力及其组合，Application / Product 负责具体产品与宿主。
 
 - **唯一工作区依赖为 `autoagent-core`**：不依赖任何宿主服务、Web 框架或特定产品外壳。
 - **宿主无关、可多端复用**：同一套 Agent 能力可被独立客户端/CLI、独立 Agent 产品（如 Coding Agent）或中心化 Workflow 平台共同复用，宿主只需在外部接入各自的 Session 管理、持久化、队列和绑定关系。
-- **轻重依赖隔离**：重型第三方 Provider SDK 通过 `optional-dependencies` 按需安装并懒加载，导入 `autoagent.agent` 本身不触发外部 SDK 初始化或网络连接。
+- **轻重依赖隔离**：重型第三方 Provider、协议 SDK 等通过 `optional-dependencies` 按需安装并懒加载，导入 `autoagent.agent` 本身不触发外部 SDK 初始化或网络连接。
 
-### 2.2 当前纳入的功能范围（5 个部分）
+### 2.2 完整功能范围（九个部分）
 
-1. **模型与多模态契约（`models`）**：与具体 SDK 解耦、厂商中立、精简可扩展的统一 LLM / Embedding / 多模态 / 流式 / 结构化输出数据模型。
-2. **Provider 适配层（`providers`）**：统一调用与流式接口、错误分类与具体模型协议适配。
-3. **工具与权限策略（`tools`）**：工具定义、参数解析、执行边界与权限策略（具体设计待确认）。
-4. **Core 集成与 Agent 编排**：基于 `autoagent-core` 的能力组合与编排（具体范围待定义）。
-5. **长对话历史与上下文工程**：长对话表示、视图管理、估算与压缩（具体范围待定义）。
+| 功能模块 | 职责 |
+| --- | --- |
+| Models (`models`) | 统一 LLM / Embedding / 多模态 / 流式 / 结构化输出契约 |
+| Providers (`providers`) | 统一模型调用、传输及协议适配、错误处理 |
+| Tools (`tools`) | 工具定义、参数解析与执行、ToolSet、函数式 Policy |
+| Environment (`environment`) | 实际文件、工作目录、进程、环境变量等执行环境能力 |
+| Built-in Tools (`builtins`) | 文件、搜索、终端、网络、代码执行、任务等可复用预定义工具 |
+| MCP (`mcp`) | MCP 客户端与能力接入，复用现有 Tools 和 Context |
+| Skills (`skills`) | 技能发现、元数据、指令及资源按需加载 |
+| Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
+| Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-> 说明：如本地文件系统工具、命令/进程执行、Workspace 管理、MCP、Skills、Plan、多 Agent 协作等扩展能力，现阶段暂不纳入当前设计范围，待上述核心能力稳定后再评估是否引入。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Environment/Built-in Tools 至 Orchestration 的具体接口及子阶段尚未确认；下文 §7–12 只确定功能边界与方向，不构成实现要求。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -39,11 +45,12 @@
 
 ## 3. 模块组织与依赖原则
 
-- **按职责清晰拆分子模块与文件**：不同功能域（`models`、`providers`、`tools`、后续的 Core 集成与上下文工程）各自维护独立目录和清晰文件边界，不把无关职责混入同一文件。
+- **按职责清晰拆分子模块与文件**：九个功能域在同一 Agent Package 内按需建立子模块，目录名称参照 §2.2；不把无关职责混入同一文件，不预建空目录或强制统一抽象。
 - **自然、清晰的依赖方向**：
   - 基础契约（`models`）使用 Pydantic 自身的数据模型与 JsonValue，不依赖 Core 的内部数据机制，也不依赖 `providers`、`tools` 或上层编排。
   - `providers` 与 `tools` 聚焦各自职责，避免不必要的交叉引用。
-  - 上层编排与上下文工程组合下层能力，不将宿主假设向下渗透。
+  - Built-in Tools 使用现有 Tool/FunctionTool/ToolSet 与必要的执行环境能力；MCP 工具实现现有 Tool Protocol，Skills 通过 Tools/Context 组合，不另建工具或执行体系。
+  - Context Engineering 组织模型输入、历史与信息来源；Orchestration 通过 Core 组合这些能力，不将宿主假设向下渗透。
 - **务实约束而非机械禁令**：不设置硬性的 L1/L2/L3 机械导入禁令；依靠清晰的模块划分与代码审查维护结构整洁，确有合理特殊依赖时保持局部可控并显式说明。
 - **克制的顶层导出**：`src/autoagent/agent/__init__.py` 保持简洁，不做全量 `import *`。
 
@@ -657,14 +664,51 @@ if selected is not None:
 
 Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py，导出 ToolAction、ToolDecision、ToolOperation、PolicyContext、PolicyResult、ToolPolicy、OperationResolver、evaluate_tool_policy。保持 ToolSet 实现、Models、Providers、Core 与依赖不变；迁移现有自定义 Tool 测试实现及公开导出断言。不得恢复 PreparedToolCall、声明式条件/路径/正则引擎、OperationSchema、PolicyExplanation、额外权限管理器或审批运行时。详见 [PHASE3.3.md](requirements/PHASE3.3.md)。
 
-## 7. Core 集成与 Agent 编排
+## 7. 执行环境（Environment）
 
-*状态：待定义（Phase 4）。Phase 1 起即使用当前 Core 进行业务数据集成验证。*
+*状态：功能范围已确认，具体设计待定（Phase 4）。*
 
-- 本节暂不定义具体接口与图结构，随前序阶段实际组合使用逐步确定，不等待全部 Recovery 功能完成。
+- 提供 Agent 工具实际操作的环境能力，包括 Workspace/工作目录与路径解析、文件系统、进程与命令、环境变量等。执行环境属于可复用 SDK 能力；产品侧的 Workspace 创建/列表/持久化、多租户分配、凭证与资源治理不属于本包。
+- 第一批优先讨论本地环境。远程主机、Docker、Sandbox 等是真实的后续扩展方向，但不提前要求统一后端 Protocol、环境管理器或覆盖所有执行环境。
+- Environment 与 Built-in Tools 的边界、是否需要独立抽象、资源所有权及生命周期、跨平台行为、实际安全隔离等，在 Phase 4 设计中确认；不把 Policy 判断等同于沙箱或资源隔离。
 
-## 8. 长对话历史与上下文工程
+## 8. 预定义工具（Built-in Tools）
 
-*状态：待定义（Phase 5）。*
+*状态：功能范围已确认，具体设计待定（Phase 4）。*
 
-- 本节暂不定义具体数据结构与压缩策略，待前序阶段完成后再设计。
+- 在现有 Tools 基础上提供可直接复用、组合的具体工具；运行期与 Custom Tool 使用同一契约，不新增 BuiltinTool 基类、专用 ToolSet 或执行协议。可根据实际资源需要采用普通函数、工厂或持有资源的组件。
+- 第一批优先讨论文件读取/写入/编辑、目录及文件操作、Glob/Grep 等搜索、Shell 命令执行与长时间进程交互。后续按需求考虑 Web Fetch/Search、HTTP、Python 执行与任务/Todo 工具；具体清单、参数、输出形式及生命周期不在此阶段预定。
+- 可提供与实际操作对应的 OperationResolver，允许调用方复用现有函数式 Policy；不内置统一产品权限规则。授权与实际执行目标一致性、外部输入校验和真实资源隔离须由对应实现保证。
+- 通过真实工具验证现有 Tool、ToolSet、Policy 与 Core 的组合，而不是为具体工具重复创建框架。文件、搜索、终端等子阶段在 Environment 边界确认后确定。
+
+## 9. MCP
+
+*状态：功能范围已确认，具体设计待定（Phase 5）。*
+
+- MCP 客户端、连接/资源生命周期、能力发现及工具调用；将 MCP Tool 适配现有 Tool Protocol/ToolSet，支持与本地及自定义工具组合、动态增删。
+- MCP Resources、Prompts 可作为 Context 与 Prompt 的信息来源；具体接入方式、传输协议、重型 SDK 的可选依赖和懒加载按实际需求确认。不预建完整协议框架或独立 MCP 工具执行器。
+
+## 10. Skills
+
+*状态：功能范围已确认，具体设计待定（Phase 6）。*
+
+- Skill 的发现、元数据、指令及资源按需加载、相关脚本或能力接入；与 Context、Tools 组合，实现复用知识与操作指引。
+- 不新增 Skill Runtime；必要的脚本执行与流程复用已有 Tools 和 Core Workflow。具体 Skill 格式、加载及权限契约后续确定。
+
+## 11. 长对话历史与上下文工程（Context Engineering）
+
+*状态：功能范围已确认，具体设计待定（Phase 7）。*
+
+- Conversation 原生对话数据及视图、历史投影/替换、Prompt 与 LLMRequest 构建。
+- Token 统计/估算与上下文预算、长历史摘要和压缩、工具输出裁剪与替换、Prompt Cache 友好的上下文组织。
+- 文件、MCP Resources、Skill 等信息来源的按需组合；记忆提取、检索、注入等通用能力，不绑定具体存储或数据库。Conversation 属于 SDK 数据，Session 的管理、持久化及用户产品行为属于 Application/Host。
+- 在 Agent Orchestration 前明确基本上下文契约，避免先实现 Agent Loop 再重复重构。具体数据结构、策略及交付子阶段待设计。
+
+## 12. Core 集成与 Agent 编排（Agent Orchestration）
+
+*状态：暂缓具体设计（Phase 8）。此前 ROADMAP 的 Phase 4 已重新编号；Phase 1 起使用真实 Core 验证基础设施的组合不受影响。*
+
+- 基于 Core 的 Operator、Stream、Map、Condition、Suspension、Workflow 等组合 Provider/LLM 调用、ToolSet 查找、Policy 路由、Tool 执行、Context 与结果聚合；审批/挂起及恢复使用 Core 能力，由上层组织实际授权与执行的关联。
+- 后续讨论可复用 Agent Loop、ReAct、Plan、Agent Workflow Builder、多 Workflow/多 Agent 调用与交互，不预设产品级父子 Agent、Host 或 Session 继承机制。
+- Core 是通用 Runtime；不在 Agent 内再实现 Runtime、Scheduler、Recovery 或持久化引擎。待前序能力设计/交付后明确具体编排需求，不要求提前实现所有可选扩展。
+
