@@ -1,0 +1,129 @@
+{
+  "source_tree": "8525090d5a7994060d4585c8ec86a4d31ae374a7",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "warmups": 1,
+  "repeats": 7,
+  "cases": {
+    "map-100-payload-256": {
+      "size": 100,
+      "payload_bytes_per_unit": 256,
+      "max_concurrency": 16,
+      "samples": [
+        {
+          "checkpoint_ns": 1154520,
+          "unload_ns": 14823,
+          "load_ns": 1945242,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1163869,
+          "unload_ns": 14259,
+          "load_ns": 1734917,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1163817,
+          "unload_ns": 14230,
+          "load_ns": 1781499,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1175656,
+          "unload_ns": 14652,
+          "load_ns": 1758059,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1168450,
+          "unload_ns": 13611,
+          "load_ns": 1719801,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1181510,
+          "unload_ns": 14793,
+          "load_ns": 1730485,
+          "json_bytes": 59894
+        },
+        {
+          "checkpoint_ns": 1188342,
+          "unload_ns": 14602,
+          "load_ns": 1714844,
+          "json_bytes": 59894
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 1168450,
+        "unload_ns": 14602,
+        "load_ns": 1734917,
+        "json_bytes": 59894
+      },
+      "memory": {
+        "tracked_parked_bytes": 204536,
+        "tracked_unloaded_bytes": 63664,
+        "tracked_peak_bytes": 509803
+      }
+    },
+    "map-5000-payload-1024": {
+      "size": 5000,
+      "payload_bytes_per_unit": 1024,
+      "max_concurrency": 16,
+      "samples": [
+        {
+          "checkpoint_ns": 93633944,
+          "unload_ns": 904918,
+          "load_ns": 117973888,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 98501510,
+          "unload_ns": 883478,
+          "load_ns": 117899401,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 95322767,
+          "unload_ns": 832214,
+          "load_ns": 117076284,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 93511527,
+          "unload_ns": 1040795,
+          "load_ns": 118383408,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 91305040,
+          "unload_ns": 861580,
+          "load_ns": 116588837,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 97693952,
+          "unload_ns": 850926,
+          "load_ns": 117903031,
+          "json_bytes": 8112296
+        },
+        {
+          "checkpoint_ns": 92128068,
+          "unload_ns": 893605,
+          "load_ns": 120027252,
+          "json_bytes": 8112296
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 93633944,
+        "unload_ns": 883478,
+        "load_ns": 117903031,
+        "json_bytes": 8112296
+      },
+      "memory": {
+        "tracked_parked_bytes": 17059046,
+        "tracked_unloaded_bytes": 8115986,
+        "tracked_peak_bytes": 37572367
+      }
+    }
+  }
+}
