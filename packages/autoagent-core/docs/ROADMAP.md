@@ -30,9 +30,11 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 
 | 4.3.6 | Defensive Logic Audit & Cleanup | 已验收：e7389ed |
 | 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验已交付；保留历史证据，不作为本阶段生产方案 |
 | 4.4 | Checkpoint, Load/Unload & Serialization | 已验收：de6b4dc |
-| 4.5 | Replay & Fork | 规划中 |
-| 4.6 | Lifecycle & Stabilization | 规划中 |
-| 5 | Execution Extensibility | 规划中 |
+| 4.5 | Replay & Fork | 暂缓，不属于当前收尾范围 |
+| 4.6 | Lifecycle & Stabilization | 暂不独立启动；必要集成验证纳入 Phase 5 验收，外部组合由上层验证 |
+| 5 | Execution Extensibility | 最后一轮计划内 Core 功能开发；方向已确认 |
+| 5.1 | Dynamic Operator Resolution | 下一项，待详细设计 |
+| 5.2 | Compile-time SubWorkflow | 方向已确认，待详细设计 |
 
 ## 3. Phase 1 — 基础执行内核
 
@@ -180,22 +182,38 @@ Runtime Event、执行时间和 trace、User Event 与 Phase 4.4 已验收。Pha
 
 资料：[原型需求（历史）](requirements/PHASE4.4.0.md) · [实验报告（固定提交）](https://github.com/lilislight/autoagent-next/blob/395c68c646cdbfff9f2f6053dde496af013f6a77/packages/autoagent-core/docs/reports/REPORT-PHASE4.4.0.md) · DEC-026（历史）。
 
-### Phase 4.5 — Replay & Fork（规划中）
+### Phase 4.5 — Replay & Fork（暂缓）
 
-State Operation、运行中 Checkpoint、统一 Commit Point、历史重建及 Fork 均暂缓；后续重新确认范围、记录机制及身份语义，不预建接口或数据结构。
+State Operation、运行中 Checkpoint、统一 Commit Point、历史重建及 Fork 暂缓，不作为本轮 Core 收尾前提。仅在上层实际需求明确后重新讨论，不预建接口、数据结构或记录基础设施。基于现有 Checkpoint 的 Fork 可独立评估，不必绑定 State Operation。
 
-### Phase 4.6 — Lifecycle & Stabilization（规划中）
+### Phase 4.6 — Lifecycle & Stabilization（暂不独立启动）
 
-基于 Phase 4.4 已交付的 Checkpoint/Load/Unload，进一步验证外部组合、生命周期、跨进程执行、内存释放及性能。自动故障恢复/接管是否需要独立能力留待实际需求，不预设管理层。
+Phase 4.4 已提供稳定边界的 Checkpoint/Load/Unload 与跨进程验证。剩余必要的功能回归、组合正确性、资源释放及性能验证纳入 Phase 5 的交付和最终验收，不再单独规划一轮泛化 Runtime 架构开发。真实多 Invocation 管理、跨 Worker 调度、消息传递及恢复策略由后续外部模块验证与实现。
 
-## 7. Phase 5 — Execution Extensibility（规划中）
+## 7. Phase 5 — Execution Extensibility（最后一轮计划内 Core 功能开发）
 
-目标：扩展执行能力而不变成应用或基础设施平台。
+负责人于 2026-12-11 确认：仅保留 Dynamic Operator Resolution 与 Compile-time SubWorkflow 两项计划内功能扩展。两项完成详细设计、实现、审查及负责人验收后，Core 暂时结束主动架构设计，转为稳定维护基线，开发重点进入其他模块。不是永久冻结 Core；实际使用发现缺陷或确切能力缺口时再按正常设计审查流程处理。
 
-方向：动态 Operator resolution/binding、静态 SubWorkflow 编译展开、必要且有实际需求的最小远程执行扩展。优先 Invocation 级跨 Worker Workflow 调用，节点级分布式调度属于更后续的考虑，不承诺在 Core 内实现。
+### Phase 5.1 — Dynamic Operator Resolution（待详细设计）
+
+目标：提供 Core 定义的最小动态 Operator Resolver/Binding 接口与必要执行集成，让外部实现具体解析、选择及替换策略；不把 Capability、Provider、Registry、负载均衡或服务管理变成 Core 概念。
+
+待确认：解析接口和返回的执行契约、解析发生的边界、Retry 是否重新解析、Timeout/失败分类、Suspension/Continuation 的绑定连续性、Checkpoint/Load 所需的最小绑定身份、Event 与类型元数据，以及普通静态 Operator 快路径。不得将动态 Operator 解释为运行中增删 Node/Edge 或默认引入远程执行设施。具体公开命名、签名、状态和策略待详细设计批准后写入独立需求。
+
+### Phase 5.2 — Compile-time SubWorkflow（待详细设计）
+
+目标：提高 Workflow 定义阶段的组合与复用便利性。SubWorkflow 作为静态定义层概念，由 Compiler 展开到同一 WorkflowIR 的普通 Node/Edge 中；Runtime 不新增 SubWorkflow 执行类型、不创建独立 Invocation，共用原 Invocation 的 Context、调度及状态管理。支持嵌套及同一 SubWorkflow 的多次复用作为设计目标。
+
+待确认：入口/出口连接、节点和边的命名空间、InputMapping/OutputBinding 的组合、Context Key 使用规则、嵌套/循环/失败语义、编译后身份与 Event/Checkpoint 契约。避免提前创建独立运行时或隐式 Context 隔离。具体公开定义、展开规则及验收需求待详细设计批准。
+
+Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持久化协调等继续由外部模块组合，不属于静态 SubWorkflow，也不进入 Phase 5 Core 功能范围。
+
+### Phase 5 验收与 Core 收尾
+
+两项功能分别确认需求、实现并审查；最终覆盖与现有 Graph、Operator、Retry/Timeout、Pause/Suspension、Event、Checkpoint/Load/Unload 的相关组合，保持既有契约、零第三方运行时依赖与普通执行性能。按实际变更范围执行 Core/workspace/isolated 测试、构建、lint 和必要基准；不为收尾新增通用框架或无实际需求的优化。负责人完成最终验收后记录源码基线并转入上层模块开发。
 
 ## 8. 下一步
 
-Phase 4.4 已由负责人验收结束。保留当前 `core-simplification` 源码基线；后续开发范围另行确认，暂不启动 Phase 4.5/4.6 或延期的历史恢复功能。旧 `core` 和独立原型等历史分支保留；本次验收不合并或删除分支。
+Phase 4.4 已验收。暂按 Phase 5.1 → Phase 5.2 的顺序推进（先讨论动态 Operator 的执行契约，再讨论编译期 SubWorkflow）；两项详细需求尚未确认，不授权直接编码。完成两项及最终验收后暂停主动扩展 Core，继续其他模块（例如 Agent SDK 和外部 Invocation 管理）的独立设计。旧 `core` 及独立原型等历史分支继续保留；本次路线调整不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

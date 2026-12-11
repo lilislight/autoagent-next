@@ -420,6 +420,8 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
 - Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 已在 core-simplification 实现并验收 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
-- Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
+- Phase 5 是当前最后一轮计划内 Core 功能扩展。动态 Operator Resolver/Binding：Core 提供最小接口及与执行机制的必要集成，外部实现具体解析/绑定策略；Capability、Registry、Provider、负载均衡等仍不属于 Core。解析时机、Retry/Timeout、Continuation 绑定及 Checkpoint 恢复契约待详细确认，不允许因此动态修改已编译图。
+- 静态 SubWorkflow：Workflow 定义层组合能力，由 Compiler 展开为同一 WorkflowIR 的普通 Node/Edge；Runtime 不引入新的执行类型、独立 Invocation 或专用状态机，共用原 Invocation 的 Context 和调度。嵌套与多次复用为设计目标；入口出口、命名空间、Hook/Context 组合、编译及验证规则待详细确认。Spawn/Await Workflow 仍由外部模块实现，不属于 SubWorkflow。
+- 两项功能完成设计、实现、审查及负责人验收后，Core 暂时进入稳定维护阶段，开发重点转入其他模块。State Operation、运行中 Checkpoint、Replay/Fork、自动故障恢复及节点级远程执行不作为收尾前提。必要回归、集成及性能验证纳入最终验收，不单独扩展架构。实际需求或缺陷可重新触发 Core 设计与修复。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

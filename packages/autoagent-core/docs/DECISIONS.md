@@ -202,7 +202,7 @@
 
 ## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
 
-**状态：方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，其余 Phase 4 与 Phase 5 具体设计仍待确认。**
+**状态：历史阶段方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，Phase 4.4 生产范围由 DEC-031–032 确认并验收；后续开发范围由 DEC-033 收敛。**
 
 决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
 
@@ -363,3 +363,15 @@
 后果：不增加 Runtime 类型限制，不要求所有 Event Sink 持久化，不修改现有同步交付与异常隔离。自定义类型的双向转换由开发者负责；不支持的普通业务值仍可执行。未来其他格式或增量记录按实际需求扩展。
 
 依据：[Phase 4.4](requirements/PHASE4.4.md)。
+
+## DEC-033 — 收敛 Core 后续开发范围，完成两项扩展后转入维护
+
+**状态：负责人已确认方向（2026-12-11）；Phase 5.1/5.2 具体功能契约待独立设计与验收。**
+
+决策：Phase 4.4 已验收，当前 Core 最后一轮计划内功能开发仅保留动态 Operator Resolver/Binding 与编译期 SubWorkflow。前者由 Core 定义必要接口及执行集成，外部实现解析与选择策略，不引入 Capability、Provider、Registry 等应用层概念；后者服务定义层复用，Compiler 展开为同一 WorkflowIR 的普通 Node/Edge，不在 Runtime 创建独立 Invocation 或特殊执行类型。Spawn/Await Workflow 与跨 Invocation/Worker 协调仍由外部模块组合。
+
+原因：现有 Core 已具备独立执行、控制、观测和稳定状态保存恢复的基础能力；动态执行选择需要与既有执行契约协作，静态 SubWorkflow 具有实际定义复用与易用性价值。优先完成这两个明确需求，而非继续为假想的历史恢复和基础设施需求建设通用抽象。
+
+后果：State Operation、运行中 Checkpoint、Commit Point、Replay/Fork、自动故障恢复及节点级远程执行延期；原 Phase 4.5 不启动，4.6 不作为独立开发阶段，必要稳定性和组合验证并入 Phase 5 最终验收。两项功能分别确定详细需求，完成实现、审查和负责人验收后，暂时结束主动 Core 架构设计，转向其他模块开发；Core 继续接受基于真实缺陷与需求的修复和扩展。此决策不提前确认 Resolver 名称/签名、解析边界、绑定恢复格式、SubWorkflow 公开契约或展开细节，也不授权在详细需求确认前编码。
+
+依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；延续 DEC-021 的外部组合边界和 DEC-031–032 的显式恢复与序列化契约。
