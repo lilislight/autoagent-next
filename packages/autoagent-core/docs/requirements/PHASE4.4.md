@@ -50,6 +50,8 @@ RuntimeEvent 和 UserEvent 仍以原生对象同步交付；只在外部调用�
 
 稳定要求当前 Runtime 已完成全部相关结算，不存在活跃 Segment/Handler、Hook、未完成调度结算或边界 Event 交付。不能仅凭 status 或 `_active is None` 判定；尤其检查同步 EventSink/Mapper 重入、边界状态发布与事件序号更新之间的窗口、停驻时 respond 的原子结算。普通调用在既有控制方法返回后可创建 Checkpoint。拒绝或编解码失败不得改变原 Invocation、追加业务错误或产生部分恢复状态。沿用 owning loop 控制约束；不要引入全局锁、强制额外 Pause 或新的执行阶段。
 
+**Codec 回调重入契约：** checkpoint/load 是 Invocation-local 的同步状态管理操作。从开始提取/解码状态到编码或加载完整结束（包括失败），禁止通过公开 API 对同一个目标 Invocation 接受新的执行控制、响应或状态管理操作。encode/decode 中调用 respond、实际准入的 run/pause/cancel/resume、checkpoint/unload/load 均须在任何状态修改、响应接受或事件产生之前抛出 InvocationControlError；拒绝不依赖最终编码是否成功。仅构造 async coroutine 不算准入，之后在管理操作结束时合法执行仍遵守现有控制规则。允许读取 ID 和已驻存的只读 Result；未驻存对象仍遵守 §3.2 的查询契约。不限制操作其他 Invocation。临时管理标识在成功、失败及异常传播时释放，不新增全局锁、事务系统、业务值复制或回滚机制。用户直接修改业务对象或产生外部副作用仍由开发者负责。普通 Event 编解码不引入此管理限制，既有 EventSink/Mapper 合法同步重入保持不变。
+
 ### 3.2 Unload 与外部对象
 
 Invocation 由外部持有，不等于 RuntimeState。Unload 解除 Core 对 RuntimeState、Observation、Recorder/trace、业务数据、调度、物理资源及旧执行环境的持有；只保留稳定身份及必要非运行配置，不保留完整 Result、Checkpoint 或替代状态副本。不是 Cancel，不代表新的执行终态，也不增加生命周期 Event。无需检查外部已经保存 Checkpoint；外部承担主动丢弃状态的后果。外部自己持有的 Result/Event/业务值等引用不在 Core 释放保证内。
@@ -79,9 +81,29 @@ Checkpoint 包含 Workflow ID + Version；Workflow 与 WorkflowIR 提供并传�
 
 重新构造可无损推导的 consumers、Scope/依赖索引及计数；保持真实调度顺序，不重跑业务代码。已释放的业务值、历史 Attempt/Segment、Chunk、临时 reducer、无消费者输出不得为了快照重新驻存。Workflow/IR、函数、EventSink、Codec、Task、Coroutine、Future、Timer、Lock、watch waiter 和进程资源不序列化；稳定边界无需保存活动调用栈。RuntimeState 私有结构可演进，不为序列化强制公开所有字段。
 
-- Retry Backoff 采用可跨进程恢复的期限/等价表示，卸载期间继续经过；加载后在当前 loop 重建剩余等待，已到期立即具备资格。不可直接复制旧 loop 的单调时钟原点。
-- Timeout 保留原 Attempt 剩余预算，等待、卸载不消耗；Retry 仍按旧语义重置新 Attempt 预算。保留已累计计时，卸载时间不计入实际 Operator 执行时间；不丢失未完成 Node trace 的必要进度。
-- Runtime/User Event Sequence 独立延续，包括已生成但 Sink 交付失败的编号；保存/加载/卸载不新增 Event。加载可使用外部配置的 Sink，不能因关闭后重新启用而重用同一逻辑 Invocation 已生成编号。记录历史及持久化可靠性由外部决定。Off 不新增普通执行采集。
+### 4.1 Event 配置切换与执行身份
+
+- Load 允许使用不同 EventSink，并独立改变 Runtime Event Off/Basic/Standard/Full 与 User Event 开关；不要求与保存时配置一致，不以缺失 trace 为加载失败理由。仅生成新配置下实际发生的 Event，不补发历史 NodeStarted、OperatorCallStarted 等记录，不新增管理 Event。
+- Occurrence/Unit、Attempt、Segment、Handler 身份是逻辑执行事实，不由 EventRecorder 或 UserEventRecorder 决定。即使两类 Event 都关闭，挂起、Continuation、Retry 等已需驻存的执行进度仍须保存准确身份。两类 Event 消费同一真实身份；保留挂起来源 Segment 和 Handler，以便加载后首次开启 User Event 时正确映射 responded。Retry 重置新 Attempt 的 Segment 编号；不为普通一次性 Unit 强制新增日志对象或历史记录。
+- Runtime/User Event Sequence 独立延续，含已生成但 Sink 交付失败的编号。关闭时不推进相应序号，但保留已用编号高水位，后续重新启用从其后继续；从未启用从初始序号开始。该保证针对从当前保存状态继续的单一历史；外部重复加载较旧 Checkpoint 或同时驱动相同 ID 造成的历史冲突仍由外部协调。
+- 保留既有有效累计 Timing 及未完成 trace 所需信息；配置降级或 Off 期间不继续专门采集未启用的 Timing。若恢复后无法准确得出某个指标的完整时间范围，该字段使用 None，不以零、加载时刻或局部耗时冒充完整值；可准确重建的其他指标仍正常记录，新开始的工作按新配置完整采集。无先前 trace 时为仍在执行的逻辑 Occurrence 恢复必要观测关联，而非伪造历史事件。Off 不新增日志对象、日志时钟或专用采集，必要执行身份与序号高水位不属于日志历史。
+
+### 4.2 时间与跨进程时钟
+
+保留当前进程内的单调时钟语义；Checkpoint 中保存可跨进程表达的累计时间、剩余 Backoff 与保存时墙钟（或语义等价表示），不能直接复制旧 loop/monotonic 的绝对原点。仅对具有完整时间依据的指标计算下列时间；否则按 §4.1 缺失规则处理。
+
+| 时间指标 | Checkpoint 至 Load 间隔的处理 |
+| --- | --- |
+| Invocation / Node elapsed_ns | 计入实际经过时间的估算 |
+| Operator / Hook execution_ns | 不计入 |
+| queue_ns | 仅计入按现有准入语义已具备执行资格但未开始执行的等待 |
+| backoff_ns | 保持原 Retry Backoff 语义，等待期限继续经过 |
+| event_overhead_ns | 不计入卸载间隔，保留已累计开销 |
+| Attempt Timeout | 不消耗，保留剩余预算；Retry 仍重置新 Attempt 预算 |
+
+等待外部响应不算 queue；已接受响应等待 Continuation 准入算 queue；Retry 未到期部分不算 queue，超过到期时刻的合格等待才算 queue。不得将卸载间隔整体加给每项 Timing，也不得为记录时间重新执行用户代码。
+
+跨进程经过时间以 Checkpoint 保存时墙钟至 Load 时墙钟估算，而不是从 Unload 调用算起（两操作独立）。明确采用非负经过时间：`elapsed = max(0, load_wall_time - checkpoint_wall_time)`；每项 Retry 剩余等待 `remaining = max(0, saved_remaining - elapsed)`；在新执行环境用当前单调时钟重建 deadline，保持既定调度顺序及已到期工作的准入资格。墙钟回拨时跨进程经过按零处理，前跳可能使 Retry 提前到期；不承诺墙钟异常或跨机器时钟偏差时的精确经过时间。不得引入 ClockProvider、时间同步服务或可配置时钟恢复框架；实现可测试上述语义。加载后的正常驻存等待继续使用单调时钟。
 
 ## 5. 验收要求
 
@@ -91,6 +113,8 @@ Checkpoint 包含 Workflow ID + Version；Workflow 与 WorkflowIR 提供并传�
 - Created、Paused、Suspended 的 Checkpoint/Unload/Load 正反例；所有非法状态及同步重入窗口；Checkpoint 不自动卸载/暂停，Unload 不自动保存/取消；可保存后原地继续，卸载后同对象加载及新进程加载；JSON 产生后修改原对象不会改变已保存数据；无部分加载/失败副作用。
 - 使用真实 Workflow 覆盖普通 Chain、分支/Join、Loop（含嵌套及失败传播）、并行 Map 部分完成、Stream 最终结果、Retry Backoff、Timeout 预算、多个 Suspension、已接受未消费 Response、累计结果/错误及 FailurePolicy。与同一稳定点不卸载的执行对照，证明已完成工作不重做、结果/响应/调度事实不丢失；验证 ID、Version mismatch、计数连续性、无新增管理 Event。
 - 至少一次真实跨进程 JSON 文件往返、重建同 ID/Version Workflow，销毁原执行状态后继续；外部副作用不承诺 exactly-once。覆盖不同单调时钟原点与经过时间。验证弱引用/驻存释放、已卸载对象不能控制、观察等待不保留旧 RuntimeState、终态原有清理不退化。
+- 回归验证 Codec 回调在 encode 中尝试 respond 后失败时不接受响应，decode 中递归 load 被拒且无部分状态；覆盖成功/失败后的管理标识释放、其他 Invocation 不受限制及普通 Event 编解码保留合法重入。
+- 验证 Event 配置跨 Load 切换（Off→Full 的多次挂起、Basic→Standard、Full→Off→Full、User Event 独立开关），准确的 Attempt/Segment/Handler、responded 来源身份与 Sequence 高水位；缺失 Timing 为 None、不补发历史，关闭时无专用日志采集。验证 elapsed/queue/execution/overhead/Timeout 的卸载间隔规则，Backoff 到期前后、墙钟回拨/前跳及跨进程时钟原点变化。
 - 保留既有合法行为与全部有效测试；不得为实现便利引入类型约束、调整控制矩阵或改变调度/Hook/边界顺序。必要语义冲突报告 Owner，不擅自改变。
 
 ### 5.2 性能、验证与交付

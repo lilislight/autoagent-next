@@ -387,6 +387,7 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 
 - 三个独立的显式操作：checkpoint 创建 JSON Checkpoint，不 Pause、不 Unload；unload 释放全部运行状态，不创建/缓存 Checkpoint、不 Cancel；load 从外部提供的 Checkpoint 重建状态，不自动 drive。均为同步控制/管理能力，不新增 Runtime Event 或 User Event。具体 API 形状见阶段需求，命名之外的内部布局由实现决定。
 - 仅允许在已完整结算的 created、paused、suspended 稳定边界创建 Checkpoint 或 Unload。Running/pausing/cancelling 及终态不支持；已有 Segment 级 Pause、响应接受及自然结算不变。不存在活跃 Handler/Hook/结算或正在发布的未完成边界；同步 Sink/Mapper 重入不能导出不一致状态。外部先调用已有 Pause 等控制取得稳定边界，Core 不为 Checkpoint 改变调度。
+- checkpoint/load 的同步编解码期间禁止同一目标 Invocation 接受新的执行控制、响应和状态管理操作（含递归 checkpoint/load）；在修改或交付前以 InvocationControlError 拒绝，成功/失败均释放临时管理标识。仅实际准入才算接受 async 控制；允许合法只读查询与其他 Invocation 的操作。普通 Event 编解码和已有 Sink/Mapper 合法重入不受额外限制；不为用户业务对象修改或外部副作用提供事务回滚。
 - Invocation 是外部持有的对象，不等同 RuntimeState。Unload 解除 Core 对全部运行数据、Observation、Recorder、调度、业务值和物理资源的持有；仅允许保留身份及必要非运行配置，不持有替代 RuntimeState、完整 Result 或 Checkpoint。卸载不终止逻辑 Invocation，不改变 ID，不要求先保存，外部负责持久化、引用与生命周期。终态沿用现有自动释放和最终 Result 契约，不创建终态 Checkpoint。
 - Load 支持原有已卸载对象恢复，以及外部在新进程由 Checkpoint 创建 Invocation。恢复原 Invocation ID、Suspension ID、保存时生命周期及精确逻辑进度，不调用已结算用户代码、不重新初始化已开始的调度、不产生创建/加载/卸载/Checkpoint 事件。Workflow/IR、EventSink 与 Codec 由外部提供/绑定；不恢复旧 event loop 或物理资源。驻存期间既有 owner 约束不变；卸载后重新绑定执行环境。外部负责避免相同逻辑身份的并行驱动与历史冲突。
 - Checkpoint 保存 Workflow ID 和开发者声明的 Version；加载仅进行 ID/Version 匹配及必要格式、结构/引用一致性校验，不引入 Workflow Revision、Graph Fingerprint、代码哈希、自动迁移或兼容性推断。
@@ -395,7 +396,12 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 
 保存整个 Invocation 在稳定边界的必要逻辑状态：身份、入口与状态、尚需使用的 Input/Context/Output、固定 mapped input、Map 已完成结果和剩余进度、Unit/Attempt/Segment 与挂起/待消费续体响应、Retry 次序和预算、Occurrence/Scope/Ready/Runnable/Resolution/Boundary 及不能从剩余事实推导的 Loop/失败标记、累计公开 Outputs/Errors。保留有意义的顺序及 UNSET/None 等区别。只保留必要业务值；可无损重建的消费者计数、调度索引和 Scope 派生计数在加载时重建，不重跑用户代码。不保存 Workflow 定义/IR、Task/Coroutine/Future/Lock/Timer、Watch waiter、Sink/Codec、用户函数、已释放业务数据、事件历史或临时 Chunk/Reducer。RuntimeState 是唯一 live 状态，不维护镜像。
 
-Runtime Event/User Event 的独立 Sequence、仍有效的调用身份及必要累计计时信息随状态保存，加载后继续编号、正确关联既有 Node/Segment；不新增管理事件。Retry Backoff 在卸载期间继续经过，Attempt Timeout 只扣实际执行时间，剩余预算不重置；不把卸载耗时计入实际 Operator 执行时间，保留已累计执行/观测时间，不恢复旧进程单调时钟。关闭 Event 时不新增 Event 专用采集。
+**Event 配置与时间连续性**
+
+- Load 允许更换 Sink、Runtime Event Level/开关及独立 User Event 开关。Occurrence/Unit/Attempt/Segment/Handler 属于真实执行身份，由逻辑进度提供，不依赖 Recorder；保存有效挂起的来源身份和续体进度，确保此前 Off 时多次挂起后仍能正确记录。两类 Event 独立 Sequence 保留已生成编号高水位（含交付失败），关闭时不推进、重新启用后延续。不补发历史或新增管理 Event。
+- 恢复已采集的有效累计 Timing；历史依据缺失则相应字段为 None，不用局部时间伪造完整指标。新开始的工作按新配置记录。Off 不继续日志专用采集，不保留无用日志历史；必要逻辑身份和序号高水位不依赖日志是否开启。
+- Checkpoint 至 Load 的经过时间计入 Invocation/Node elapsed_ns；queue_ns 只计入按现有准入语义已具备执行资格的等待（不含未响应挂起和未到期 Backoff）。不计入实际 Operator/Hook execution_ns、event_overhead_ns 或 Attempt Timeout。保留已累计时间与剩余预算，Retry Backoff 继续经过。
+- 跨进程经过时间按 `max(0, load_wall_time - checkpoint_wall_time)` 估算，Retry 剩余等待扣除该间隔并截断到非负，再在当前执行环境重建单调时钟期限。Checkpoint 与 Unload 独立，起点为 Checkpoint 而非 Unload。墙钟回拨按零经过、前跳可能提前到期；不承诺时钟异常时精确，不引入时间同步服务或 ClockProvider。具体规则与验收见阶段需求。
 
 **明确延后**：运行中 Checkpoint、统一 Commit Point/Commit Sequence、State Operation、StateCommitted、Hybrid、历史 Replay/Fork、自动持久化与自动故障恢复均不属于本阶段。旧 [Phase 4.4.0](requirements/PHASE4.4.0.md) 为独立历史实验；不预建其 Recorder、增量 Buffer、RecoverySink、CheckpointPolicy 或其他未来基础设施。详见 [Phase 4.4](requirements/PHASE4.4.md)。
 
