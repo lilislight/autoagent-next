@@ -2,11 +2,11 @@
 
 ## 1. 定位与维护
 
-Core 是独立、AI-agnostic、可控制、可观测、面向未来可恢复的 Workflow 执行内核。完整当前契约见 [DESIGN.md](DESIGN.md)，设计原因见 [DECISIONS.md](DECISIONS.md)，本文件只描述里程碑目标、顺序、进度和验收依据。
+Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式恢复的 Workflow 执行内核。完整当前契约见 [DESIGN.md](DESIGN.md)，设计原因见 [DECISIONS.md](DECISIONS.md)，本文件只描述里程碑目标、顺序、进度和验收依据。
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1–4.3.6）已验收。负责人确认以 `core-simplification` 为后续 Core 开发分支，验收提交 `e7389ed9f047ca730efd3c7694a3014c485d4062`，生产源码树 `cd63a6eae8f82cf5bead0d1ee100e2b08111a280`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）及 4.4 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `de6b4dc6183189da7c2c3f6a552379a1bfb93e3a`，生产源码树 `7fec57128492bedb7adef97d837d7bbbc87944ca`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
 
 ## 2. 里程碑总览
 
@@ -17,7 +17,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 3 | Runtime API & Interaction | 已验收：4892ff6 |
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
-| 4 | Event & State Recovery | Event 与 Core Simplification 已验收；Checkpoint / Serialization 待实现 |
+| 4 | Event & State Recovery | Event、Core Simplification 及显式 Checkpoint/Load/Unload 已验收；历史恢复功能暂缓 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
@@ -29,7 +29,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 4.3.5 | Contract & Type System Simplification | 已验收：e7389ed |
 | 4.3.6 | Defensive Logic Audit & Cleanup | 已验收：e7389ed |
 | 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验已交付；保留历史证据，不作为本阶段生产方案 |
-| 4.4 | Checkpoint, Load/Unload & Serialization | 需求已确认，待实现（core-simplification） |
+| 4.4 | Checkpoint, Load/Unload & Serialization | 已验收：de6b4dc |
 | 4.5 | Replay & Fork | 规划中 |
 | 4.6 | Lifecycle & Stabilization | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
@@ -98,7 +98,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
-Runtime Event、执行时间和 trace、User Event 已验收。Phase 4.4 已确认仅提供非终态稳定边界的显式 Checkpoint/Load/Unload 与统一 JSON Serialization，保存最小逻辑状态及 Segment 级执行进度，外部负责存储与生命周期协调。运行中记录、统一 Commit Point 与历史重建延期，不依赖 Runtime Event 历史恢复。
+Runtime Event、执行时间和 trace、User Event 与 Phase 4.4 已验收。Phase 4.4 仅提供非终态稳定边界的显式 Checkpoint/Load/Unload 与统一 JSON Serialization，保存最小逻辑状态及 Segment 级执行进度，外部负责存储与生命周期协调。运行中记录、统一 Commit Point 与历史重建延期，不依赖 Runtime Event 历史恢复。
 
 ### Phase 4.1 — Node & Edge Settlement Semantics
 
@@ -166,9 +166,13 @@ Runtime Event、执行时间和 trace、User Event 已验收。Phase 4.4 已确�
 
 ### Phase 4.4 — Checkpoint, Load/Unload & Serialization
 
-状态：**需求已确认（2026-12-11），待实现，未验收**。在 `core-simplification` 已验收 Native Data 基线上开发。仅支持 created/paused/suspended 稳定边界外部主动 JSON Checkpoint、全部运行状态卸载、恢复原 Invocation；统一默认及用户扩展 Codec，Runtime/User Event 按需 JSON 编解码；保留现有执行、事件、资源释放与时间语义。Workflow ID + Version；不支持终态或运行中 Checkpoint。不新增管理 Event、Commit Point/Sequence、State Operation、自动持久化或容灾。
+状态：**已验收（负责人确认，2026-12-11），Phase 4.4 结束**。需求基线 `d3a8b36`，初始实现 `0a03f19`，最终修复及源码验收提交 [`de6b4dc`](https://github.com/lilislight/autoagent-next/commit/de6b4dc6183189da7c2c3f6a552379a1bfb93e3a)，生产源码树 `7fec57128492bedb7adef97d837d7bbbc87944ca`。仅支持 created/paused/suspended 稳定边界外部主动 JSON Checkpoint、全部运行状态卸载、恢复原 Invocation；统一默认及用户扩展 Codec，Runtime/User Event 按需 JSON 编解码；保留现有执行、事件、资源释放与时间语义。Workflow ID + Version；不支持终态或运行中 Checkpoint。不新增管理 Event、Commit Point/Sequence、State Operation、自动持久化或容灾。
 
-资料：[Phase 4.4 需求](requirements/PHASE4.4.md) · DESIGN §12.4 · DEC-031–032。编码完成后按需求提交报告、测试与同基线性能验证，停在 Review。
+验收依据：R1–R3 已完成修复及复审。合法注册的 Map list 子类可恢复；允许合法冗余 Runnable 提示，仍检查缺失的真实待执行工作；Event 降级后失效 parked Timing 在消费/结算时释放。实现方报告新增 8 个回归（旧版 6 个预期失败、2 个对照通过），Checkpoint 定向 23、Core/workspace 各 705 passed，隔离无 Pydantic 700 passed / 5 skipped、含 Pydantic 705 passed；lint、Core Python 格式、diff check 及构建通过。Review Agent 核对源码差异、测试和原始数据，未独立运行测试、复现或 Benchmark。
+
+性能：初始实现相对 `d3a8b36` 的 33 项负载逐项相对耗时中位数 -0.38%，Off +0.19%；最终修复相对 `0a03f19` 的另一轮同环境对照中位数 +0.19%，Off +0.23%，业务摘要和两类 Event 数量逐项一致。最终修复组峰值 RSS 142.04→141.94 MiB；首轮 Chain 2K +14.60% 的变化在交叉复测（每版本 20 个样本）降为 +0.25%（64.43→64.59 ms）。两组 2,000 轮常规驻存检查通过，Full→Off/Basic 的专项回归在下次 Checkpoint 前验证 Unit queue 161→1、Node timing 2→1。初始版本专项 Checkpoint 测量（5,000 × 1 KiB，JSON 7.74 MiB）：创建 99.59 ms、Load 118.90 ms、Unload 0.856 ms，净释放 Python 内存 8.53 MiB；最终修复未重新测量该专项，不能视为最终版本的直接实测值。接受普通执行与主动 JSON Checkpoint 成本，不再扩大优化范围。
+
+资料：[Phase 4.4 需求](requirements/PHASE4.4.md) · [初始实现报告](reports/REPORT-PHASE4.4.md) · [Review 与最终验收](reviews/PHASE4.4-REVIEW.md) · [修复报告](reports/REPORT-PHASE4.4-REVIEW-FIX.md) · [原始 Benchmark](../benchmarks/phase4.4-stable-checkpoint/) · DESIGN §12.4 · DEC-031–032。
 
 #### Phase 4.4.0 — Recovery Prototype & Benchmark（历史独立实验）
 
@@ -192,6 +196,6 @@ State Operation、运行中 Checkpoint、统一 Commit Point、历史重建及 F
 
 ## 8. 下一步
 
-Phase 4.2、Phase 4.3 及 Core Simplification 已验收结束。下一步在 `core-simplification` 按 [Phase 4.4](requirements/PHASE4.4.md) 实现已确认的 Checkpoint、Load/Unload 与 Serialization，完成验证后提交 Review。旧 `core` 和独立原型等历史分支保留；不合并或删除，不启动延期的历史恢复功能。
+Phase 4.4 已由负责人验收结束。保留当前 `core-simplification` 源码基线；后续开发范围另行确认，暂不启动 Phase 4.5/4.6 或延期的历史恢复功能。旧 `core` 和独立原型等历史分支保留；本次验收不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

@@ -342,7 +342,7 @@
 
 ## DEC-031 — 显式稳定边界 Checkpoint 与 RuntimeState 驻存管理
 
-**状态：负责人已确认（2026-12-11），待实现与验收。替代 DEC-026 的本阶段生产范围，不修改旧实验契约。**
+**状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）。替代 DEC-026 的本阶段生产范围，不修改旧实验契约。**
 
 决策：Phase 4.4 只实现外部主动的 checkpoint/unload/load。Checkpoint 仅在 created、paused、suspended 完整稳定边界生成，保存整个 Invocation 的最小可恢复逻辑状态并自动完成 JSON 编码。三种操作独立；Unload 释放全部 Core 运行状态，不等同销毁外部持有的 Invocation，不缓存 Checkpoint、不 Cancel；Load 恢复原身份、状态和进度，不自动 drive。终态不支持 Checkpoint，保留现有结果与自动清理。Workflow 兼容性仅采用开发者管理的 ID + Version，不引入 Revision、图指纹或迁移。保持 Event Sequence、Attempt/Segment 身份及计时语义，Backoff 跨卸载继续经过、Timeout 预算不消耗；不新增管理 Event。
 
@@ -354,7 +354,7 @@
 
 ## DEC-032 — Core 提供统一可扩展 JSON Codec
 
-**状态：负责人已确认（2026-12-11），待实现与验收；延续 DEC-029、030 的执行与持久化分离。**
+**状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）；延续 DEC-029、030 的执行与持久化分离。**
 
 决策：Core 显式转换自身结构，提供零第三方依赖的统一 JSON Codec，内置常用可安全往返的 Python 类型；自定义对象通过显式 type_id 与 encode/decode 注册，不自动猜测对象类型、不动态导入。Checkpoint 创建时自动编码；Runtime Event、User Event 仍原生交付，由消费者按需调用同一 Codec。保留数据类型和缺失值语义，不能正确编解码时报错；默认不保证业务对象身份或共享引用、拒绝循环引用。JSON 格式版本不等同于 Workflow Revision。
 

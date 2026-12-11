@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含 4.3.1–4.3.6）已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `e7389ed9f047ca730efd3c7694a3014c485d4062`（生产源码树 `cd63a6eae8f82cf5bead0d1ee100e2b08111a280`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立；负责人已确认 Phase 4.4 收敛为稳定边界 Checkpoint、Load/Unload 及统一 JSON Serialization，不采用原型的运行中记录方案。本文描述已确认契约，实施进度见 ROADMAP。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）及 4.4 已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `de6b4dc6183189da7c2c3f6a552379a1bfb93e3a`（生产源码树 `7fec57128492bedb7adef97d837d7bbbc87944ca`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立；Phase 4.4 已验收，范围收敛为稳定边界 Checkpoint、Load/Unload 及统一 JSON Serialization，不采用原型的运行中记录方案。本文描述已确认契约，实施进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -419,7 +419,7 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 ## 14. 后续设计边界（尚非当前契约）
 
 - 跨 Invocation 交互、Signal/Mailbox、Timer/Select 已确定由外部组合，不作为 Phase 3 Core 原语；未来 Web Prototype 可验证组合能力，外部架构、消息存储、关系与调度策略不在本阶段定义。
-- Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 从 core-simplification 实现 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
+- Phase 4 后续：Event 和 [Core Simplification](requirements/PHASE4.3.2-4.3.6.md) 均已验收。Recovery 旧基线原型保持独立；正式 Phase 4.4 已在 core-simplification 实现并验收 §12.4 的稳定边界 Checkpoint、Unload/Load 与 JSON Serialization；运行中记录、State Operation、Replay/Fork 与自动容灾留待独立设计。旧 V2 的 Event/Delta/Recovery 方案不是默认新契约。
 - Phase 5：动态 Operator Resolver/Binding、静态 SubWorkflow 展开；具体能力及远程扩展仍待确认。
 
 以上是设计范围及方向，不是已实现能力或要求提前建设的内部抽象。详见 [ROADMAP.md](ROADMAP.md)。

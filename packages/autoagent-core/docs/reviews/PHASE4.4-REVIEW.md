@@ -124,3 +124,21 @@ Review Agent 核对候选源码树与原始 Benchmark 一致，重新计算 33 �
 - 提交并 push 修复、测试及报告，提供 SHA 与验证证据，停在 Review。不得自行验收或合并；最终验收由负责人确认。
 
 本 Review 是针对已批准 Phase 4.4 的修复要求，不是新的功能阶段或架构变更。
+
+## 6. 最终复审与验收（2026-12-11）
+
+**状态：已验收（负责人明确确认）。** 以下结论替代 §1 初始候选的暂不验收状态，保留原始问题分析和修复要求作为历史证据。
+
+复审对象：最终修复提交 [de6b4dc](https://github.com/lilislight/autoagent-next/commit/de6b4dc6183189da7c2c3f6a552379a1bfb93e3a)，生产源码树 `7fec57128492bedb7adef97d837d7bbbc87944ca`。依据 [修复与验证报告](../reports/REPORT-PHASE4.4-REVIEW-FIX.md)、源码差异、新增测试及原始 Benchmark。
+
+| 问题 | 复审结果 |
+| --- | --- |
+| R1 | 通过。恢复 Map 输入沿用 isinstance(list) 协议，保留已注册子类；直接输入和 InputMapping 两个回归覆盖。 |
+| R2 | 通过。实现方已确定性复现旧版的合法冗余 Runnable，修复保留提示及顺序，仍拒绝缺失真实待执行工作的记录；恢复前后执行日志、Segment、Suspension ID 与结果一致。 |
+| R3 | 通过。真实消费、结算及清理路径释放失效 parked Timing，字典按几何规模收缩；保留有效历史计时与序号。Full→Off/Basic 驻存回归在再次 Checkpoint 前验证 Unit timing 161→1、Node timing 2→1，另覆盖 Ready 消费及未领取 Map Unit 的排队起点。 |
+
+本次复审未发现新增阻塞性问题。实现方报告 8 个新增回归、旧版 6 个预期失败、2 个对照通过；Checkpoint 定向 23、Core/workspace 各 705 passed，隔离无 Pydantic 700 passed / 5 skipped、含 Pydantic 705 passed；lint、Core Python 格式、diff check、构建通过。Review Agent 核对代码、测试及测量数据，未独立执行测试或基准。
+
+复审重新计算 33 项负载相对修复前的耗时变化中位数 +0.19%（Off +0.23%），业务摘要及两类 Event 数量逐项一致，峰值 RSS 142.04→141.94 MiB。首轮 Chain 2K +14.60% 在每版本 20 样本交叉复测中未复现，中位数 64.43→64.59 ms（+0.25%）。普通性能可接受，专项 Checkpoint 延迟保留初始版本测量的版本边界。验收不等于保证无其他缺陷。
+
+Phase 4.4 结束，不再扩大修复或优化范围；不自动启动 State Operation、运行中 Checkpoint、Replay/Fork 或自动故障恢复。验收记录见 [ROADMAP](../ROADMAP.md)，不涉及分支合并或生产源码修改。
