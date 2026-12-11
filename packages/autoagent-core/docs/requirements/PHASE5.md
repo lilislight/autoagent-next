@@ -81,14 +81,14 @@ V2 保留 authoring-local ID 与 compiled global ID；当前 Core 只适配现�
 
 | 使用位置 | 标识语义 |
 | --- | --- |
-| InputMappingContext.incoming | 保留实际来边的定义层 Edge ID，非编译路径前缀 |
+| InputMappingContext.incoming | 默认保留定义层 Edge ID；同一 Node 的结构入边局部 ID 重复时，该 Node 全部 incoming 键固定使用全局 ID |
 | ConditionContext.source_node_id | Edge 作者所在 Workflow 的原始 source ID；父边从子图占位符出发时仍为占位符 ID |
 | Scheduler、RuntimeState、ErrorInfo、RuntimeEvent、UserEvent 身份 | 编译后的真实全局 ID |
 | Invocation 入口/出口、Result、Checkpoint | 编译后的真实全局 ID |
 
 例如子图内部 `Edge("prepared", "prepare", "review")` 展开为 `review_task/prepared`，内部 mapper 仍读 `ctx.incoming["prepared"]`。父边 `Edge("leave", "review_task", "finish")` 的 Condition 仍看到 source_node_id 为 `review_task`；实际 Runtime 路由及日志标识为 `review_task/summarize`。进入子图的父边保留父定义中的 Edge ID，入口 mapper 按真实选中输入消费它。不要把全局 ID 暴露给依赖原定义局部 ID 的 Hook，也不要把局部 ID 用作全局执行/恢复主键。
 
-可在编译阶段生成最小必要映射或 Hook adapter，复用当前执行路径；不要求特定 IR 字段布局、包装层或所有 Hook 持有完整路径映射。若实际多个来边在局部映射中发生歧义，不得静默覆盖业务值；应保留原有可区分的连接语义，遇到无法无损表达的具体契约冲突向负责人报告，不为假设冲突普遍限制合法定义。普通未嵌入 Workflow 的 Hook 行为和标识不变。
+可在编译阶段生成最小必要映射或 Hook adapter，复用当前执行路径；不要求特定 IR 字段布局、包装层或所有 Hook 持有完整路径映射。负责人确认的补充契约：编译期对每个 Node 的全部结构入边检查作者局部 Edge ID。若任意两条重复，该 Node 的整个 incoming 统一采用编译后的全局 Edge ID，包括本身不冲突的边；即使运行时只有部分边激活也不切换。无冲突时继续使用局部 ID。不拒绝合法 Join、不覆盖数据、不添加重复别名或新增 RuntimeState。普通未嵌入 Workflow 的 Hook 行为和标识不变。
 
 业务输入仍遵循现有 Core 契约：真正的 Invocation input 只提供给实际 root entry，嵌入入口通过正常父边获得上游结果；不把它自动转换成新的 invocation_input、不伪造子 Invocation 输入。原本独立 Workflow 的 mapper 如果只依赖 invocation_input，嵌入时应按正常 incoming/输入构造协议编写。默认单数据边直接传值，零参数控制边、显式 InputMapping、Join 规则保持不变，不额外封装输入输出或做业务类型转换。
 

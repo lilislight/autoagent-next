@@ -390,7 +390,7 @@
 
 ## DEC-035 — 继承 V2 的编译期 SubWorkflow 组合语义
 
-**状态：负责人已确认（2026-12-11，Phase 5），待实现与验收。**
+**状态：负责人已确认并验收（2026-12-11，Phase 5）。实现基线 `1aaedb1`。**
 
 决策：以 V2 固定提交 `a3e776207c0e676488ca5a00feb29d950860b45e` 的 [展开实现](https://github.com/lilislight/AutoAgent/blob/a3e776207c0e676488ca5a00feb29d950860b45e/autoagent/core/compiler/expansion.py) 和测试为参考。SubWorkflow 直接引用 Workflow，按嵌入实例递归展开；单入口/出口自动选择，多候选显式选择；先按入口结构可达范围裁剪，再选择对外连接出口，保留其他可达出口。使用 `/` 路径形成唯一真实 Node/Edge ID，重写父边，普通编译器重新分析完整图。
 
@@ -399,3 +399,7 @@
 后果：SubWorkflow 不是新执行类型，不产生独立 Invocation、Context、Scope、Retry/Timeout/Map/Stream、Policy 或事件；共享外层 Context、FailurePolicy 与既有执行/恢复机制。嵌入入口遵守当前 incoming 和 invocation_input 契约，不迁移 V2 的数据查找、Capability、Pydantic、Registry 或 Revision。通过必要的编译、运行、恢复与性能测试后结束 Core 计划内功能开发。动态 Operator 继续延期，Spawn/Await 继续由外部实现。
 
 依据：[DESIGN §4.3](DESIGN.md)、[Phase 5](requirements/PHASE5.md)；延续 DEC-034 的收尾边界。具体内部字段与算法由实现决定；遇到未明确的实际契约冲突提交负责人确认，不通过扩大功能或限制合法图来解决。
+
+### Phase 5 验收补充
+
+负责人在实现讨论中确定：若一个 Node 的结构入边作者局部 ID 存在重复，该 Node 的 incoming 在编译期统一确定为全局 Edge ID；其余 Node 仍使用局部 ID。该选择避免值覆盖及动态命名切换，不新增 RuntimeState 或公开 API。详见 [PHASE5 §4](requirements/PHASE5.md)。2026-12-11 负责人确认验收，Core 结束计划内功能开发，进入稳定维护；例子补充属于使用层工作。验收依据及端点回退的待明确边界见 [Phase 5 Review](reviews/PHASE5-REVIEW.md)。

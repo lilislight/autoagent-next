@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）及 4.4 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `de6b4dc6183189da7c2c3f6a552379a1bfb93e3a`，生产源码树 `7fec57128492bedb7adef97d837d7bbbc87944ca`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
+Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `1aaedb1d97702a63674b8805f0163e229335b9a5`，生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
 
 ## 2. 里程碑总览
 
@@ -32,7 +32,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 
 | 4.4 | Checkpoint, Load/Unload & Serialization | 已验收：de6b4dc |
 | 4.5 | Replay & Fork | 暂缓，不属于当前收尾范围 |
 | 4.6 | Lifecycle & Stabilization | 暂不独立启动；必要集成验证纳入 Phase 5 验收，外部组合由上层验证 |
-| 5 | Compile-time SubWorkflow | 需求已确认，待实现（最后一项计划内 Core 功能） |
+| 5 | Compile-time SubWorkflow | 已验收：1aaedb1（计划内功能开发结束） |
 
 ## 3. Phase 1 — 基础执行内核
 
@@ -194,16 +194,16 @@ Phase 4.4 已提供稳定边界的 Checkpoint/Load/Unload 与跨进程验证。�
 
 目标：提高 Workflow 定义阶段的组合与复用便利性。SubWorkflow 作为静态定义层概念，由 Compiler 展开到同一 WorkflowIR 的普通 Node/Edge 中；Runtime 不新增 SubWorkflow 执行类型、不创建独立 Invocation，共用原 Invocation 的 Context、调度及状态管理。支持嵌套及同一个 SubWorkflow 的多次复用作为设计目标。
 
-状态：**需求已确认（2026-12-11），待实现，未验收。** 以 V2 固定提交的 SubWorkflow 实现及测试为参考，保留边界选择、入口可达裁剪、出口连接、命名空间、嵌套复用和 Hook 局部身份，适配当前 Core。资料：[Phase 5 需求](requirements/PHASE5.md) · DESIGN §4.3 · DEC-035。
+状态：**负责人已验收（2026-12-11），源码基线 1aaedb1。** 以 V2 固定提交的 SubWorkflow 实现及测试为参考，保留边界选择、入口可达裁剪、出口连接、命名空间、嵌套复用和 Hook 局部身份，适配当前 Core。资料：[Phase 5 需求](requirements/PHASE5.md) · DESIGN §4.3 · DEC-035 · [实现报告](reports/REPORT-PHASE5.md) · [验收审查](reviews/PHASE5-REVIEW.md)。
 
 Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持久化协调等继续由外部模块组合，不属于静态 SubWorkflow，也不进入 Phase 5 Core 功能范围。
 
 ### Phase 5 验收与 Core 收尾
 
-按批准需求实现并审查 SubWorkflow；覆盖与现有 Graph、Operator、Retry/Timeout、Pause/Suspension、Event、Checkpoint/Load/Unload 的必要组合，保持既有契约、零第三方运行时依赖与普通执行性能。按实际变更范围执行 Core/workspace/isolated 测试、构建、lint 和必要基准；不为收尾新增通用框架或无实际需求的优化。负责人完成最终验收后记录源码基线并转入上层模块开发。后续真实缺陷或确切需求可重新触发 Core 设计与修复。
+负责人于 2026-12-11 确认验收。实现方报告新增 28 项测试，Core/workspace 各 733 passed，隔离无 Pydantic 728 passed/5 skipped、含 Pydantic 733 passed，lint、相关 Python format、构建通过。Review 核对源码、测试及原始基准；33 项普通执行耗时变化中位数 +0.15%，业务摘要与事件数量一致，专项已编译执行性能与手工图接近。Review 未独立运行测试或复现端点回退边界。局部 incoming 键冲突已按编译期固定全局键规则实现并同步需求。端点回退保持当前实现，不把未确认的跨层引用细节扩展为新契约，详见验收审查。
 
 ## 8. 下一步
 
-Phase 4.4 已验收。下一项按已确认的 [Phase 5 需求](requirements/PHASE5.md) 实现编译期 SubWorkflow，完成验证后提交 Review。原 Phase 5.1 动态 Operator Resolution 已移出当前里程碑，原 Phase 5.2 简化为 Phase 5（两者均未进入实现，无需迁移已交付阶段编号）。完成 SubWorkflow 并最终验收后暂停主动扩展 Core，继续其他模块独立设计。旧 `core` 及独立原型等历史分支继续保留；本次路线调整不合并或删除分支。
+Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。下一步补充面向使用者的可运行 Examples，覆盖主要公开 API 和典型组合场景；具体清单另行讨论，不新增 Core 功能或依赖。之后转入其他模块独立设计。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
