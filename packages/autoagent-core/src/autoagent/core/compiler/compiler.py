@@ -48,6 +48,8 @@ class WorkflowCompiler:
 
     def compile(self, workflow: Workflow) -> WorkflowIR:
         _identifier(workflow.id, "Workflow")
+        if type(workflow.version) is not str or not workflow.version.strip():
+            raise WorkflowCompileError("Workflow version must be a non-empty string.")
         if workflow.failure_policy not in (
             "fail_fast",
             "continue_running_node",
@@ -193,6 +195,7 @@ class WorkflowCompiler:
             exits,
             loops,
             failure_policy=workflow.failure_policy,
+            version=workflow.version,
         )
 
 

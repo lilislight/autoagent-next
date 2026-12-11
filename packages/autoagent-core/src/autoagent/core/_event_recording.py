@@ -176,7 +176,7 @@ class EventRecorder:
             kind,
             payload,
             timing=RuntimeEventTiming(
-                elapsed_ns=now - trace.started_ns,
+                elapsed_ns=None if trace.started_ns is None else now - trace.started_ns,
                 event_overhead_ns=trace.overhead_ns,
             ),
             data=data,
@@ -195,12 +195,12 @@ class EventRecorder:
 class NodeTrace:
     recorder: EventRecorder
     key: OccurrenceKey
-    started_ns: int
+    started_ns: int | None
     overhead_ns: int = 0
     units_ready_ns: int | None = None
     active_slots: int = 0
     # Only a suspended, response-ready, or retried Unit needs its own metadata.
-    progress: dict[int, tuple[int, int | float | None]] | None = None
+    progress: dict[int, int | float] | None = None
 
     @property
     def full(self) -> bool:
@@ -209,23 +209,19 @@ class NodeTrace:
     def save_progress(
         self,
         unit: int,
-        segment: int,
-        ready: int | float | None = None,  # noqa: PYI041
+        ready: int | float,  # noqa: PYI041
     ) -> None:
         if self.progress is None:
             self.progress = {}
-        self.progress[unit] = segment, ready
+        self.progress[unit] = ready
 
     def accept_response(self, unit: int, ready_ns: int) -> None:
         started = monotonic_ns()
-        segment, _ = self.progress[unit]
-        self.progress[unit] = segment, ready_ns
+        self.save_progress(unit, ready_ns)
         self.recorder.charge(started, self)
 
-    def take_progress(self, unit: int) -> tuple[int, int | float | None]:
-        if self.progress:
-            return self.progress.pop(unit, (1, self.units_ready_ns))
-        return 1, self.units_ready_ns
+    def take_progress(self, unit: int) -> int | float | None:
+        return self.progress.pop(unit, None) if self.progress else None
 
     def close_slot(self, *, invocation_cancelled: bool) -> None:
         self.active_slots -= 1

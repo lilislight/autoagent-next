@@ -73,6 +73,7 @@ class WorkflowIR:
     exit_node_ids: tuple[str, ...]
     loop_regions: tuple[LoopRegionIR, ...] = ()
     failure_policy: FailurePolicy = "fail_fast"
+    version: str = "1"
     _nodes: Mapping[str, NodeIR] = field(init=False, repr=False, compare=False)
     _edges: Mapping[str, EdgeIR] = field(init=False, repr=False, compare=False)
     _incoming: Mapping[str, tuple[EdgeIR, ...]] = field(

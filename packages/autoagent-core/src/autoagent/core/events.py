@@ -8,8 +8,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, cast
+from typing import Any, Literal, Protocol, cast, get_args
 
+from .codec import _DEFAULT_CODEC, Codec
+from .errors import ErrorInfo, SerializationError
+from .scheduler.models import (
+    Activation,
+    EdgeResolution,
+    LoopBoundaryResolution,
+    LoopIteration,
+)
 from .user_events import UserEvent
 
 RuntimeEventLevel = Literal["basic", "standard", "full"]
@@ -70,6 +78,51 @@ class RuntimeEvent:
     @property
     def has_data(self) -> bool:
         return self.data is not _NO_DATA
+
+    def to_json(self, *, codec: Codec | None = None) -> str:
+        """Encode this fact and its optional business data."""
+        fields = (
+            self.invocation_id,
+            self.sequence,
+            self.event_type,
+            self.timestamp,
+            self.timing,
+            self.payload,
+        )
+        value = (*fields, self.data) if self.has_data else fields
+        return (codec or _DEFAULT_CODEC)._dumps(
+            "runtime-event", value, _RUNTIME_RECORDS
+        )
+
+    @classmethod
+    def from_json(cls, data: str, *, codec: Codec | None = None) -> RuntimeEvent:
+        """Decode a Runtime Event, preserving the absence of data."""
+        value = (codec or _DEFAULT_CODEC)._loads(
+            "runtime-event", data, _RUNTIME_RECORDS
+        )
+        if (
+            type(value) is not tuple
+            or len(value) not in (6, 7)
+            or type(value[0]) is not str
+            or type(value[1]) is not int
+            or type(value[2]) is not str
+            or value[2] not in get_args(RuntimeEventType)
+            or type(value[3]) is not int
+            or type(value[4]) not in (type(None), RuntimeEventTiming)
+            or not isinstance(value[5], Mapping)
+        ):
+            raise SerializationError("Invalid Runtime Event fields.")
+        return cls(*value)
+
+
+_RUNTIME_RECORDS = (
+    RuntimeEventTiming,
+    ErrorInfo,
+    LoopIteration,
+    Activation,
+    EdgeResolution,
+    LoopBoundaryResolution,
+)
 
 
 class EventSink(Protocol):

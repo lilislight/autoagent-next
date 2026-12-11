@@ -7,10 +7,10 @@ from dataclasses import dataclass
 from heapq import heapify, heappop
 from time import monotonic_ns
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._event_recording import EventRecorder
-from .._user_event_recording import UserEventCall, UserEventRecorder
+from .._user_event_recording import UserEventRecorder
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
@@ -28,6 +28,9 @@ from ..scheduler.models import (
 )
 from ..values import EMPTY_CONTEXT
 from .result import Observation, SuspensionID
+
+if TYPE_CHECKING:
+    from .checkpoint import EventProgress
 
 OccurrenceStatus = Literal[
     "ready", "running", "completed", "skipped", "failed", "cancelled"
@@ -52,7 +55,7 @@ class Unit:
     attempt: int = 1
     continuation: tuple[str, Any, Any] | None = None
     budget: float | None = None
-    user_segment: int = 1
+    segment: int = 1
 
 
 @dataclass(slots=True)
@@ -89,7 +92,7 @@ class WaitingSegment:
     unit: Unit
     continuation: str
     output: Any
-    user_call: UserEventCall | None = None
+    handler_name: str | None = None
 
 
 class RuntimeState:
@@ -102,6 +105,10 @@ class RuntimeState:
     ) -> None:
         self.events: EventRecorder | None = None
         self.user_events: UserEventRecorder | None = None
+        self.event_sequences = (0, 0)
+        self.parked_events: EventProgress | None = None
+        self.parked_events_at_ns = 0
+        self.retry_clock: bool = False
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value

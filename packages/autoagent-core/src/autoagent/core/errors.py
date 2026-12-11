@@ -21,6 +21,10 @@ class InvocationControlError(AutoAgentError, RuntimeError):
     """An invocation control is invalid in its current state or event loop."""
 
 
+class SerializationError(AutoAgentError, ValueError):
+    """A value or record cannot be encoded or decoded by the JSON codec."""
+
+
 class LoopControlError(AutoAgentError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)

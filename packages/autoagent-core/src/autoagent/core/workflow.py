@@ -153,3 +153,4 @@ class Workflow:
     nodes: tuple[Node, ...]
     edges: tuple[Edge, ...]
     failure_policy: FailurePolicy = "fail_fast"
+    version: str = "1"

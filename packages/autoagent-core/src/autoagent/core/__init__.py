@@ -1,5 +1,6 @@
 """Core package for AutoAgent."""
 
+from .codec import Codec
 from .compiler import WorkflowCompiler, WorkflowIR
 from .contract import OperatorContract
 from .errors import (
@@ -8,6 +9,7 @@ from .errors import (
     ErrorInfo,
     InvocationControlError,
     LoopControlError,
+    SerializationError,
     UnitTimeoutError,
     WorkflowCompileError,
     WorkflowNoOutput,
@@ -69,6 +71,7 @@ __all__ = [
     "Aggregation",
     "AggregationContext",
     "AutoAgentError",
+    "Codec",
     "Condition",
     "ConditionContext",
     "ContextPatch",
@@ -99,6 +102,7 @@ __all__ = [
     "RuntimeEventLevel",
     "RuntimeEventTiming",
     "RuntimeEventType",
+    "SerializationError",
     "Stream",
     "StreamContext",
     "StreamReducer",
