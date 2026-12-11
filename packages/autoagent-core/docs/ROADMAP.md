@@ -17,7 +17,7 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 3 | Runtime API & Interaction | 已验收：4892ff6 |
 | 3.1 | Suspend & Resumable Execution | 已验收：6de6b9a |
 | 3.2 | Invocation Interaction | 已验收：4892ff6 |
-| 4 | Event & State Recovery | Event 与 Core Simplification 已验收；Recovery 待正式设计 |
+| 4 | Event & State Recovery | Event 与 Core Simplification 已验收；Checkpoint / Serialization 待实现 |
 | 4.1 | Node & Edge Settlement Semantics | 已验收：4c84005 |
 | 4.2 | Runtime Event | 已验收：3cded05 |
 | 4.2.1 | Runtime Event 修复与性能优化 | 已验收：3cded05 |
@@ -28,8 +28,8 @@ Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）及 4.3（含
 | 4.3.4 | Data Ownership & Zero Defensive Copy | 已验收：e7389ed |
 | 4.3.5 | Contract & Type System Simplification | 已验收：e7389ed |
 | 4.3.6 | Defensive Logic Audit & Cleanup | 已验收：e7389ed |
-| 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验；正式选型待简化后复测 |
-| 4.4 | State & Recovery | 下一阶段：基于 core-simplification 讨论及复核设计，尚未启动实现 |
+| 4.4.0 | Recovery Prototype & Benchmark | 独立旧基线实验已交付；保留历史证据，不作为本阶段生产方案 |
+| 4.4 | Checkpoint, Load/Unload & Serialization | 需求已确认，待实现（core-simplification） |
 | 4.5 | Replay & Fork | 规划中 |
 | 4.6 | Lifecycle & Stabilization | 规划中 |
 | 5 | Execution Extensibility | 规划中 |
@@ -98,7 +98,7 @@ Spawn、Await、CheckStatus、Signal/Mailbox、Timer/Select 与父子关系由�
 
 目标：使执行在明确正确的逻辑边界上可观测、可记录和可重建。
 
-Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本语义已确认：最小逻辑状态、整个 Invocation 范围、Operator Segment 粒度及统一 Commit Point。Core 定义执行/恢复语义，外部提供持久存储与历史管理；不依赖 Python Coroutine/Task 或 Runtime Event 恢复。具体记录机制、持久化确认、时间恢复和版本兼容等先通过独立原型验证，再确认正式契约。
+Runtime Event、执行时间和 trace、User Event 已验收。Phase 4.4 已确认仅提供非终态稳定边界的显式 Checkpoint/Load/Unload 与统一 JSON Serialization，保存最小逻辑状态及 Segment 级执行进度，外部负责存储与生命周期协调。运行中记录、统一 Commit Point 与历史重建延期，不依赖 Runtime Event 历史恢复。
 
 ### Phase 4.1 — Node & Edge Settlement Semantics
 
@@ -164,23 +164,25 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 资料：[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md) · [最终修复需求](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md) · [v2 Benchmark 原始数据](../benchmarks/core-simplification/) · DEC-027–030。
 
-### Phase 4.4 — State & Recovery
+### Phase 4.4 — Checkpoint, Load/Unload & Serialization
 
-合并原先拟分别讨论的 Recoverable State / Checkpoint 与 State Recording / Recovery。目标：定义最小可恢复状态、统一 Commit Point、运行中一致记录与跨进程恢复。先实验，后决定正式方案。
+状态：**需求已确认（2026-12-11），待实现，未验收**。在 `core-simplification` 已验收 Native Data 基线上开发。仅支持 created/paused/suspended 稳定边界外部主动 JSON Checkpoint、全部运行状态卸载、恢复原 Invocation；统一默认及用户扩展 Codec，Runtime/User Event 按需 JSON 编解码；保留现有执行、事件、资源释放与时间语义。Workflow ID + Version；不支持终态或运行中 Checkpoint。不新增管理 Event、Commit Point/Sequence、State Operation、自动持久化或容灾。
 
-#### Phase 4.4.0 — Recovery Prototype & Benchmark
+资料：[Phase 4.4 需求](requirements/PHASE4.4.md) · DESIGN §12.4 · DEC-031–032。编码完成后按需求提交报告、测试与同基线性能验证，停在 Review。
 
-状态：**需求已确认，待实现（独立实验分支）**。从包含本需求的最新 `core` 创建 `core-recovery-prototype`，实现共享真实 Runtime 与相同恢复边界的 Full Snapshot、State Operation、Hybrid，验证恢复正确性、Off 开销、写入及恢复成本。提交原始测量与报告并 push 实验分支，不直接修改或合并 core；由负责人审查后决定正式方案和合并范围。详见 [原型需求](requirements/PHASE4.4.0.md) · DEC-026。
+#### Phase 4.4.0 — Recovery Prototype & Benchmark（历史独立实验）
 
-旧基线原型按原需求继续独立完成，不中途变更其基线或混合实验变量。正式 Phase 4.4 已满足 4.3.6 验收前提，从 `core-simplification` 基于新数据模型复核最小状态、Patch、类型元数据和编码失败语义，进行可比复测后确定生产接口、记录方式与可靠性策略；不把三套实验模式都默认为正式功能。旧原型的远端交付状态尚未核实。
+旧基线独立分支 `core-recovery-prototype` 已交付，核对的最终提交 [395c68c](https://github.com/lilislight/autoagent-next/commit/395c68c646cdbfff9f2f6053dde496af013f6a77)。旧原型比较 Full Snapshot、State Operation、Hybrid，验证了其恢复可行性与性能取舍；Review Agent 核对报告、源码与原始数据，未独立运行实验。该方案不进入当前 Phase 4.4，不要求重新执行三模式选型，不直接合并或移植旧实现。
+
+资料：[原型需求（历史）](requirements/PHASE4.4.0.md) · [实验报告（固定提交）](https://github.com/lilislight/autoagent-next/blob/395c68c646cdbfff9f2f6053dde496af013f6a77/packages/autoagent-core/docs/reports/REPORT-PHASE4.4.0.md) · DEC-026（历史）。
 
 ### Phase 4.5 — Replay & Fork（规划中）
 
-在统一 Commit Point 上完善历史状态重建和独立 Invocation 派生。原型阶段先验证最小可行性；本阶段再确认正式 API、身份及版本等细节。不由 Core 管理历史或跨 Invocation 关系。
+State Operation、运行中 Checkpoint、统一 Commit Point、历史重建及 Fork 均暂缓；后续重新确认范围、记录机制及身份语义，不预建接口或数据结构。
 
 ### Phase 4.6 — Lifecycle & Stabilization（规划中）
 
-验证 Checkpoint/Restore 与外部 Load/Unload 组合、跨进程执行、内存释放、故障及性能。是否需要独立 Load/Unload API 视组合能力决定，不提前引入管理层。
+基于 Phase 4.4 已交付的 Checkpoint/Load/Unload，进一步验证外部组合、生命周期、跨进程执行、内存释放及性能。自动故障恢复/接管是否需要独立能力留待实际需求，不预设管理层。
 
 ## 7. Phase 5 — Execution Extensibility（规划中）
 
@@ -190,6 +192,6 @@ Runtime Event、执行时间和 trace、User Event 已验收。Recovery 基本�
 
 ## 8. 下一步
 
-Phase 4.2、Phase 4.3 及 Core Simplification 已验收结束。下一步在 `core-simplification` 分支讨论 Phase 4.4 State & Recovery，复核旧基线独立实验及新数据模型下的记录设计，明确正式需求后再实施。旧 `core` 分支及历史分支原样保留，未授权合并、删除或启动正式 Recovery 编码。
+Phase 4.2、Phase 4.3 及 Core Simplification 已验收结束。下一步在 `core-simplification` 按 [Phase 4.4](requirements/PHASE4.4.md) 实现已确认的 Checkpoint、Load/Unload 与 Serialization，完成验证后提交 Review。旧 `core` 和独立原型等历史分支保留；不合并或删除，不启动延期的历史恢复功能。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)

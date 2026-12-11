@@ -294,7 +294,7 @@
 
 ## DEC-026 — 统一 Operator Segment 粒度的 Invocation 逻辑提交
 
-**状态：基本语义已确认（2026-12-09），具体实现与记录策略待原型验证。**
+**状态：历史原型决策（2026-12-09）；2026-12-11 起生产 Phase 4.4 范围由 DEC-031 替代。统一 Commit Point、运行中记录及增量方案暂缓；最小可恢复逻辑状态和 Segment 级执行进度原则保留。**
 
 决策：Recovery、Checkpoint、Fork 使用同一组合法 Commit Point，最小业务执行粒度沿用 Pause/Suspension 的 Operator Segment；状态范围是整个 Invocation，而非当前完成的 Node。并行分支不需要全局停驻；未提交在途工作恢复为逻辑待执行工作，已提交事实不重复执行。只保存继续正确执行所需的状态及累计公开结果，能够无损重建的派生数据不保存。原子响应批次、真实结算及必要生命周期边界同样属于提交；普通同步 Hook/Prepare/Chunk 不强制各自产生提交。允许独立的必要结算提交，不改变已有执行顺序。
 
@@ -302,7 +302,7 @@
 
 后果：逻辑 Commit 与 Snapshot 频率、物理写入批次分离。Recovery 不依赖 Event 日志或全量历史，Core 不承担外部存储及跨 Invocation 管理；不承诺外部副作用 exactly-once。记录方式不预选，先用真实 Core 原型对照 Full Snapshot、State Operation、Hybrid；实验分支不直接合入 core，待报告、审查、负责人选择后再决定合并/移植范围。Timeout、Backoff、记录失败、版本及 Event 序号等细节仍待确认，不因原型假设而成为正式契约。
 
-依据：[DESIGN §12.4](DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。
+依据：[历史 DESIGN §12.4](https://github.com/lilislight/autoagent-next/blob/e258d21e9dcab59b0a739887627935ba439ac93c/packages/autoagent-core/docs/DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。
 
 ## DEC-027 — Native Data、语义只读与所有权转移
 
@@ -339,3 +339,27 @@
 原因：避免为了历史记录重新建立已删除的业务复制、冻结及序列化体系；时间点记录由真正需要它的外部消费者负责。
 
 依据：[最终修复审查 §2](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md)；澄清 DEC-023、025、027、028，不改变已确认的 Event 采集与同步交付协议。
+
+## DEC-031 — 显式稳定边界 Checkpoint 与 RuntimeState 驻存管理
+
+**状态：负责人已确认（2026-12-11），待实现与验收。替代 DEC-026 的本阶段生产范围，不修改旧实验契约。**
+
+决策：Phase 4.4 只实现外部主动的 checkpoint/unload/load。Checkpoint 仅在 created、paused、suspended 完整稳定边界生成，保存整个 Invocation 的最小可恢复逻辑状态并自动完成 JSON 编码。三种操作独立；Unload 释放全部 Core 运行状态，不等同销毁外部持有的 Invocation，不缓存 Checkpoint、不 Cancel；Load 恢复原身份、状态和进度，不自动 drive。终态不支持 Checkpoint，保留现有结果与自动清理。Workflow 兼容性仅采用开发者管理的 ID + Version，不引入 Revision、图指纹或迁移。保持 Event Sequence、Attempt/Segment 身份及计时语义，Backoff 跨卸载继续经过、Timeout 预算不消耗；不新增管理 Event。
+
+原因：近期实际需求是主动保存及释放长时间停驻的 Invocation，而非每次执行状态记录或自动容灾。现有 Pause/Suspension 已提供稳定结算边界；先复用，避免为未来历史 Fork 承担持续采集、镜像及序列化开销。
+
+后果：State Operation、StateCommitted、Commit Point/Sequence、Hybrid、运行中 Checkpoint、Replay/Fork 和自动故障恢复全部延后。旧 Recovery 原型作为独立历史证据保留，不合并或直接移植。存储、调用协调、重复加载和恢复策略由外部管理，不承诺 exactly-once。
+
+依据：[DESIGN §12.4](DESIGN.md#124-serializationcheckpoint-与-loadunloadphase-44-已确认设计)、[Phase 4.4](requirements/PHASE4.4.md)。
+
+## DEC-032 — Core 提供统一可扩展 JSON Codec
+
+**状态：负责人已确认（2026-12-11），待实现与验收；延续 DEC-029、030 的执行与持久化分离。**
+
+决策：Core 显式转换自身结构，提供零第三方依赖的统一 JSON Codec，内置常用可安全往返的 Python 类型；自定义对象通过显式 type_id 与 encode/decode 注册，不自动猜测对象类型、不动态导入。Checkpoint 创建时自动编码；Runtime Event、User Event 仍原生交付，由消费者按需调用同一 Codec。保留数据类型和缺失值语义，不能正确编解码时报错；默认不保证业务对象身份或共享引用、拒绝循环引用。JSON 格式版本不等同于 Workflow Revision。
+
+原因：外部不应理解 Core 私有数据结构或重复实现 Event/Checkpoint 编码；同时不能将业务类型系统、编码成本和持久化策略重新引入普通执行。
+
+后果：不增加 Runtime 类型限制，不要求所有 Event Sink 持久化，不修改现有同步交付与异常隔离。自定义类型的双向转换由开发者负责；不支持的普通业务值仍可执行。未来其他格式或增量记录按实际需求扩展。
+
+依据：[Phase 4.4](requirements/PHASE4.4.md)。
