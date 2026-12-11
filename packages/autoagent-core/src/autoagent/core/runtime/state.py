@@ -188,6 +188,8 @@ class RuntimeState:
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(key)
         is_exit = occurrence.node_id in self.exit_ids
         if is_exit:
             self.observation.outputs[occurrence.node_id] = output
@@ -207,6 +209,8 @@ class RuntimeState:
     def settle_failed_route(
         self, occurrence: Occurrence, delta: SchedulerDelta | None
     ) -> None:
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(occurrence.id)
         self._leave_scope(occurrence.scope)
         if delta is None:
             del self.occurrences[occurrence.id]
@@ -223,6 +227,8 @@ class RuntimeState:
     def cancel_ready(self) -> None:
         while self.ready:
             self.cancel(self.occurrences[self.ready.popleft()])
+        if (parked := self.parked_events) is not None:
+            parked.ready.clear()
         if self.events is not None and self.events.ready is not None:
             self.events.ready.clear()
 
@@ -246,6 +252,8 @@ class RuntimeState:
             heapify(self.retries)
             execution.delayed = 0
         execution.abandon()
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(key)
         if self.events is not None:
             self.events.nodes[key].progress = None
         if suspensions:
@@ -258,6 +266,7 @@ class RuntimeState:
         self.observation.suspensions.clear()
 
     def discard_execution(self) -> None:
+        self.parked_events = None
         self.cancel_ready()
         for key, execution in self.executions.items():
             self.cancel(self.occurrences[key])

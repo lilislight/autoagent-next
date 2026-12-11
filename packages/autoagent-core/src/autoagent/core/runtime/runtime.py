@@ -831,6 +831,8 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     node = ir.node(key[0])
     occurrence = state.occurrences[key]
     occurrence.status = "running"
+    if (parked := state.parked_events) is not None:
+        parked.consume_ready(key)
     events = state.events
     trace = None
     if events is not None:
@@ -924,6 +926,8 @@ async def _run_slot(
             else:
                 index, budget, continuation = unit.index, unit.budget, unit.continuation
                 unit.continuation = None
+                if (parked := state.parked_events) is not None:
+                    parked.consume_unit(key, index)
             segment_index = 1 if fresh else unit.segment
             handler_name = None if continuation is None else continuation[0]
             if call is not None:
@@ -1169,6 +1173,10 @@ def _settle_slot(
             _node_failed(ir, state, key, execution.failure)
     else:
         node = ir.node(key[0])
+        if (parked := state.parked_events) is not None and (
+            execution.outputs is None or execution.next_index == len(execution.outputs)
+        ):
+            parked.finish_admitting_fresh_units(key)
         if not execution.remaining and not execution.active:
             del state.executions[key]
             state.runnable.pop(key, None)

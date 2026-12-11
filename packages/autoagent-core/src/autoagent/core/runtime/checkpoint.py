@@ -38,7 +38,7 @@ class _NodeState:
     pending: tuple[Unit, ...]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _NodeTiming:
     elapsed_ns: int | None
     overhead_ns: int
@@ -46,13 +46,39 @@ class _NodeTiming:
     unit_queue: dict[int, tuple[int, int, int]]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class EventProgress:
     at_wall_ns: int
     elapsed_ns: int | None
     overhead_ns: int
     nodes: dict[OccurrenceKey, _NodeTiming]
     ready: dict[OccurrenceKey, int]
+
+    def consume_ready(self, key: OccurrenceKey) -> None:
+        self.ready = _discard_timing(self.ready, key)
+
+    def consume_unit(self, key: OccurrenceKey, index: int) -> None:
+        if (trace := self.nodes.get(key)) is not None:
+            trace.unit_queue = _discard_timing(trace.unit_queue, index)
+
+    def finish_admitting_fresh_units(self, key: OccurrenceKey) -> None:
+        if (trace := self.nodes.get(key)) is not None:
+            trace.units_queue_age_ns = None
+
+    def finish_node(self, key: OccurrenceKey) -> None:
+        self.nodes = _discard_timing(self.nodes, key)
+
+
+def _discard_timing[K, V](entries: dict[K, V], key: K) -> dict[K, V]:
+    if entries.pop(key, None) is not None:
+        size = len(entries)
+        if size == 0:
+            entries.clear()
+        elif size & (size - 1) == 0:
+            # Geometric compaction releases the old table without copying it on
+            # each removal when a small number of eligible records remain.
+            return dict(entries.items())
+    return entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,7 +305,7 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
             )
         else:
             _require(
-                type(item.inputs) is list
+                isinstance(item.inputs, list)
                 and type(item.outputs) is list
                 and len(item.inputs) == len(item.outputs)
                 and item.remaining <= len(item.inputs)
@@ -363,10 +389,10 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
             execution.remaining == unclaimed + len(occupied[key]),
             "incomplete Unit progress",
         )
-        _require(
-            (key in state.runnable) == bool(unclaimed or execution.pending),
-            "inconsistent runnable Unit progress",
-        )
+        # A running slot can claim staged work before the scheduler consumes
+        # the corresponding hint. The hint may still be present at Pause.
+        if unclaimed or execution.pending:
+            _require(key in state.runnable, "missing runnable Unit progress")
     _restore_schedule(state, ir, value)
 
     if value.status == "created":
@@ -556,10 +582,19 @@ def _capture_timing(
             for index, ready in (trace.progress or {}).items()
             if (key, index) in queued
         )
+        execution = state.executions[key]
+        units_queue_age_ns = None
+        if execution.outputs is not None and execution.next_index < len(
+            execution.outputs
+        ):
+            if trace.units_ready_ns is not None:
+                units_queue_age_ns = now - trace.units_ready_ns
+            elif saved is not None:
+                units_queue_age_ns = saved.units_queue_age_ns
         nodes[key] = _NodeTiming(
             None if trace.started_ns is None else now - trace.started_ns,
             trace.overhead_ns,
-            None if trace.units_ready_ns is None else now - trace.units_ready_ns,
+            units_queue_age_ns,
             unit_queue,
         )
     ready = {} if parked is None else parked.ready
@@ -664,8 +699,8 @@ def _restore_events(
         if saved is not None:
             trace.started_ns = _anchor(now, saved.elapsed_ns)
             trace.overhead_ns = saved.overhead_ns
-            trace.units_ready_ns = _anchor(now, saved.units_queue_age_ns)
             if events.standard:
+                trace.units_ready_ns = _anchor(now, saved.units_queue_age_ns)
                 trace.progress = {
                     index: now - age for index, (_, _, age) in saved.unit_queue.items()
                 } or None

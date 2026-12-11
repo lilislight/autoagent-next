@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from autoagent.core import (
+    AggregationContext,
     Codec,
     ConditionContext,
     ContextPatch,
@@ -174,6 +175,299 @@ async def test_parallel_map_preserves_none_slots_and_accepted_responses() -> Non
         inv.respond({ids[2]: 0, ids[5]: 0})
     assert (await inv.resume({ids[5]: 50})).outputs == {"exit": [None, 22, 55]}
     assert seen == [0, 2, 5]
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["direct", "input-mapping"])
+async def test_checkpoint_preserves_registered_map_input_subclass(mapped: bool) -> None:
+    class MapInput(list[int]):
+        pass
+
+    def prepare(ctx: InputMappingContext) -> MapInput:
+        return MapInput(ctx.invocation_input)
+
+    def aggregate(ctx: AggregationContext) -> tuple:
+        return ctx.inputs, ctx.outputs
+
+    codec = Codec()
+    codec.register(MapInput, type_id="test.map-input", encode=list, decode=MapInput)
+
+    async def run(reload: bool) -> tuple[tuple, list[int]]:
+        entries = []
+
+        def entry(value: int) -> int | Suspension:
+            entries.append(value)
+            return ask(value) if value else 0
+
+        workflow = Workflow(
+            "map-list-subclass",
+            (
+                Node(
+                    "exit",
+                    Operator("ask", entry, continuations={"answer": answer}),
+                    input_mapping=prepare if mapped else None,
+                    map=Map(2, aggregate=aggregate),
+                ),
+            ),
+            (),
+        )
+        inv = Invocation(workflow, input=[0, 7] if mapped else MapInput([0, 7]))
+        [sid] = (await inv.run()).state.suspensions
+        if reload:
+            saved = inv.checkpoint(codec=codec)
+            inv.unload()
+            inv.load(saved, codec=codec)
+        inputs = inv._state.executions["exit", ()].inputs
+        assert type(inputs) is MapInput and inputs == [0, 7]
+        result = await inv.resume({sid: 5})
+        return result.outputs["exit"], entries
+
+    assert (
+        await run(reload=True) == await run(reload=False) == (((0, 7), (0, 12)), [0, 7])
+    )
+
+
+async def test_checkpoint_retains_redundant_runnable_after_reentrant_response() -> None:
+    async def run(reload: bool) -> tuple:
+        visited = []
+        pause = None
+
+        def entry(value: int) -> Suspension:
+            visited.append(("entry", value))
+            return ask(value)
+
+        async def continuation(value: int, response: int) -> int | Suspension:
+            nonlocal pause
+            visited.append(("continuation", response))
+            if response == 1:
+                # Admit Pause before the drive can consume the runnable hint.
+                pause = asyncio.eager_task_factory(
+                    asyncio.get_running_loop(), inv.pause()
+                )
+                assert inv.result.state.status == "pausing"
+                return ask(value + response)
+            return value + response
+
+        class RespondFirst(Sink):
+            def append_runtime_event(self, event: RuntimeEvent) -> None:
+                super().append_runtime_event(event)
+                if (
+                    event.event_type == "OperatorCallSuspended"
+                    and event.payload["segment_index"] == 1
+                ):
+                    inv.respond({event.payload["suspension_id"]: 1})
+
+        workflow = Workflow(
+            "reentrant-runnable",
+            (
+                Node(
+                    "exit",
+                    Operator("ask", entry, continuations={"again": continuation}),
+                ),
+            ),
+            (),
+        )
+        sink = RespondFirst()
+        inv = Invocation(workflow, input=6, event_sink=sink)
+        paused = await asyncio.wait_for(inv.run(), 1)
+        assert paused.state.status == "paused"
+        assert (await pause).state.status == "paused"
+        [sid] = paused.state.suspensions
+        assert paused.state.suspensions[sid].request == 7
+        key = ("exit", ())
+        assert list(inv._state.runnable) == [key]
+        assert not inv._state.executions[key].pending
+        if reload:
+            saved = inv.checkpoint()
+            inv.unload()
+            inv.load(saved, event_sink=sink)
+            assert list(inv.result.state.suspensions) == [sid]
+            assert list(inv._state.runnable) == [key]
+        result = await inv.resume({sid: 5})
+        segments = [
+            event.payload["segment_index"]
+            for event in sink.runtime
+            if event.event_type == "OperatorCallStarted"
+        ]
+        return result.outputs, visited, segments
+
+    assert (
+        await run(reload=True)
+        == await run(reload=False)
+        == (
+            {"exit": 12},
+            [("entry", 6), ("continuation", 1), ("continuation", 5)],
+            [1, 2, 3],
+        )
+    )
+
+
+async def test_checkpoint_rejects_missing_runnable_for_pending_response() -> None:
+    inv = Invocation(waiting_workflow(), input=3)
+    [sid] = (await inv.run()).state.suspensions
+    inv.respond({sid: 2})
+    checkpoint = checkpoint_module.read(inv.checkpoint(), None)
+    malformed = Codec()._dumps(
+        "checkpoint", replace(checkpoint, runnable=()), checkpoint_module._RECORDS
+    )
+    inv.unload()
+    with pytest.raises(SerializationError, match="runnable"):
+        inv.load(malformed)
+
+
+@pytest.mark.parametrize("level", [None, "basic"], ids=["off", "basic"])
+async def test_downgrade_releases_consumed_timing_before_next_checkpoint(
+    level: RuntimeEventLevel | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 60_000_000_000
+    monkeypatch.setattr(checkpoint_module, "time_ns", lambda: now)
+    count = 160
+    pause = None
+
+    async def finish(value: int, response: int) -> int:
+        nonlocal pause
+        if value == count - 2:
+            pause = asyncio.eager_task_factory(asyncio.get_running_loop(), inv.pause())
+        return value + response
+
+    def ask_peer() -> Suspension:
+        return RuntimeAPI.current().suspend(request="peer", output=20)
+
+    def message(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("response", ctx.value)
+
+    workflow = Workflow(
+        "release-parked-timing",
+        (
+            Node("start", Operator("identity", identity)),
+            Node(
+                "map",
+                Operator("ask", ask, continuations={"finish": finish}),
+                map=Map(1),
+                user_events=UserEvents(responded=message, call_output=message),
+            ),
+            Node("peer", Operator("ask", ask_peer, continuations={"finish": answer})),
+        ),
+        (Edge("map", "start", "map"), Edge("peer", "start", "peer")),
+    )
+    full = Sink(user=True)
+    inv = Invocation(workflow, input=list(range(count + 1)), event_sink=full)
+    pending = (await inv.run()).state.suspensions
+    ids = {info.request: sid for sid, info in pending.items()}
+    inv.respond({ids["peer"]: 2, **{ids[index]: 5 for index in range(count)}})
+    data = inv.checkpoint()
+    inv.unload()
+    downgraded = None if level is None else Sink(level)
+    inv.load(data, event_sink=downgraded)
+    state = inv._state
+    key = ("map", ())
+    assert len(state.parked_events.nodes[key].unit_queue) == count
+    assert set(state.parked_events.nodes) == {key, ("peer", ())}
+    parked = await asyncio.wait_for(inv.run(), 1)
+    assert (await pause).state.status == parked.state.status == "paused"
+    assert parked.outputs == {"peer": 22}
+    assert set(parked.state.suspensions) == {ids[count]}
+    remaining_timing = {
+        node: set(timing.unit_queue)
+        for node, timing in state.parked_events.nodes.items()
+    }
+    assert remaining_timing == {key: {count - 1}}
+
+    # The remaining suspended Unit becomes eligible while detailed timing is off.
+    inv.respond({ids[count]: 5})
+    saved = inv.checkpoint()
+    inv.unload()
+    now += 3_000_000_000
+    restored = Sink(user=True)
+    inv.load(saved, event_sink=restored)
+    result = await inv.run()
+    assert result.outputs == {"map": list(range(5, count + 6)), "peer": 22}
+    started = [
+        event for event in restored.runtime if event.event_type == "OperatorCallStarted"
+    ]
+    assert [event.payload["unit_index"] for event in started] == [count - 1, count]
+    assert all(event.payload["segment_index"] == 2 for event in started)
+    assert started[0].timing.queue_ns >= 3_000_000_000
+    assert started[1].timing is None
+    assert [event.event_type for event in restored.runtime] == [
+        "InvocationResumed",
+        "OperatorCallStarted",
+        "OperatorCallCompleted",
+        "OperatorCallStarted",
+        "OperatorCallCompleted",
+        "NodeCompleted",
+        "InvocationCompleted",
+    ]
+    last_runtime = full.runtime[-1] if downgraded is None else downgraded.runtime[-1]
+    assert restored.runtime[0].sequence == last_runtime.sequence + 1
+    assert restored.user[0].sequence == full.user[-1].sequence + 1
+
+
+async def test_downgrade_releases_ready_timing_when_node_starts() -> None:
+    pause = None
+
+    async def start(value: int) -> int:
+        nonlocal pause
+        pause = asyncio.eager_task_factory(asyncio.get_running_loop(), inv.pause())
+        return value
+
+    workflow = Workflow(
+        "release-ready-timing",
+        (
+            Node("start", Operator("start", start)),
+            Node("exit", Operator("ask", ask, continuations={"finish": answer})),
+        ),
+        (Edge("next", "start", "exit"),),
+    )
+    inv = Invocation(workflow, input=6, event_sink=Sink())
+    assert (await asyncio.wait_for(inv.run(), 1)).state.status == "paused"
+    await pause
+    saved = inv.checkpoint()
+    inv.unload()
+    inv.load(saved)
+    assert set(inv._state.parked_events.ready) == {("exit", ())}
+    assert (await inv.run()).state.status == "suspended"
+    assert inv._state.parked_events.ready == {}
+
+
+async def test_basic_interval_preserves_queue_clock_for_unclaimed_map_unit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 60_000_000_000
+    monkeypatch.setattr(checkpoint_module, "time_ns", lambda: now)
+    pause = None
+
+    async def wait(value: int) -> Suspension:
+        nonlocal pause
+        if value < 2:
+            pause = asyncio.eager_task_factory(asyncio.get_running_loop(), inv.pause())
+        return ask(value)
+
+    workflow = Workflow(
+        "fresh-map-queue",
+        (
+            Node(
+                "exit",
+                Operator("wait", wait, continuations={"finish": answer}),
+                map=Map(1),
+            ),
+        ),
+        (),
+    )
+    inv = Invocation(workflow, input=[0, 1, 2], event_sink=Sink())
+    for sink in (Sink("basic"), Sink("full")):
+        assert (await asyncio.wait_for(inv.run(), 1)).state.status == "paused"
+        await pause
+        saved = inv.checkpoint()
+        inv.unload()
+        now += 2_000_000_000
+        inv.load(saved, event_sink=sink)
+    assert (await inv.run()).state.status == "suspended"
+    [started] = [
+        event for event in sink.runtime if event.event_type == "OperatorCallStarted"
+    ]
+    assert started.payload["unit_index"] == 2
+    assert started.timing.queue_ns >= 4_000_000_000
 
 
 async def test_checkpoint_rebuilds_join_consumers_and_live_context() -> None:
