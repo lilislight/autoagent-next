@@ -446,7 +446,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-038 — Core 原生数据边界与独立 Event Handler
 
-状态：负责人确认（2026-12-13），待实现及验收。
+状态：2026-12-13 负责人确认设计并最终验收，源码基线 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`。详见 [最终验收](reviews/CORE-EXTERNAL-INTERFACE-ACCEPTANCE.md)。
 
 决策：Core 完全移除 Codec 及所有 JSON 编解码 API，不新增 to_record/from_record、Codec Protocol 或回调。Checkpoint 直接返回公开原生结构化数据，Core 负责自身私有结构转换、结构校验及恢复；Event 在构造时完成必要的私有结构转换，直接交付公开原生对象。业务值不编码、不深拷贝、不验证可序列化性。外部负责序列化、反序列化、持久化及延迟消费隔离。Checkpoint 保留独立结构版本与稳定边界，不增加运行中恢复机制。
 

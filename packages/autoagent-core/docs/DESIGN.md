@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前正式 Core 开发基线为 `core-simplification` 分支的验收提交 `d4d6da8d9347cac83779e0827a66c98ec0ed2638`（生产源码树 `5bf9bb9b298e30db39e9fcfa7d454edab0098d16`）；旧 `core` 分支保留为历史参考，不合并、不删除。Recovery 旧基线原型保持独立；Phase 4.4 已验收，范围收敛为稳定边界 Checkpoint、Load/Unload 及统一 JSON Serialization，不采用原型的运行中记录方案。本文描述已确认契约，实施进度见 ROADMAP。2026-12-13 负责人确认 DEC-038：原 Phase 4.4 JSON Codec 与 Phase 4.3.1 EventSink 接口由本轮维护设计替代，尚待实现与验收；基线为 main `e85a0dce`。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification 均已验收。当前正式 Core 源码验收提交为 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`（生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`，2026-12-13 负责人确认）。DEC-038 替代历史 Phase 4.4 JSON Codec 与 Phase 4.3.1 EventSink 接口，原生 Checkpoint 与独立 Event Handler 为当前契约。负责人授权合入 main、退役 core-simplification 与 core-external-interface 分支，并从合并后的 main 创建 core-dev 作为后续开发分支；旧 core 与 Recovery 原型仍保留为历史参考。本文描述已确认契约，实施进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
