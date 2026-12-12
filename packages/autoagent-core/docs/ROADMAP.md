@@ -210,4 +210,4 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 
 ### User Event Simplification（定向维护）
 
-**状态：负责人已确认设计，待实现与验收。** 基于 `3d3dcffc88be571a520f7c4ceed18a9bc721c50d`，面向 Host 与业务 UI 简化 UserEventSpec / UserEvent，保留 Mapper Context、触发及执行语义。范围与验收标准见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)，设计见 DESIGN §12.3、DEC-037。不新设 Phase；不修改既有验收记录，待本次独立审查及负责人确认后再合并 main。Host 与 Agent 通过 main 同步已验收 Core 变更。
+**状态：已验收，源码基线 `518fed6`，生产源码树 `74e915a661b8d49068db6dc1bf6935be16dd42e0`。** 基于 `3d3dcffc88be571a520f7c4ceed18a9bc721c50d`，面向 Host 与业务 UI 简化 UserEventSpec / UserEvent，保留 Mapper Context、触发及执行语义。范围与验收标准见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)，设计见 DESIGN §12.3、DEC-037。不新设 Phase；保留既有验收记录。实现方报告 Core/workspace 各 819 tests 通过，隔离无 Pydantic 814 passed/5 skipped，含 Pydantic 819 passed；Review 未独立运行测试。两轮 Map/User 耗时降低 15.20%、13.85%，Stream Chunk/User 降低 14.75%、13.73%。详见 [实现报告](reports/REPORT-USER-EVENT-SIMPLIFICATION.md) 和 [验收审查](reviews/USER-EVENT-SIMPLIFICATION-ACCEPTANCE.md)。负责人授权合并 main，Host 与 Agent 仅通过 main 同步已验收 Core 变更。

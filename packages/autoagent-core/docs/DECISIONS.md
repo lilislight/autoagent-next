@@ -422,7 +422,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-037 — User Event 仅表达开发者自定义业务事件
 
-**状态：负责人已确认设计，待实现与验收。**
+**状态：已验收（负责人授权审查、验收及合并），源码基线 `518fed6`。**
 
 决策：UserEventSpec 改为 type/data，最终 UserEvent 仅 invocation_id、sequence、timestamp、type、data。不自动附加执行来源字段，不新增 source/details 容器。保留完整 UserEventContext、六种 Mapper 触发、同步 EventSink、独立 Sequence、异常隔离及现有恢复语义。开发者按需将来源信息放入 data；RuntimeEvent 不变。统一 Core Codec 按需编码新事件。
 
