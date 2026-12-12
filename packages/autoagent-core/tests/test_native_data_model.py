@@ -18,7 +18,6 @@ from autoagent.core import (
     Edge,
     InputMappingContext,
     Invocation,
-    LoggingEventSink,
     Map,
     Node,
     Operator,
@@ -35,7 +34,10 @@ from autoagent.core import (
     UserEvents,
     UserEventSpec,
     Workflow,
+    log_runtime_event,
 )
+
+from .event_helpers import handlers
 
 
 class CollectorSink:
@@ -46,16 +48,16 @@ class CollectorSink:
         runtime_enabled: bool = True,
         user_enabled: bool = True,
     ) -> None:
-        self.runtime_event_enabled = runtime_enabled
-        self.user_event_enabled = user_enabled
+        self.collect_runtime = runtime_enabled
+        self.collect_user = user_enabled
         self.runtime_level = runtime_level
         self.runtime_events: list[RuntimeEvent] = []
         self.user_events: list[UserEvent] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.runtime_events.append(event)
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         self.user_events.append(event)
 
 
@@ -140,7 +142,7 @@ async def test_pydantic_default_factory_shared_model_is_never_rebuilt_or_mutated
         (Edge("ab", "a", "b", condition=cond_ab),),
     )
 
-    result = await Invocation(wf, input=req, event_sink=sink).run()
+    result = await Invocation(wf, input=req, **handlers(sink)).run()
     assert result.state.status == "completed", result.errors
 
     # Exact identity preserved everywhere — zero reconstruction, zero mutation.
@@ -193,7 +195,7 @@ async def test_parallel_branches_and_map_share_large_object_without_slot_polluti
         ),
         (Edge("e1", "src", "left"), Edge("e2", "src", "right")),
     )
-    res = await Invocation(wf, input=shared_items, event_sink=sink).run()
+    res = await Invocation(wf, input=shared_items, **handlers(sink)).run()
     assert res.state.status == "completed", res.errors
     assert res.outputs == {"left": list(range(50)), "right": 50}
     # Caller's list and published Full Event lists are untouched by Map slot clearing.
@@ -361,12 +363,13 @@ async def test_consumer_driven_release_and_logging_sink_with_custom_objects(
     res = await task
     assert res.outputs == {"c": "ephemeral"}
 
-    # 2. LoggingEventSink formats arbitrary custom objects directly under Full level.
+    # 2. log_runtime_event formats arbitrary custom objects directly under Full level.
     entered_third.clear()
     with caplog.at_level("INFO", logger="autoagent.core.events.runtime"):
         logged_res = await Invocation(
             wf,
-            event_sink=LoggingEventSink(runtime_level="full"),
+            runtime_event_handler=log_runtime_event,
+            runtime_event_level="full",
         ).run()
     assert logged_res.outputs == {"c": "ephemeral"}
     assert "LargePayload(tag='ephemeral')" in caplog.text

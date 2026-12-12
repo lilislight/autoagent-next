@@ -15,22 +15,24 @@ from autoagent.core import (
     Workflow,
 )
 
+from .event_helpers import handlers
+
 
 class RuntimeSink:
-    runtime_event_enabled = True
+    collect_runtime = True
     runtime_level = "standard"
-    user_event_enabled = False
+    collect_user = False
 
     def __init__(self, responded=None):
         self.events = []
         self.responded = responded
 
-    def append_runtime_event(self, event):
+    def record_runtime(self, event):
         self.events.append(event)
         if event.event_type == "SuspensionResponded" and self.responded is not None:
             self.responded()
 
-    def append_user_event(self, event):
+    def record_user(self, event):
         self.events.append(event)
 
 
@@ -72,12 +74,12 @@ async def test_resume_owns_drive_before_response_notification(
         tasks.append(asyncio.create_task(getattr(invocation, control)()))
 
     sink = RuntimeSink(on_response if source == "sink" else None)
-    sink.user_event_enabled = source == "mapper"
+    sink.collect_user = source == "mapper"
     options = (
         {"user_events": UserEvents(responded=on_response)} if source == "mapper" else {}
     )
     invocation = Invocation(
-        _workflow(_park, finish, **options), input=7, event_sink=sink
+        _workflow(_park, finish, **options), input=7, **handlers(sink)
     )
     async with asyncio.timeout(2):
         boundary = await invocation.run()
@@ -126,7 +128,7 @@ async def test_invalid_resume_does_not_reserve_drive_or_consume_responses(start_
     def finish(value, response):
         return value + response
 
-    invocation = Invocation(_workflow(_park, finish), input=7, event_sink=sink)
+    invocation = Invocation(_workflow(_park, finish), input=7, **handlers(sink))
     original = await invocation.run()
     if start_paused:
         original = await invocation.pause()
@@ -187,7 +189,7 @@ async def test_caught_operator_self_cancellation_preserves_business_failure(
 
     sink = RuntimeSink()
     options = {"retry": RetryPolicy(2, retry_on=(ValueError,))} if retry else {}
-    invocation = Invocation(_workflow(operator, **options), input=3, event_sink=sink)
+    invocation = Invocation(_workflow(operator, **options), input=3, **handlers(sink))
     result = await asyncio.wait_for(invocation.run(), 2)
     assert attempts == [0 if clear_count else 1]
     kinds = [event.event_type for event in sink.events]

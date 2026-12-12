@@ -38,6 +38,8 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 
+from .event_helpers import handlers
+
 
 def identity(value: int) -> int:
     return value
@@ -60,18 +62,18 @@ STEP = Operator("add-one", add_one)
 
 
 class Sink:
-    user_event_enabled = True
+    collect_user = True
 
     def __init__(self, level: RuntimeEventLevel | None = "full") -> None:
         self.runtime_level = level
-        self.runtime_event_enabled = level is not None
+        self.collect_runtime = level is not None
         self.runtime: list[RuntimeEvent] = []
         self.user: list[UserEvent] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.runtime.append(event)
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         self.user.append(event)
 
 
@@ -474,7 +476,7 @@ async def test_nested_hook_keys_context_patch_and_native_value() -> None:
     ir = WorkflowCompiler().compile(workflow)
     assert ir.edge("box/inside/local/link").condition is check
     sink = Sink()
-    result = await Invocation(ir, input=value, event_sink=sink).run()
+    result = await Invocation(ir, input=value, **handlers(sink)).run()
     assert result.outputs["end"] is value
     assert seen == [
         "enter",
@@ -565,15 +567,9 @@ async def test_nested_and_cross_boundary_loops_match_manual_graph(
     for ir in (composed_ir, manual_ir):
         sink = Sink(level)
         result = await Invocation(
-            ir, input=0, invocation_id="same", event_sink=sink
+            ir, input=0, invocation_id="same", **handlers(sink)
         ).run()
         assert result.outputs == {"exit": 4} and result.errors == ()
-        assert [
-            UserEvent.from_json(event.to_json()) for event in sink.user
-        ] == sink.user
-        assert [
-            RuntimeEvent.from_json(event.to_json()) for event in sink.runtime
-        ] == sink.runtime
         assert {event.data["node_id"] for event in sink.user} == {"group/work"}
         results.append(
             (
@@ -618,7 +614,7 @@ async def test_join_with_zero_argument_control_edge_and_parent_failure_policy() 
     ir = WorkflowCompiler().compile(workflow)
     assert ir.control_edges == {"box/control"}
     sink = Sink()
-    result = await Invocation(ir, input=5, event_sink=sink).run()
+    result = await Invocation(ir, input=5, **handlers(sink)).run()
     assert result.state.status == "failed" and result.outputs == {"box/join": 95}
     [error] = result.errors
     assert (error.node_id, error.edge_id, error.message) == (
@@ -627,7 +623,7 @@ async def test_join_with_zero_argument_control_edge_and_parent_failure_policy() 
         "child edge failed",
     )
     [event] = [event for event in sink.runtime if event.event_type == "EdgeFailed"]
-    assert RuntimeEvent.from_json(event.to_json()).payload["error"] == error
+    assert event.payload["error"] is error
 
 
 async def test_map_stream_retry_and_timeout_match_manual_nodes() -> None:
@@ -666,7 +662,7 @@ async def test_map_stream_retry_and_timeout_match_manual_nodes() -> None:
     ):
         attempts.clear()
         sink = Sink()
-        result = await Invocation(workflow, input=[1, 2, 3], event_sink=sink).run()
+        result = await Invocation(workflow, input=[1, 2, 3], **handlers(sink)).run()
         assert result.outputs == {"box/work": [3, 6, 9]} and not result.errors
         assert attempts == {1: 1, 2: 2, 3: 1}
         outcomes.append(
@@ -760,7 +756,7 @@ async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
     )
     workflow = embedded(Workflow("middle", (SubWorkflow("inner", child),), ()))
     sink = Sink()
-    inv = Invocation(workflow, entry="box/inner/work", input=8, event_sink=sink)
+    inv = Invocation(workflow, entry="box/inner/work", input=8, **handlers(sink))
     [first_id] = (await inv.run()).state.suspensions
     boundary = await inv.resume({first_id: 1})
     assert boundary.state.status == (await pausing).state.status == "paused"
@@ -769,7 +765,7 @@ async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
     inv.unload()
     restored_sink = Sink()
     inv.load(
-        saved, workflow=WorkflowCompiler().compile(workflow), event_sink=restored_sink
+        saved, workflow=WorkflowCompiler().compile(workflow), **handlers(restored_sink)
     )
     assert set(inv.result.state.suspensions) == {second_id}
     assert (await inv.resume({second_id: 5})).outputs == {"box/inner/work": 14}
@@ -791,6 +787,7 @@ async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
 def test_subworkflow_checkpoint_in_two_real_processes(tmp_path: Path) -> None:
     script = """
 import asyncio
+import pickle
 import sys
 from pathlib import Path
 from autoagent.core import Invocation, Node, Operator, RuntimeAPI, SubWorkflow, Workflow
@@ -811,16 +808,16 @@ async def main():
         inv = Invocation(workflow, invocation_id="portable", input=40)
         [sid] = (await inv.run()).state.suspensions
         inv.respond({sid: 2})
-        path.write_text(inv.checkpoint(), encoding="utf-8")
+        path.write_bytes(pickle.dumps(inv.checkpoint()))
         inv.unload()
     else:
-        inv = Invocation.from_checkpoint(workflow, path.read_text(encoding="utf-8"))
+        inv = Invocation.from_checkpoint(workflow, pickle.loads(path.read_bytes()))
         assert inv.id == "portable"
         assert (await inv.run()).outputs == {"placement/leaf": 42}
 
 asyncio.run(main())
 """
-    path = tmp_path / "portable.json"
+    path = tmp_path / "portable.pickle"
     for mode in ("save", "restore"):
         subprocess.run(
             [sys.executable, "-c", script, mode, str(path)],

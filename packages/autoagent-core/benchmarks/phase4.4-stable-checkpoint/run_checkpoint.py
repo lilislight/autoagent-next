@@ -1,4 +1,4 @@
-"""Measure stable Map checkpoint creation, load and runtime memory release."""
+"""Measure native Map checkpoint creation, load and runtime memory release."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ async def sample(size: int, payload_bytes: int, *, memory: bool) -> dict[str, in
     del result
     started = perf_counter_ns()
     data = inv.checkpoint()
-    encoded = perf_counter_ns()
+    captured = perf_counter_ns()
     if memory:
         parked, peak = tracemalloc.get_traced_memory()
     inv.unload()
@@ -78,10 +78,9 @@ async def sample(size: int, payload_bytes: int, *, memory: bool) -> dict[str, in
     final = await inv.resume(dict.fromkeys(inv.result.state.suspensions, 1))
     assert final.outputs == {"exit": list(range(1, size + 1))}
     measured = {
-        "checkpoint_ns": encoded - started,
-        "unload_ns": unloaded - encoded,
+        "checkpoint_ns": captured - started,
+        "unload_ns": unloaded - captured,
         "load_ns": loaded - loading,
-        "json_bytes": len(data.encode("utf-8")),
     }
     if memory:
         return {
@@ -112,6 +111,7 @@ async def run(args: argparse.Namespace) -> None:
         }
     result = {
         "source_tree": args.source_tree,
+        "checkpoint_kind": "native",
         "python": platform.python_version(),
         "platform": platform.platform(),
         "warmups": 1,

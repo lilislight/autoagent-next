@@ -9,12 +9,12 @@ from typing import Any
 
 from ._event_recording import exception_message
 from .errors import ContractError
-from .events import EventSink
 from .executor.hooks import call_hook
 from .scheduler.models import OccurrenceKey
 from .user_events import (
     UserEvent,
     UserEventContext,
+    UserEventHandler,
     UserEventMapper,
     UserEventPhase,
     UserEventSpec,
@@ -32,11 +32,11 @@ class UserEventCall:
 
 
 class UserEventRecorder:
-    __slots__ = ("invocation_id", "sequence", "sink")
+    __slots__ = ("handler", "invocation_id", "sequence")
 
-    def __init__(self, invocation_id: str, sink: EventSink) -> None:
+    def __init__(self, invocation_id: str, handler: UserEventHandler) -> None:
         self.invocation_id = invocation_id
-        self.sink = sink
+        self.handler = handler
         self.sequence = 0
 
     def map(
@@ -102,9 +102,9 @@ class UserEventRecorder:
             data,
         )
         try:
-            call_hook(self.sink.append_user_event, event)
-        except Exception as exc:  # noqa: BLE001 - The sink owns delivery failures.
-            self._report(context, "sink", exc)
+            call_hook(self.handler, event)
+        except Exception as exc:  # noqa: BLE001 - The handler owns delivery failures.
+            self._report(context, "handler", exc)
 
     def _report(self, context: UserEventContext, stage: str, error: Exception) -> None:
         try:

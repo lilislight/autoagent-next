@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from heapq import heapify
 from time import monotonic, monotonic_ns, time_ns
 from typing import Any
 
-from .._event_recording import EventRecorder, NodeTrace, seconds_ns
+from .._event_recording import (
+    EventRecorder,
+    NodeTrace,
+    activation_fields,
+    boundary_fields,
+    resolution_fields,
+    seconds_ns,
+)
 from .._user_event_recording import UserEventRecorder
-from ..codec import _DEFAULT_CODEC, Codec
 from ..compiler import WorkflowIR
-from ..errors import SerializationError
-from ..events import EventSink, _sink_configuration
+from ..contract import UNSET
+from ..errors import CheckpointError
+from ..events import (
+    RuntimeEventHandler,
+    RuntimeEventLevel,
+    _check_event_handler,
+    _runtime_level,
+)
 from ..scheduler.models import (
     Activation,
     EdgeResolution,
@@ -23,19 +35,11 @@ from ..scheduler.models import (
     LoopIteration,
     OccurrenceKey,
 )
-from .result import ErrorInfo, InvocationStatus, SuspensionID, SuspensionInfo
+from ..user_events import UserEventHandler
+from .result import ErrorInfo, SuspensionInfo
 from .state import NodeExecution, Occurrence, RuntimeState, Unit, WaitingSegment
 
 _NS_PER_SECOND = 1_000_000_000
-
-
-@dataclass(frozen=True, slots=True)
-class _NodeState:
-    inputs: Any
-    remaining: int
-    outputs: list[Any] | None
-    next_index: int
-    pending: tuple[Unit, ...]
 
 
 @dataclass(slots=True)
@@ -81,258 +85,418 @@ def _discard_timing[K, V](entries: dict[K, V], key: K) -> dict[K, V]:
     return entries
 
 
-@dataclass(frozen=True, slots=True)
-class Checkpoint:
-    invocation_id: str
-    workflow_id: str
-    workflow_version: str
-    entry: str
-    status: InvocationStatus
-    at_wall_ns: int
-    input_value: Any
-    context: dict[str, Any]
-    occurrences: tuple[Occurrence, ...]
-    ready: tuple[OccurrenceKey, ...]
-    executions: dict[OccurrenceKey, _NodeState]
-    runnable: tuple[OccurrenceKey, ...]
-    waiting: dict[SuspensionID, tuple[WaitingSegment, Any]]
-    retries: tuple[tuple[int, int, OccurrenceKey, Unit], ...]
-    completed_root_nodes: set[str]
-    failed_loop_roots: set[str]
-    resolutions: tuple[EdgeResolution, ...]
-    dag_failed_inputs: dict[str, int]
-    loop_failed_entries: dict[OccurrenceKey, frozenset[str]]
-    boundaries: tuple[LoopBoundaryResolution, ...]
-    activated_scopes: set[ExecutionScope]
-    failed_scopes: set[ExecutionScope]
-    failed_scope_choices: dict[ExecutionScope, FailedScopeChoices] | None
-    outputs: dict[OccurrenceKey, Any]
-    exit_outputs: dict[str, Any]
-    errors: list[ErrorInfo]
-    sequences: tuple[int, int]
-    event_progress: EventProgress | None
-
-
-_RECORDS = (
-    Checkpoint,
-    _NodeState,
-    Occurrence,
-    Unit,
-    WaitingSegment,
-    LoopIteration,
-    Activation,
-    EdgeResolution,
-    LoopBoundaryResolution,
-    FailedScopeChoices,
-    ErrorInfo,
-    EventProgress,
-    _NodeTiming,
-)
-
-
 def capture(
     state: RuntimeState,
     ir: WorkflowIR,
     invocation_id: str,
     loop_time: float,
-    codec: Codec | None,
-) -> str:
+) -> dict[str, Any]:
     wall = time_ns()
     events = state.events
     user_events = state.user_events
     observation = state.observation
-    value = Checkpoint(
-        invocation_id,
-        ir.workflow_id,
-        ir.version,
-        state.entry,
-        observation.status,
-        wall,
-        state.input,
-        dict(state.context),
-        tuple(state.occurrences.values()),
-        tuple(state.ready),
-        {
-            key: _NodeState(
-                item.inputs,
-                item.remaining,
-                item.outputs,
-                item.next_index,
-                tuple(item.pending or ()),
-            )
+    retrying: defaultdict[OccurrenceKey, set[int]] = defaultdict(set)
+    for _, _, key, unit in state.retries:
+        retrying[key].add(unit.index)
+    value = {
+        "version": 1,
+        "invocation_id": invocation_id,
+        "workflow_id": ir.workflow_id,
+        "workflow_version": ir.version,
+        "entry": state.entry,
+        "status": observation.status,
+        "at_wall_ns": wall,
+        "context": dict(state.context),
+        "occurrences": {
+            key: {
+                "status": item.status,
+                "activations": tuple(
+                    activation_fields(edge) for edge in item.activations
+                ),
+            }
+            for key, item in state.occurrences.items()
+        },
+        "ready": tuple(state.ready),
+        "executions": {
+            key: _capture_node(state, key, item, ir, retrying.get(key, ()))
             for key, item in state.executions.items()
         },
-        tuple(state.runnable),
-        {
-            key: (waiting, observation.suspensions[key].request)
+        "runnable": tuple(state.runnable),
+        "waiting": {
+            key: {
+                "occurrence": waiting.occurrence,
+                "unit": _capture_unit(waiting.unit),
+                "continuation": waiting.continuation,
+                "output": waiting.output,
+                "handler_name": waiting.handler_name,
+                "request": observation.suspensions[key].request,
+            }
             for key, waiting in state.suspensions.items()
         },
-        tuple(
-            (seconds_ns(deadline - loop_time), order, key, unit)
+        "retries": tuple(
+            (seconds_ns(deadline - loop_time), order, key, _capture_unit(unit))
             for deadline, order, key, unit in sorted(state.retries)
         ),
-        state.completed_root_nodes,
-        state.failed_loop_roots,
-        tuple(state.resolutions.values()),
-        state.dag_failed_inputs,
-        state.loop_failed_entries,
-        tuple(state.boundaries.values()),
-        state.activated_scopes,
-        state.failed_scopes,
-        state.failed_scope_choices,
-        state.outputs,
-        observation.outputs,
-        observation.errors,
-        (
+        "completed_root_nodes": state.completed_root_nodes,
+        "failed_loop_roots": state.failed_loop_roots,
+        "resolutions": tuple(
+            resolution_fields(item) for item in state.resolutions.values()
+        ),
+        "dag_failed_inputs": state.dag_failed_inputs,
+        "loop_failed_entries": state.loop_failed_entries,
+        "boundaries": tuple(
+            boundary_fields(item) for item in state.boundaries.values()
+        ),
+        "activated_scopes": state.activated_scopes,
+        "failed_scopes": state.failed_scopes,
+        "failed_scope_choices": None
+        if state.failed_scope_choices is None
+        else {
+            scope: {
+                "edge_ids": choice.edge_ids,
+                "condition_failed": choice.condition_failed,
+            }
+            for scope, choice in state.failed_scope_choices.items()
+        },
+        "outputs": state.outputs,
+        "exit_outputs": observation.outputs,
+        "errors": observation.errors,
+        "sequences": (
             state.event_sequences[0] if events is None else events.sequence,
             state.event_sequences[1] if user_events is None else user_events.sequence,
         ),
-        _capture_timing(state, loop_time, wall),
-    )
-    return (codec or _DEFAULT_CODEC)._dumps("checkpoint", value, _RECORDS)
-
-
-def read(data: str, codec: Codec | None) -> Checkpoint:
-    value = (codec or _DEFAULT_CODEC)._loads("checkpoint", data, _RECORDS)
-    _require(type(value) is Checkpoint, "invalid record")
-    for identity in (
-        value.invocation_id,
-        value.workflow_id,
-        value.workflow_version,
-        value.entry,
-    ):
-        _require(type(identity) is str and bool(identity.strip()), "invalid identity")
-    _require(value.status in ("created", "paused", "suspended"), "invalid lifecycle")
-    _require(type(value.at_wall_ns) is int, "invalid wall clock")
-    _require(
-        type(value.sequences) is tuple
-        and len(value.sequences) == 2
-        and all(type(seq) is int and seq >= 0 for seq in value.sequences),
-        "invalid Event sequences",
-    )
+        "event_progress": _timing_fields(_capture_timing(state, loop_time, wall)),
+    }
+    if state.input is not UNSET:
+        value["input"] = state.input
     return value
 
 
-def restore(value: Checkpoint, ir: WorkflowIR, sink: EventSink | None) -> RuntimeState:
+def _capture_unit(unit: Unit) -> dict[str, Any]:
+    return {
+        "index": unit.index,
+        "attempt": unit.attempt,
+        "continuation": unit.continuation,
+        "budget": unit.budget,
+        "segment": unit.segment,
+    }
+
+
+def _capture_node(
+    state: RuntimeState,
+    key: OccurrenceKey,
+    item: NodeExecution,
+    ir: WorkflowIR,
+    retrying: set[int] | tuple[()],
+) -> dict[str, Any]:
+    value = {
+        "remaining": item.remaining,
+        "next_index": item.next_index,
+        "pending": tuple(_capture_unit(unit) for unit in item.pending or ()),
+    }
+    if item.outputs is not None:
+        value["size"] = len(item.outputs)
+        unfinished = set(retrying)
+        unfinished.update(unit.index for unit in item.pending or ())
+        unfinished.update(
+            state.suspensions[sid].unit.index for sid in item.suspensions or ()
+        )
+        value["output_slots"] = {
+            index: item.outputs[index]
+            for index in range(item.next_index)
+            if index not in unfinished
+        }
+    if item.outputs is not None and ir.node(key[0]).definition.map.aggregate is None:
+        # Without aggregation this is an internal list which can have released slots.
+        value["input_slots"] = {
+            index: value
+            for index, value in enumerate(item.inputs)
+            if value is not UNSET
+        }
+    elif item.inputs is not UNSET:
+        value["input"] = item.inputs
+    return value
+
+
+def _timing_fields(progress: EventProgress | None) -> dict[str, Any] | None:
+    if progress is None:
+        return None
+    return {
+        "at_wall_ns": progress.at_wall_ns,
+        "elapsed_ns": progress.elapsed_ns,
+        "overhead_ns": progress.overhead_ns,
+        "nodes": {
+            key: {
+                "elapsed_ns": item.elapsed_ns,
+                "overhead_ns": item.overhead_ns,
+                "units_queue_age_ns": item.units_queue_age_ns,
+                "unit_queue": item.unit_queue,
+            }
+            for key, item in progress.nodes.items()
+        },
+        "ready": progress.ready,
+    }
+
+
+def read(value: dict[str, Any]) -> dict[str, Any]:
+    _require(type(value) is dict, "expected a native dictionary")
+    version = value.get("version")
+    _require(type(version) is int and version == 1, "unsupported structure version")
+    for name in ("invocation_id", "workflow_id", "workflow_version", "entry"):
+        identity = value.get(name)
+        _require(
+            isinstance(identity, str) and bool(str.strip(identity)), "invalid identity"
+        )
     _require(
-        (value.workflow_id, value.workflow_version) == (ir.workflow_id, ir.version),
+        value.get("status") in ("created", "paused", "suspended"), "invalid lifecycle"
+    )
+    _require(type(value.get("at_wall_ns")) is int, "invalid wall clock")
+    sequences = value.get("sequences")
+    _require(
+        type(sequences) is tuple
+        and len(sequences) == 2
+        and all(type(seq) is int and seq >= 0 for seq in sequences),
+        "invalid Event sequences",
+    )
+    for name in (
+        "context",
+        "occurrences",
+        "executions",
+        "waiting",
+        "dag_failed_inputs",
+        "loop_failed_entries",
+        "outputs",
+        "exit_outputs",
+    ):
+        _require(type(value.get(name)) is dict, f"invalid {name}")
+    for name in ("ready", "runnable", "retries", "resolutions", "boundaries"):
+        _require(type(value.get(name)) is tuple, f"invalid {name}")
+    return value
+
+
+def restore(
+    value: dict[str, Any],
+    ir: WorkflowIR,
+    runtime_handler: RuntimeEventHandler | None,
+    user_handler: UserEventHandler | None,
+    level: RuntimeEventLevel,
+) -> RuntimeState:
+    if user_handler is not None:
+        _check_event_handler(user_handler, "user_event_handler")
+    if runtime_handler is not None:
+        _check_event_handler(runtime_handler, "runtime_event_handler")
+        level = _runtime_level(level)
+    _require(
+        (value["workflow_id"], value["workflow_version"])
+        == (ir.workflow_id, ir.version),
         "Workflow ID or Version mismatch",
     )
-    _require(value.entry in ir.entry_node_ids, "unknown Workflow entry")
+    _require(value["entry"] in ir.entry_node_ids, "unknown Workflow entry")
     wall = time_ns()
-    elapsed = max(0, wall - value.at_wall_ns)
+    elapsed = max(0, wall - value["at_wall_ns"])
     try:
         state = _rebuild(value, ir, elapsed)
-        _restore_events(state, value.invocation_id, sink, wall)
+        _restore_events(
+            state, value["invocation_id"], runtime_handler, user_handler, level, wall
+        )
     except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
-        if isinstance(exc, SerializationError):
+        if isinstance(exc, CheckpointError):
             raise
-        raise SerializationError(f"Invalid Checkpoint state: {exc}") from exc
+        raise CheckpointError(f"Invalid Checkpoint state: {exc}") from exc
     return state
 
 
-def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
-    _require(
-        type(value.context) is dict and all(type(key) is str for key in value.context),
-        "invalid Context",
+def _restore_activation(value: dict[str, Any] | None) -> Activation | None:
+    if value is None:
+        return None
+    _require(type(value) is dict, "invalid Activation")
+    return Activation(value["edge_id"], value["source_occurrence_id"])
+
+
+def _restore_unit(value: dict[str, Any]) -> Unit:
+    _require(type(value) is dict, "invalid Unit")
+    return Unit(
+        value["index"],
+        value["attempt"],
+        value["continuation"],
+        value["budget"],
+        value["segment"],
     )
-    state = RuntimeState(ir, value.entry, value.input_value, value.context)
-    state.event_sequences = value.sequences
+
+
+def _restore_timing(value: dict[str, Any] | None) -> EventProgress | None:
+    if value is None:
+        return None
     _require(
-        value.event_progress is None or type(value.event_progress) is EventProgress,
+        type(value) is dict
+        and type(value["nodes"]) is dict
+        and type(value["ready"]) is dict,
         "invalid Event timing",
     )
-    state.parked_events = value.event_progress
-    observation = state.observation
-    observation.status = value.status
+    nodes = {}
+    for key, timing in value["nodes"].items():
+        _require(
+            type(timing) is dict and type(timing["unit_queue"]) is dict,
+            "invalid Node trace",
+        )
+        nodes[key] = _NodeTiming(
+            timing["elapsed_ns"],
+            timing["overhead_ns"],
+            timing["units_queue_age_ns"],
+            timing["unit_queue"],
+        )
+    return EventProgress(
+        value["at_wall_ns"],
+        value["elapsed_ns"],
+        value["overhead_ns"],
+        nodes,
+        value["ready"],
+    )
+
+
+def _restore_slots(size: int, slots: dict[int, Any], *, missing: Any) -> list[Any]:
     _require(
-        type(value.exit_outputs) is dict
-        and value.exit_outputs.keys() <= state.exit_ids,
+        type(size) is int and size >= 0 and type(slots) is dict, "invalid Map slots"
+    )
+    values = [missing] * size
+    for index, value in slots.items():
+        _require(type(index) is int and 0 <= index < size, "invalid Map slot index")
+        values[index] = value
+    return values
+
+
+def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeState:
+    _require(
+        type(value["context"]) is dict
+        and all(type(key) is str for key in value["context"]),
+        "invalid Context",
+    )
+    state = RuntimeState(
+        ir, value["entry"], value.get("input", UNSET), value["context"].copy()
+    )
+    state.event_sequences = value["sequences"]
+    state.parked_events = _restore_timing(value["event_progress"])
+    observation = state.observation
+    observation.status = value["status"]
+    _require(
+        type(value["exit_outputs"]) is dict
+        and value["exit_outputs"].keys() <= state.exit_ids,
         "invalid exit outputs",
     )
     _require(
-        type(value.errors) is list
-        and all(type(error) is ErrorInfo for error in value.errors),
+        type(value["errors"]) is list
+        and all(type(error) is ErrorInfo for error in value["errors"]),
         "invalid error details",
     )
-    observation.outputs = value.exit_outputs
-    observation.errors = value.errors
+    observation.outputs = value["exit_outputs"].copy()
+    observation.errors = value["errors"].copy()
 
-    for item in value.occurrences:
+    for key, saved in value["occurrences"].items():
+        _check_occurrence(ir, key)
         _require(
-            type(item) is Occurrence
-            and item.status in ("ready", "running", "completed", "failed", "skipped"),
+            type(saved) is dict
+            and saved["status"]
+            in ("ready", "running", "completed", "failed", "skipped")
+            and type(saved["activations"]) is tuple,
             "invalid Occurrence",
         )
-        _check_occurrence(ir, item.id)
-        _require(item.id not in state.occurrences, "duplicate Occurrence")
-        state.occurrences[item.id] = item
+        activations = tuple(_restore_activation(edge) for edge in saved["activations"])
+        _require(
+            all(edge is not None for edge in activations),
+            "invalid Occurrence Activation",
+        )
+        item = state.occurrences[key] = Occurrence(*key, saved["status"], activations)
         for activation in item.activations:
             _retain(ir, state, activation)
         for length in range(1, len(item.scope) + 1):
             scope = item.scope[:length]
-            if not value.errors or ir.failure_policy == "continue_running_branch":
+            if not value["errors"] or ir.failure_policy == "continue_running_branch":
                 state.by_scope[scope].add(item.id)
             if item.status in ("ready", "running"):
                 state.active_by_scope[scope] += 1
     _require(
-        set(value.ready)
+        set(value["ready"])
         == {key for key, item in state.occurrences.items() if item.status == "ready"}
-        and len(set(value.ready)) == len(value.ready),
+        and len(set(value["ready"])) == len(value["ready"]),
         "invalid ready queue",
     )
-    state.ready.extend(value.ready)
+    state.ready.extend(value["ready"])
     _require(
-        value.executions.keys()
+        value["executions"].keys()
         == {key for key, item in state.occurrences.items() if item.status == "running"},
         "invalid active Node set",
     )
-    for key, item in value.executions.items():
+    for key, item in value["executions"].items():
         node = ir.node(key[0])
+        _require(type(item) is dict, "invalid Node progress")
+        remaining, next_index, pending = (
+            item["remaining"],
+            item["next_index"],
+            item["pending"],
+        )
         _require(
-            type(item) is _NodeState
-            and type(item.remaining) is int
-            and item.remaining > 0
-            and type(item.next_index) is int
-            and item.next_index >= 0
-            and type(item.pending) is tuple,
+            type(remaining) is int
+            and remaining > 0
+            and type(next_index) is int
+            and next_index >= 0
+            and type(pending) is tuple,
             "invalid Node progress",
         )
+        inputs = item.get("input", UNSET)
+        outputs = None
         if node.definition.map is None:
             _require(
-                item.remaining == 1 and item.outputs is None and item.next_index == 1,
+                next_index == remaining == 1 and "size" not in item,
                 "invalid single Unit progress",
             )
         else:
+            size = item["size"]
             _require(
-                isinstance(item.inputs, list)
-                and type(item.outputs) is list
-                and len(item.inputs) == len(item.outputs)
-                and item.remaining <= len(item.inputs)
-                and item.next_index <= len(item.inputs),
+                type(size) is int and 0 < remaining <= size and next_index <= size,
                 "invalid Map progress",
             )
+            outputs = _restore_slots(size, item["output_slots"], missing=None)
+            _require(
+                len(item["output_slots"]) + remaining == size
+                and all(index < next_index for index in item["output_slots"]),
+                "invalid completed Map slots",
+            )
+            if node.definition.map.aggregate is None:
+                inputs = _restore_slots(size, item["input_slots"], missing=UNSET)
+            else:
+                _require(
+                    isinstance(inputs, list) and len(inputs) == size,
+                    "invalid mapped input",
+                )
         state.executions[key] = NodeExecution(
-            item.inputs,
-            item.remaining,
-            item.outputs,
-            item.next_index,
-            pending=deque(item.pending) if item.pending else None,
+            inputs,
+            remaining,
+            outputs,
+            next_index,
+            pending=deque(_restore_unit(unit) for unit in pending) if pending else None,
         )
     _require(
-        set(value.runnable) <= state.executions.keys()
-        and len(set(value.runnable)) == len(value.runnable),
+        set(value["runnable"]) <= state.executions.keys()
+        and len(set(value["runnable"])) == len(value["runnable"]),
         "invalid runnable queue",
     )
-    state.runnable = OrderedDict.fromkeys(value.runnable)
+    state.runnable = OrderedDict.fromkeys(value["runnable"])
 
     occupied = {key: set() for key in state.executions}
     for key, execution in state.executions.items():
         for unit in execution.pending or ():
             _register_unit(ir, key, execution, unit, occupied[key])
-    for sid, (waiting, request) in value.waiting.items():
+    for sid, saved in value["waiting"].items():
+        _require(type(saved) is dict, "invalid Suspension")
+        waiting = WaitingSegment(
+            saved["occurrence"],
+            _restore_unit(saved["unit"]),
+            saved["continuation"],
+            saved["output"],
+            saved["handler_name"],
+        )
         _require(
-            type(sid) is str and bool(sid) and type(waiting) is WaitingSegment,
+            type(sid) is str and bool(sid),
             "invalid Suspension",
         )
         key, unit = waiting.occurrence, waiting.unit
@@ -354,11 +518,12 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
             execution.suspensions = set()
         execution.suspensions.add(sid)
         state.suspensions[sid] = waiting
-        observation.suspensions[sid] = SuspensionInfo(sid, request)
+        observation.suspensions[sid] = SuspensionInfo(sid, saved["request"])
 
     now = monotonic()
     retry_orders = set()
-    for remaining, order, key, unit in value.retries:
+    for remaining, order, key, saved in value["retries"]:
+        unit = _restore_unit(saved)
         _require(
             type(remaining) is int
             and type(order) is int
@@ -389,13 +554,18 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
             execution.remaining == unclaimed + len(occupied[key]),
             "incomplete Unit progress",
         )
+        if execution.outputs is not None:
+            _require(
+                occupied[key].isdisjoint(value["executions"][key]["output_slots"]),
+                "completed Map slot has a pending Unit",
+            )
         # A running slot can claim staged work before the scheduler consumes
         # the corresponding hint. The hint may still be present at Pause.
         if unclaimed or execution.pending:
             _require(key in state.runnable, "missing runnable Unit progress")
     _restore_schedule(state, ir, value)
 
-    if value.status == "created":
+    if value["status"] == "created":
         _require(
             not (
                 state.occurrences
@@ -415,12 +585,22 @@ def _rebuild(value: Checkpoint, ir: WorkflowIR, elapsed: int) -> RuntimeState:
     return state
 
 
-def _restore_schedule(state: RuntimeState, ir: WorkflowIR, value: Checkpoint) -> None:
-    for item in value.resolutions:
+def _restore_schedule(
+    state: RuntimeState, ir: WorkflowIR, value: dict[str, Any]
+) -> None:
+    for saved in value["resolutions"]:
         _require(
-            type(item) is EdgeResolution and item.id not in state.resolutions,
+            type(saved) is dict and type(saved["failed"]) is bool,
             "invalid Edge resolution",
         )
+        item = EdgeResolution(
+            saved["edge_id"],
+            saved["target_node_id"],
+            saved["target_scope"],
+            _restore_activation(saved["activation"]),
+            saved["failed"],
+        )
+        _require(item.id not in state.resolutions, "duplicate Edge resolution")
         _require(
             ir.edge(item.edge_id).target == item.target_node_id, "invalid Edge target"
         )
@@ -431,11 +611,15 @@ def _restore_schedule(state: RuntimeState, ir: WorkflowIR, value: Checkpoint) ->
             state.loop_inputs[item.target_node_id, item.target_scope] += 1
         else:
             state.dag_inputs[item.target_node_id] += 1
-    for item in value.boundaries:
-        _require(
-            type(item) is LoopBoundaryResolution and item.id not in state.boundaries,
-            "invalid Loop boundary",
+    for saved in value["boundaries"]:
+        _require(type(saved) is dict, "invalid Loop boundary")
+        item = LoopBoundaryResolution(
+            saved["loop_region_id"],
+            saved["loop_scope"],
+            saved["edge_id"],
+            _restore_activation(saved["activation"]),
         )
+        _require(item.id not in state.boundaries, "duplicate Loop boundary")
         _check_scope(ir, item.loop_scope)
         _require(
             bool(item.loop_scope)
@@ -446,22 +630,23 @@ def _restore_schedule(state: RuntimeState, ir: WorkflowIR, value: Checkpoint) ->
         _retain(ir, state, item.activation)
         state.boundaries[item.id] = item
     _require(
-        type(value.outputs) is dict and value.outputs.keys() == state.consumers.keys(),
+        type(value["outputs"]) is dict
+        and value["outputs"].keys() == state.consumers.keys(),
         "inconsistent unconsumed outputs",
     )
-    state.outputs = value.outputs
-    for nodes in (value.completed_root_nodes, value.failed_loop_roots):
+    state.outputs = value["outputs"].copy()
+    for nodes in (value["completed_root_nodes"], value["failed_loop_roots"]):
         _require(type(nodes) is set, "invalid root Node set")
         for node_id in nodes:
             ir.node(node_id)
-    for scopes in (value.activated_scopes, value.failed_scopes):
+    for scopes in (value["activated_scopes"], value["failed_scopes"]):
         _require(type(scopes) is set, "invalid Scope set")
         for scope in scopes:
             _check_scope(ir, scope)
-    for node_id, count in value.dag_failed_inputs.items():
+    for node_id, count in value["dag_failed_inputs"].items():
         ir.node(node_id)
         _require(type(count) is int and count > 0, "invalid DAG failure count")
-    for key, edges in value.loop_failed_entries.items():
+    for key, edges in value["loop_failed_entries"].items():
         _check_occurrence(ir, key)
         _require(
             bool(key[1]) and bool(ir.header_loops(key[0])) and type(edges) is frozenset,
@@ -469,24 +654,29 @@ def _restore_schedule(state: RuntimeState, ir: WorkflowIR, value: Checkpoint) ->
         )
         for edge_id in edges:
             ir.edge(edge_id)
-    if value.failed_scope_choices is not None:
-        for scope, choices in value.failed_scope_choices.items():
+    choices = value["failed_scope_choices"]
+    if choices is not None:
+        _require(type(choices) is dict, "invalid failed Scope choices")
+        state.failed_scope_choices = {}
+        for scope, saved in choices.items():
             _check_scope(ir, scope)
             _require(
-                type(choices) is FailedScopeChoices
-                and type(choices.edge_ids) is frozenset
-                and type(choices.condition_failed) is bool,
+                type(saved) is dict
+                and type(saved["edge_ids"]) is frozenset
+                and type(saved["condition_failed"]) is bool,
                 "invalid failed Scope choice",
             )
-            for edge_id in choices.edge_ids:
+            for edge_id in saved["edge_ids"]:
                 ir.edge(edge_id)
-    state.completed_root_nodes = value.completed_root_nodes
-    state.failed_loop_roots = value.failed_loop_roots
-    state.dag_failed_inputs = value.dag_failed_inputs
-    state.loop_failed_entries = value.loop_failed_entries
-    state.activated_scopes = value.activated_scopes
-    state.failed_scopes = value.failed_scopes
-    state.failed_scope_choices = value.failed_scope_choices
+            state.failed_scope_choices[scope] = FailedScopeChoices(
+                saved["edge_ids"], saved["condition_failed"]
+            )
+    state.completed_root_nodes = value["completed_root_nodes"].copy()
+    state.failed_loop_roots = value["failed_loop_roots"].copy()
+    state.dag_failed_inputs = value["dag_failed_inputs"].copy()
+    state.loop_failed_entries = value["loop_failed_entries"].copy()
+    state.activated_scopes = value["activated_scopes"].copy()
+    state.failed_scopes = value["failed_scopes"].copy()
 
 
 def _retain(ir: WorkflowIR, state: RuntimeState, activation: Activation | None) -> None:
@@ -667,14 +857,13 @@ def _age(age: int | None, elapsed: int) -> int | None:
 def _restore_events(
     state: RuntimeState,
     invocation_id: str,
-    sink: EventSink | None,
+    runtime_handler: RuntimeEventHandler | None,
+    user_handler: UserEventHandler | None,
+    runtime_level: RuntimeEventLevel,
     wall: int,
 ) -> None:
-    runtime_level, user_enabled = (
-        (None, False) if sink is None else _sink_configuration(sink)
-    )
-    if user_enabled:
-        state.user_events = UserEventRecorder(invocation_id, sink)
+    if user_handler is not None:
+        state.user_events = UserEventRecorder(invocation_id, user_handler)
         state.user_events.sequence = state.event_sequences[1]
     parked = state.parked_events
     _validate_timing(state, parked)
@@ -684,9 +873,9 @@ def _restore_events(
             state, parked, max(0, wall - parked.at_wall_ns), wall, _queued_units(state)
         )
         state.parked_events = parked
-    if runtime_level is None:
+    if runtime_handler is None:
         return
-    events = EventRecorder(invocation_id, sink, runtime_level)
+    events = EventRecorder(invocation_id, runtime_handler, runtime_level)
     state.events = events
     events.sequence = state.event_sequences[0]
     now = monotonic_ns() if parked is None else state.parked_events_at_ns
@@ -770,4 +959,4 @@ def _validate_timing(state: RuntimeState, progress: EventProgress | None) -> Non
 
 def _require(condition: bool, detail: str) -> None:
     if not condition:
-        raise SerializationError(f"Invalid Checkpoint: {detail}.")
+        raise CheckpointError(f"Invalid Checkpoint: {detail}.")

@@ -36,38 +36,18 @@ from autoagent.core import (
 _REFERENCE = (
     Path(__file__).resolve().parents[1] / "phase4.2-runtime-event" / "run_events.py"
 )
-_USER_EVENTS = getattr(core, "UserEvents", None)
 
 
-class LegacyRuntimeSink:
-    level = "standard"
-
+class EventCounts:
     def __init__(self) -> None:
-        self.runtime_counts: Counter[str] = Counter()
+        self.runtime: Counter[str] = Counter()
+        self.user: Counter[str] = Counter()
 
-    def append(self, event: Any) -> None:
-        self.runtime_counts[event.event_type] += 1
+    def record_runtime(self, event: Any) -> None:
+        self.runtime[event.event_type] += 1
 
-
-class LegacyUserSink:
-    def __init__(self) -> None:
-        self.user_counts: Counter[str] = Counter()
-
-    def append(self, event: Any) -> None:
-        self.user_counts[event.phase] += 1
-
-
-class Sink:
-    runtime_level = "standard"
-
-    def __init__(self, mode: str) -> None:
-        self.runtime_event_enabled = mode in ("runtime", "both")
-        self.user_event_enabled = mode in ("user", "both")
-        self.runtime_counts: Counter[str] = Counter()
-        self.user_counts: Counter[str] = Counter()
-
-    append_runtime_event = LegacyRuntimeSink.append
-    append_user_event = LegacyUserSink.append
+    def record_user(self, event: Any) -> None:
+        self.user[event.type] += 1
 
 
 async def run(
@@ -77,24 +57,19 @@ async def run(
     expected: Any,
     mode: str,
 ) -> tuple[Counter[str], Counter[str]]:
-    if _USER_EVENTS is None:
-        # Replay the archived pre-unification sources with their original API.
-        runtime = LegacyRuntimeSink() if mode in ("runtime", "both") else None
-        user = LegacyUserSink() if mode in ("user", "both") else None
-        options = {} if user is None else {"user_event_sink": user}
-        sink = runtime
-    else:
-        sink = None if mode == "off" else Sink(mode)
-        runtime = user = sink
-        options = {}
-    invocation = Invocation(ir, input=value, event_sink=sink, **options)
-    result = await invocation.run()
+    counts = EventCounts()
+    result = await Invocation(
+        ir,
+        input=value,
+        runtime_event_handler=counts.record_runtime
+        if mode in ("runtime", "both")
+        else None,
+        user_event_handler=counts.record_user if mode in ("user", "both") else None,
+        runtime_event_level="standard",
+    ).run()
     assert result.state.status == "completed"
     assert result.outputs == {exit_id: expected}
-    return (
-        Counter() if runtime is None else runtime.runtime_counts,
-        Counter() if user is None else user.user_counts,
-    )
+    return counts.runtime, counts.user
 
 
 async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
@@ -152,7 +127,7 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     for name, (graph, value, expected, phases) in cases.items():
         if not args.baseline:
             mappers = dict.fromkeys(phases, map_output)
-            config = mappers if _USER_EVENTS is None else _USER_EVENTS(**mappers)
+            config = core.UserEvents(**mappers)
             graph = replace(
                 graph,
                 nodes=tuple(replace(node, user_events=config) for node in graph.nodes),
