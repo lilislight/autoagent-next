@@ -704,7 +704,7 @@ FileTools 构造时可选 on_change: Callable[[FileChange], None]，普通同步
 
 成功提交实际变化后、释放文件锁后，在 I/O 工作线程同步通知；无变化或未提交失败不发虚假通知，目录操作只通知目录级变化。回调可并发，普通异常记日志而不改变已成功的文件操作结果；消费者负责线程安全、记录、聚合、渲染。取消后已发生的副作用不回滚，通知尽可能反映实际变更；不保证全局顺序、持久化、exactly-once 或事务一致性。
 
-上层可直接用线程安全队列收集，或在 Tool Execution Operator 中用每次调用独立 ContextVar 收集变化，正常返回 result 与 file_changes，OutputBinding 只提取 result 进入 Conversation；Core UserEvents.call_output mapper 以当前 UserEventSpec(type, data) 生成 file.changed 事件并关联 tool_call_id。Core 当前信封仅 invocation_id/sequence/timestamp/type/data；额外执行位置按业务需要由 mapper 写入 data。外部通过 Invocation(..., user_event_handler=handle_user_event) 绑定同步 Callable（无 Handler 则不调用 mapper）；Core 只交付原生事件，外部自行负责序列化和存储，不依赖已删除的 EventSink 或 Codec。FileTools 不依赖 Core，不知道 Session/Invocation/Tool Call；集成示例不是新的 SDK 公开编排契约。Operator 取消可能无 call_output；若需即时记录已提交的外部副作用，直接连接独立消费者。UI、Session 级聚合、Snapshot/Undo/Redo 后续设计。详见正式需求 §9。
+上层可直接用线程安全队列收集。未来正式 Agent Orchestration 可通过每调用独立 ContextVar 收集 FileChange、Operator Output 与 UserEvents.call_output 映射 type/data，再通过 Invocation.user_event_handler 交付；现阶段仅为可行组合方向，不提供临时 Workflow/编排示例或跨包测试。FileTools 不依赖 Core，不知道 Session/Invocation/Tool Call；可靠审计由外部消费者负责。详见正式需求 §9。
 
 ### 8.4 后续权限
 
@@ -734,6 +734,8 @@ Phase 4.1 不实现 Rule Policy、OperationResolver、审批或安全隔离，�
 - 在 Agent Orchestration 前明确基本上下文契约，避免先实现 Agent Loop 再重复重构。具体数据结构、策略及交付子阶段待设计。
 
 ## 12. Core 集成与 Agent 编排（Agent Orchestration）
+
+**现行测试边界（AD-013）**：Phase 1–7 基础组件以包内功能/组合测试及独立使用示例为主，不强制构建临时 Core Workflow、StreamReducer、工具路由、权限分支或根目录跨包测试。真正的跨包端到端测试留到正式 Orchestration/Host 功能产生时。上文及历史阶段需求的 Core 集成验证条款仅作历史证据，不再作为现行交付要求；不改变组件本身与 Core 原生数据/执行契约的兼容目标。
 
 *状态：暂缓具体设计（Phase 8）。此前 ROADMAP 的 Phase 4 已重新编号；Phase 1 起使用真实 Core 验证基础设施的组合不受影响。*
 
