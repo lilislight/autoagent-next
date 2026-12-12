@@ -85,3 +85,7 @@ ResponsesAdapter 对纯文本保持原字符串 output，对图片及文本混�
 负责人决定撤回首次实现及其修复（3515 → 4271 行 Built-in 源码），将 agent-rebuild 回到首次正式需求定稿 `25685f9`，原实现、测试及两轮报告保留于 agent-rebuild-filetools-first-attempt。不是继续修补旧代码，而是直接复用 V2 已成熟的文件操作和算法，移除旧架构，优先 Python 标准库与现有 regex/pathspec，少量私有 helper；不新建平台专用依赖或 CLI。V2 约千行作为规模参照，不设硬 LOC 门槛，以功能、正确性及可维护性为准。
 
 AD-009–011 的七工具、Workspace、Provider、多模态降级、FileChange 回调和 Core 组合等公共设计不变；本决策调整实现要求：有界按需读取可复用标准 I/O 而非强制自行编写流式引擎；路径锁可复用 V2 或简单等价实现；标准库批量文件操作允许仅在调用/自然逐项边界协作取消，已开始的操作可能完成；Diff 优先复用 difflib，超预算或复杂比较明确省略/截断，不要求自定义算法或完整大文件 diff。保留原子写、匹配正确性、no-op、必要的链接与预算防护，不以简化为由删功能、限制合法操作。现行实现要求以修订后的 PHASE4.1.md 为准；旧设计及审查的内部算法建议不再具有约束力。
+
+## AD-013 — 基础组件测试与示例独立化（2026-12-13）
+
+负责人确认删除当前 agent-rebuild 根目录 tests/ 的全部六个 Agent 临时 Core Workflow 测试，移除六个旧 Core Workflow 示例，以少量独立 Models、Provider、Tools/Policy、FileTools 示例替代。保留 Core 与 Agent 包内测试，历史需求、报告及验收证据保留，不再要求每个基础组件重复真实 Core Workflow 测试。Phase 1–7 的测试验收以实际组件契约、包内组合及必要边界回归为准；Phase 8/Host 正式跨包功能再增加真正的端到端测试。此决策覆盖历史阶段的根 tests/、Core 示例交付要求及 AD-011/012 中 FileTools 的 Core 集成示例/测试要求，不改变 FileChange、Core 或其他公开接口，不改变历史验收状态。
