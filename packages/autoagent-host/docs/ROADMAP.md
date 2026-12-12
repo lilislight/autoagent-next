@@ -2,105 +2,153 @@
 
 ## 1. 当前状态
 
-Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3e7cc876987bb6`，Core 已验收。整体功能范围见 [DESIGN](DESIGN.md)，决策见 [DECISIONS](DECISIONS.md)。
+Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e7cc876987bb6`。工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）；尚无 Host 功能实现，本地构建与测试尚未独立核验。
 
-工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）。本地 worktree、构建和测试结果尚未独立核验。尚无 Host 功能实现。Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对合并后的 Core 公共接口及分支包含关系；未在本轮执行测试或构建。Host 以原生 Checkpoint/独立同步 Handler 为当前基线，见 DESIGN §4、DECISIONS HD-004。
+Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对公共接口与分支包含关系。当前基线为原生 Checkpoint、独立同步 Event Handler，见 [DESIGN](DESIGN.md) §4 与 [DECISIONS](DECISIONS.md) HD-004。
 
-本路线图的阶段划分已经负责人确认。下一步进入 Phase 1.1 详细设计；具体功能契约、实现要求和验收标准须在对应阶段开始前确认。路线图本身不授权未确定功能的实现。
+2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。下一步为 Phase 1.1 Workflow Registry 详细设计。阶段划分不构成未确认功能的实现授权。
 
 ## 2. 阶段总览
 
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
-| 0 | Initialization | 工程骨架和 lockfile 已提交 |
-| 1.1 | Storage 数据模型与存储契约 | 下一步：详细设计 |
-| 1.2 | MemoryStorage | 待设计与实现 |
-| 1.3 | DatabaseStorage | 待设计与实现 |
-| 2.1 | Event Handler 与事件分发 | 待设计与实现 |
-| 2.2 | Buffer 与数据库 Writer | 待设计与实现 |
-| 2.3 | 实时订阅与查询一致性 | 待设计与实现 |
-| 3 | Workflow Registry | 待设计与实现 |
-| 4.1 | Invocation 管理与控制 | 待设计与实现 |
-| 4.2 | 恢复与驻留管理 | 待设计与实现 |
-| 4.3 | Host 生命周期与统一查询 | 待设计与实现 |
+| 0 | Initialization | 工程骨架、lockfile、Core 同步已完成；未独立构建验收 |
+| 1.1 | Workflow Registry | 下一步：详细设计 |
+| 1.2 | Invocation、Task、Result 与执行控制 | 待设计 |
+| 1.3 | Runtime Event / User Event 管理 | 待设计 |
+| 1.4 | Checkpoint、Recovery 与 Residency | 待设计 |
+| 1.5 | Host Lifecycle | 待设计 |
+| 1.6 | 统一数据模型与数据生命周期 | 待设计 |
+| 2.1 | Codec | 待设计与实现 |
+| 2.2 | Storage Contract 与数据所有权 | 待设计与实现 |
+| 2.3 | MemoryStorage | 待设计与实现 |
+| 2.4 | DatabaseStorage | 待设计与实现 |
+| 3.1 | Event Handler 与分发 | 待实现 |
+| 3.2 | Buffer 与 Writer | 待实现 |
+| 3.3 | 实时订阅与历史查询一致性 | 待实现 |
+| 3.4 | Event 性能验证 | 待实施 |
+| 4.1 | Workflow Registry | 待实现 |
+| 4.2 | Invocation、Task、Result 与执行控制 | 待实现 |
+| 4.3 | Checkpoint、Recovery 与 Residency | 待实现 |
+| 4.4 | Lifecycle 与统一 Query API | 待实现 |
 | 5 | Integration & Performance | 待实施 |
 
 ## 3. Phase 0 — Initialization
 
-建立独立开发分支、Package 骨架、Workspace 配置和基础设计文档。遵循独立 Package 分支及 main 集成规则。工程初始化不引入数据库依赖或未确认的功能实现。
+建立独立 Package、分支、Workspace 配置和基础设计文档；遵守独立开发、经 main 同步已验收能力的原则。不引入未确认功能或数据库依赖。
 
-## 4. Phase 1 — Storage
+## 4. Phase 1 — Host Functional Design
 
-目标：建立独立可用的标准执行数据存储能力，作为 Events 和 Host Management 的基础。
+目标：仅进行功能详细设计，不编写生产代码。每个功能域确定对外能力、对象及关联关系、数据产生/更新/释放时机、持久化需求、消费与查询需求、所有权及异常语义。不提前确定 ORM 表、数据库字段类型或具体编码算法。逐项确认并保存结论，允许跨功能域回看和校正，不将讨论中的提案当成已批准契约。
 
-### 1.1 数据模型与 Storage 契约
+### 1.1 Workflow Registry
 
-- 确定 Workflow、Invocation、Result、Checkpoint、Runtime Event、User Event 的记录范围、关联及数据所有权。
-- 确定复用 Core 类型与 Host 自定义记录的边界，明确原生对象与编码数据的处理方式。
-- 确定读写、查询、分页、过滤、删除、序列化及资源生命周期契约；设计 Host 默认 Codec 的接口、格式、类型支持及扩展边界，不要求 Memory 或其他原生消费路径强制编码。
-- 考虑 Phase 2 的事件交付与批量写入需求，以及产品扩展数据库表和事务的方式；不提前建设复杂的通用数据库抽象。
-- 根据新 Core 接口，优先讨论 Codec 类型与引用语义、记录所有权、独立 Event 序号及索引、Checkpoint 与 Result 的不同契约。内容去重/Artifact 只作为待评估问题，不引入未批准的系统。
+- 讨论注册、注销、查询、Workflow ID + Version、编译缓存与历史元数据。
+- 确定可执行 Workflow/IR 与持久化 Graph Metadata 的边界，以及历史 Invocation 如何关联 Workflow 版本。
+- 确定图元数据对节点、边、Loop、SubWorkflow、Operator Contract 等的适用范围与查询用途。
+- 不负责代码部署、分发或自动版本迁移。
 
-### 1.2 MemoryStorage
+### 1.2 Invocation、Task、Result 与执行控制
 
-- 实现默认内存存储和基本查询，验证历史保留、显式清理及任意 Python 对象的处理。
-- 作为后续存储实现的基础行为对照，具体差异以已确认契约为准。
+- 确定 Invocation 身份、记录与 Core 对象、执行 Task、结果之间的关系；区分运行 Task 结束与 Invocation 终态。
+- 确定创建、运行、后台执行、等待、Run/Pause/Cancel/Respond/Resume 控制语义及 event loop ownership。
+- 确定实时状态、历史记录、结果与错误的保存和查询需求；不复制 Core 状态机。
 
-### 1.3 DatabaseStorage
+### 1.3 Runtime Event / User Event 管理
 
-- 基于 SQLAlchemy ORM 支持 SQLite 与 PostgreSQL。
-- 实现表结构、索引、连接、事务、基础读写和批量写入能力。
-- 不在本阶段实现自动缓冲或后台 Event Writer。
+- 确定两种独立同步 Handler 与 runtime_event_level 的采集、分发、保存、消费及查询需求；不改变 Core Event 契约。
+- 考虑构造期间 Event、无 Handler 不采集、独立序号、序号空洞、Handler 异常隔离及持久化失败可见性。
+- 明确高频 Stream/Map、多 Invocation、实时订阅与历史查询的一致性目标；讨论缓冲、批量写入、Backpressure、flush、失败处理和生命周期的功能契约，不提前锁定具体算法。
 
-## 5. Phase 2 — Events
+### 1.4 Checkpoint、Recovery 与 Residency
 
-目标：对接 Core 独立同步 Event Handler，建立高性能、可观测的事件交付、持久化及订阅能力。
+- 确定稳定边界 Checkpoint 的保存时机、数量/保留、加载、卸载及恢复语义；Checkpoint 不经 Event Handler，终态结果独立。
+- 明确旧 Checkpoint 与已有事件历史的关系、Workflow ID/Version 依赖、恢复/保存/卸载失败和内存释放。
+- 区分 Invocation 驻留、待写数据驻存与历史保留；不建立第二套 RuntimeState，不新增 Core 未提供的 Fork、运行中 Checkpoint 或 Event Replay。暂不内置自动卸载、LRU 或定时清理。
 
-### 2.1 Event Handler 与事件分发
+### 1.5 Host Lifecycle
 
-- 接入 Core 的独立 runtime_event_handler、user_event_handler 及 runtime_event_level，支持各自配置、Storage 交付及外部消费者；具体分发机制由 Host 实现。
-- 先以 MemoryStorage 验证交付行为，不改变 Core Event 契约；考虑构造期间 Event、同步 Handler 异常隔离、序号空洞及无 Handler 时不采集。
+- 确定 Host 启停、Task 与资源所有权、待写入数据处理、flush、存储关闭及失败行为。
+- 明确统一控制/查询能力与独立 Storage 使用的边界、实时观察与已保存事实的区别。
+- 不承担 Worker 创建、分布式协调或上层服务生命周期。
 
-### 2.2 Buffer 与数据库 Writer
+### 1.6 统一数据模型与数据生命周期
 
-- 确定编码时机、Writer 并发模型、批量条件、Buffer 上限、Backpressure、异常处理、重试及 flush 语义。
-- 实现数据库事件写入和提交后的临时数据释放，不要求完整内存历史副本。
-- 进行正式性能、积压与内存驻留 Benchmark；比较适用的写入方案，验证失败及关闭行为。
+- 汇总并核对前述 Workflow、Invocation、Result、Checkpoint、Runtime Event、User Event 的记录范围、关联、产生与更新时机、查询、保留及释放要求。
+- 确定复用 Core 公开类型与 Host 自定义记录的边界，整理原生对象、稳定历史、持久化数据及编码需求；明确所需类型、缺失与 None、复合 Key 和引用语义。
+- 评估 Runtime/User Event、Checkpoint、Result 之间及多个 Checkpoint 之间的内容重复，以及 Agent Message、Tool Result、图片/大型二进制等业务值需求。比较普通编码、压缩、内容寻址或独立 Content Storage 的必要性；不预设 Artifact Store 或强制对象引用方案。
+- 形成 Phase 2 所需功能契约和数据需求；尚未确认的事项明确记录，不用存储便利性反向限制合法功能。
 
-### 2.3 实时订阅与查询一致性
+阶段出口：功能域的关键语义、数据关系与访问模式已经负责人确认并写入 DESIGN、必要的 DECISIONS；仍有影响 Phase 2 的问题应先确认。Phase 1 的设计不等于实现或验收。
 
-- 确定并实现实时交付、已保存历史、增量查询、断线重连和订阅取消的语义。
-- 支撑未来 Server、CLI 与 Agent App 的事件消费，不引入分布式消息总线。
+## 5. Phase 2 — Codec & Storage
 
-## 6. Phase 3 — Workflow Registry
+目标：依据 Phase 1 已确认的功能与数据需求，设计和实现可独立使用的数据基础设施。具体实现要求及验收标准在各子阶段开始前确认。
 
-目标：管理可执行 Workflow 定义及历史结构信息。
+### 2.1 Codec
 
-- 实现注册、注销、查询、ID + Version 管理、编译缓存和 Storage 集成。
-- 确定 Graph Metadata 的内容，包括节点、边、Loop、SubWorkflow、Operator Contract 等适用的结构信息，支撑 UI、CLI 与开发调试。
-- 区分可执行 Workflow/IR 与持久化元数据；不负责代码部署、分发及自动版本迁移。
+- 根据实际数据类型、结构、引用及使用需求设计 Host 默认 Codec 的 API、格式、类型支持、扩展和失败语义。
+- 保留 Core 原生数据契约，不要求所有消费路径编码；不预设复杂通用序列化框架。内容共享/去重仅在 Phase 1.6 明确需求后进入相应设计。
 
-## 7. Phase 4 — Host Management
+### 2.2 Storage Contract 与数据所有权
 
-目标：组合 Registry、Storage 和 Events，形成可嵌入、面向单 Worker 的完整 Host SDK。
+- 确定记录读写、查询、分页、过滤、删除、批量操作、事务与资源生命周期契约。
+- 明确历史一致性、原生引用与编码/隔离边界、查询结果所有权及错误处理；考虑 Phase 3 的写入/订阅需求。
+- 考虑产品扩展数据库表和事务的方式，不提前建设复杂通用数据库抽象。
 
-### 4.1 Invocation 管理与控制
+### 2.3 MemoryStorage
 
-- 实现 Invocation 创建、持有、查询、运行、后台执行、等待结果及 Task 管理。
-- 基于 Core 提供 Run、Pause、Cancel、Respond、Resume 等控制能力，管理当前 Host 的执行所有权。
-- 建立基本 Host 生命周期；不重复实现 Core 状态机。
+- 实现默认 MemoryStorage 和查询，验证历史默认保留、显式清理、业务对象与所有权契约。
+- 作为后续实现的行为对照，差异以已确认的存储契约为准。
 
-### 4.2 恢复与驻留管理
+### 2.4 DatabaseStorage
 
-- 实现稳定边界原生 Checkpoint 提取、外部编码保存、读取解码、Load/Unload 及终态 Invocation 对象释放；不经过 Event Handler。
-- 确定恢复、保存和卸载失败的行为，保留历史记录，不产生第二套 RuntimeState；明确旧 Checkpoint 与既存历史的关系，以及终态结果不使用 Checkpoint。当前 Core 无 Fork API，不在此阶段自行补出该语义。
-- 暂不内置自动卸载、LRU 或定时清理策略。
+- 基于 SQLAlchemy ORM，支持 SQLite / PostgreSQL。
+- 依据功能数据模型和访问模式确定表结构、索引、连接、事务、读写与批量写入。
+- 不在本阶段实现自动缓冲或后台 Event Writer；数据库模式不要求完整内存历史副本。
 
-### 4.3 Host 生命周期与统一查询
+## 6. Phase 3 — Events Implementation
 
-- 完善 Host 启停、Task 与资源管理、待写入数据处理、存储关闭及 flush 协调。
-- 完善可执行 Registry、实时 Invocation、历史记录、Event、Result 与 Checkpoint 的查询接口，明确实时状态和已保存事实的区别。
-- 生命周期约束从 4.1 开始设计，本阶段负责整体收口。
+目标：实现 Phase 1.3 的 Event 功能契约并组合 Phase 2 的存储能力。实现细节及验收标准须确认，不改变既有 Core 语义。
+
+### 3.1 Event Handler 与分发
+
+- 接入 Core 独立 Handler 与 runtime_event_level，支持各自配置、Storage 交付及外部消费者；先以 MemoryStorage 验证行为。
+- 覆盖构造期间交付、按需采集、同步 Handler 异常隔离与独立序号。
+
+### 3.2 Buffer 与 Writer
+
+- 落实编码/隔离时机、Writer 并发、批量、Buffer 上限、Backpressure、错误、重试及 flush 契约。
+- 实现数据库批量写入与提交后的临时数据释放。
+
+### 3.3 实时订阅与历史查询一致性
+
+- 实现已确认的实时交付、历史查询、增量查询、断线重连与订阅取消语义，支撑未来 Server、CLI、Agent App，不引入分布式消息总线。
+
+### 3.4 Event 性能验证
+
+- 正式验证高频 Stream、Map、多 Invocation、写入性能、积压、内存驻留和释放、失败与关闭行为。
+- 记录可复现基准、实际结果与限制。
+
+## 7. Phase 4 — Host Implementation
+
+目标：组合 Registry、Storage、Events，形成可嵌入的单 Worker Host SDK，按 Phase 1 已确认的语义实现。
+
+### 4.1 Workflow Registry
+
+实现注册、注销、查询、ID + Version 管理、编译缓存、Graph Metadata 和 Storage 集成。
+
+### 4.2 Invocation、Task、Result 与执行控制
+
+实现创建、持有、运行、后台执行、等待、查询、结果保存和执行控制，管理 Host 执行所有权，不重复 Core 状态机。
+
+### 4.3 Checkpoint、Recovery 与 Residency
+
+实现稳定边界原生 Checkpoint 提取、编码保存、读取解码、Load/Unload、恢复与终态对象释放；按已确认契约处理错误和历史关联。
+
+### 4.4 Lifecycle 与统一 Query API
+
+实现 Host 启停、Task 与资源管理、flush 与关闭协调，完善 Registry、实时 Invocation、历史记录、Event、Result、Checkpoint 的查询。生命周期约束在前置阶段即须遵守，本阶段整体收口。
 
 ## 8. Phase 5 — Integration & Performance
 
@@ -116,9 +164,10 @@ Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3
 
 按根 AGENTS.md 完成适用的 Package、隔离及 Workspace 测试、Lint、Format、Build 和可复现 Benchmark，记录实际结果、基线与限制。正式验收及合并 main 须经负责人确认。
 
-## 9. 范围约束与阶段管理
+## 9. 范围约束与文档维护
 
 - Host 仅提供创建、查询、控制和等待多个 Invocation 的通用能力；不内置父子关系、Spawn/Await 编排协议或跨 Worker 路由。
-- Session、Conversation、LLM/Tool/Skills、用户权限、Cron、Worker 与分布式调度、Server、CLI、UI、Evaluation 均不属于本路线图。Artifact Store 和自动故障恢复按未来实际需求另行讨论；不引入 Event Replay 恢复。
-- 每阶段详细设计确认后，先更新 DESIGN、必要的 DECISIONS 及对应 requirements，再进入实现。ROADMAP 只记录范围、进度与验收状态；不替代详细功能契约。
-- Coding Agent 记录实现与验证报告，Plan/Review Agent 维护路线图；仅负责人确认后标记验收。
+- Session、Conversation、LLM/Tool/Skills、用户权限、Cron、Worker 与分布式调度、Server、CLI、UI、Evaluation 均不属于本路线图。Artifact Store 和自动故障恢复不作为已确认功能；内容去重需求在 1.6 评估，不引入 Event Replay 恢复。
+- 不等待整个 Phase 结束才落文档。每个重要功能或数据语义获得负责人确认后，及时更新 DESIGN，必要时追加 DECISIONS；明确标记未决提案。
+- 进入每个实现阶段前，根据已确认设计创建对应 requirements，明确增量范围与验收标准。ROADMAP 记录范围、进度与验收，不替代功能契约。Phase 1 为设计阶段，不因路线图更新而授权生产代码实现。
+- Coding Agent 记录实现与验证报告，Plan/Review Agent 维护路线图；仅负责人确认后标记验收。保留历史要求、审查和报告，不用新设计重写历史证据。
