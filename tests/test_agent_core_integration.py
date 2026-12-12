@@ -30,7 +30,6 @@ from autoagent.core import (
     Invocation,
     Node,
     Operator,
-    RuntimeEvent,
     Stream,
     StreamContext,
     UserEvent,
@@ -48,17 +47,10 @@ class WeatherAnswer(BaseModel):
 
 
 class _ChunkCollector:
-    runtime_event_enabled = False
-    user_event_enabled = True
-    runtime_level = "basic"
-
     def __init__(self) -> None:
         self.events: list[tuple[str, Any]] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
-        raise AssertionError("Runtime events disabled in this test.")
-
-    def append_user_event(self, event: UserEvent) -> None:
+    def __call__(self, event: UserEvent) -> None:
         self.events.append((event.type, event.data))
 
 
@@ -270,7 +262,7 @@ async def test_streaming_llm_chunks_reduced_to_llm_response_in_core_workflow() -
             )
         return None
 
-    sink = _ChunkCollector()
+    collector = _ChunkCollector()
     workflow = Workflow(
         id="llm-stream-flow",
         nodes=(
@@ -289,11 +281,11 @@ async def test_streaming_llm_chunks_reduced_to_llm_response_in_core_workflow() -
         model="gpt-5",
         input=[LLMMessage(role="user", content=[TextContent(text="Say hello.")])],
     )
-    result = await Invocation(workflow, input=req, event_sink=sink).run()
+    result = await Invocation(workflow, input=req, user_event_handler=collector).run()
 
     assert result.state.status == "completed"
     assert result.outputs["consume"] == "Hello from stream!"
-    assert sink.events == [
+    assert collector.events == [
         ("llm_delta", {"kind": "reasoning", "delta": "Planning reply"}),
         ("llm_delta", {"kind": "text", "delta": "Hello "}),
         ("llm_delta", {"kind": "text", "delta": "from stream!"}),

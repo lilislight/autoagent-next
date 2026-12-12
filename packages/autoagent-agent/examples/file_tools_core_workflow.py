@@ -20,7 +20,6 @@ from autoagent.core import (
     Node,
     Operator,
     OutputBindingContext,
-    RuntimeEvent,
     UserEvent,
     UserEventContext,
     UserEvents,
@@ -32,21 +31,6 @@ from autoagent.core import (
 class ToolExecution(BaseModel):
     result: LLMToolResult
     file_changes: list[FileChange]
-
-
-class Recorder:
-    runtime_event_enabled = False
-    user_event_enabled = True
-    runtime_level = "standard"
-
-    def __init__(self) -> None:
-        self.events: list[UserEvent] = []
-
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
-        raise AssertionError("Runtime event collection is disabled")
-
-    def append_user_event(self, event: UserEvent) -> None:
-        self.events.append(event)
 
 
 async def run_file_calls(
@@ -80,9 +64,7 @@ async def run_file_calls(
             type="file.changed",
             data={
                 "tool_call_id": execution.result.call_id,
-                "changes": [
-                    change.model_dump(mode="json") for change in execution.file_changes
-                ],
+                "changes": [change.model_dump() for change in execution.file_changes],
             },
         )
 
@@ -113,10 +95,12 @@ async def run_file_calls(
         ),
         (Edge("collect", "execute", "conversation"),),
     )
-    sink = Recorder()
-    result = await Invocation(workflow, input=calls, event_sink=sink).run()
+    events: list[UserEvent] = []
+    result = await Invocation(
+        workflow, input=calls, user_event_handler=events.append
+    ).run()
     assert result.state.status == "completed", result.errors
-    return result.outputs["conversation"], sink.events
+    return result.outputs["conversation"], events
 
 
 async def main() -> None:

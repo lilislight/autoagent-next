@@ -1,6 +1,7 @@
 """Regression coverage for failure routing in legal shared-Header loops."""
 
 import asyncio
+import pickle
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -343,14 +344,15 @@ async def test_failed_entry_survives_stable_boundary_before_sibling_switch(
         elif restore == "from_checkpoint":
             invocation = Invocation.from_checkpoint(graph, invocation.checkpoint())
         elif restore == "process":
-            checkpoint_path = tmp_path / "failed-entry.json"
-            checkpoint_path.write_text(invocation.checkpoint(), encoding="utf-8")
+            checkpoint_path = tmp_path / "failed-entry.pickle"
+            checkpoint_path.write_bytes(pickle.dumps(invocation.checkpoint()))
             invocation.unload()
             child = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-c",
                 """
 import asyncio
+import pickle
 import sys
 from pathlib import Path
 
@@ -359,7 +361,7 @@ from test_correctness_scheduler import Invocation, _parked_sibling_graph, assert
 
 async def resume():
     called = []
-    data = Path(sys.argv[2]).read_text(encoding="utf-8")
+    data = pickle.loads(Path(sys.argv[2]).read_bytes())
     inv = Invocation.from_checkpoint(_parked_sibling_graph(called), data)
     assert inv.id == sys.argv[3] and inv.result.state.status == sys.argv[4]
     [sid] = inv.result.state.suspensions

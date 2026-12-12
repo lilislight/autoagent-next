@@ -14,8 +14,8 @@ from .errors import ErrorInfo
 from .events import (
     _EMPTY,
     _NO_DATA,
-    EventSink,
     RuntimeEvent,
+    RuntimeEventHandler,
     RuntimeEventLevel,
     RuntimeEventTiming,
     RuntimeEventType,
@@ -30,7 +30,7 @@ from .scheduler.models import (
     SchedulerDelta,
 )
 
-_logger = logging.getLogger("autoagent.core.events.sink")
+_logger = logging.getLogger("autoagent.core.events.handler")
 
 
 def exception_message(error: BaseException) -> str:
@@ -63,27 +63,55 @@ def seconds_ns(seconds: float) -> int:
     return whole * 1_000_000_000 + round((seconds - whole) * 1_000_000_000)
 
 
+def activation_fields(activation: Activation) -> dict[str, Any]:
+    return {
+        "edge_id": activation.edge_id,
+        "source_occurrence_id": activation.source_occurrence_id,
+    }
+
+
+def resolution_fields(resolution: EdgeResolution) -> dict[str, Any]:
+    activation = resolution.activation
+    return {
+        "edge_id": resolution.edge_id,
+        "target_node_id": resolution.target_node_id,
+        "target_scope": resolution.target_scope,
+        "activation": None if activation is None else activation_fields(activation),
+        "failed": resolution.failed,
+    }
+
+
+def boundary_fields(boundary: LoopBoundaryResolution) -> dict[str, Any]:
+    activation = boundary.activation
+    return {
+        "loop_region_id": boundary.loop_region_id,
+        "loop_scope": boundary.loop_scope,
+        "edge_id": boundary.edge_id,
+        "activation": None if activation is None else activation_fields(activation),
+    }
+
+
 class EventRecorder:
     __slots__ = (
         "cancel_reason",
         "created_ns",
         "full",
+        "handler",
         "invocation_id",
         "nodes",
         "overhead_ns",
         "ready",
         "sequence",
-        "sink",
         "standard",
     )
 
     def __init__(
-        self, invocation_id: str, sink: EventSink, level: RuntimeEventLevel
+        self, invocation_id: str, handler: RuntimeEventHandler, level: RuntimeEventLevel
     ) -> None:
         self.created_ns = monotonic_ns()
         self.standard = level != "basic"
         self.full = level == "full"
-        self.sink = sink
+        self.handler = handler
         self.invocation_id = invocation_id
         self.sequence = 0
         self.overhead_ns = 0
@@ -114,6 +142,7 @@ class EventRecorder:
             started = monotonic_ns()
         previous_overhead = self.overhead_ns
         self.sequence += 1
+        has_data = data is not _NO_DATA
         event = RuntimeEvent(
             self.invocation_id,
             self.sequence,
@@ -125,14 +154,15 @@ class EventRecorder:
             else _EMPTY
             if payload is None
             else payload,
-            data,
+            data if has_data else None,
+            has_data,
         )
         try:
-            call_hook(self.sink.append_runtime_event, event)
-        except Exception as exc:  # noqa: BLE001 - Sink code owns delivery failures.
+            call_hook(self.handler, event)
+        except Exception as exc:  # noqa: BLE001 - The handler owns delivery failures.
             try:
                 _logger.error(
-                    "Runtime Event sink failed for %s #%d (%s): %s: %s",
+                    "Runtime Event handler failed for %s #%d (%s): %s: %s",
                     self.invocation_id,
                     event.sequence,
                     event_type,
@@ -142,7 +172,7 @@ class EventRecorder:
             except Exception:  # noqa: BLE001, S110 - Best-effort reporting.
                 pass
         finally:
-            # A sink may synchronously respond to a just-registered suspension.
+            # A handler may synchronously respond to a just-registered suspension.
             finished = monotonic_ns()
             duration = finished - started
             if node is not None:
@@ -160,7 +190,12 @@ class EventRecorder:
             queued = self.ready.pop(key, None)
             if queued is not None:
                 queue = RuntimeEventTiming(queue_ns=now - queued)
-        trace.emit("NodeStarted", {"incoming": incoming}, timing=queue, started=now)
+        trace.emit(
+            "NodeStarted",
+            {"incoming": tuple(activation_fields(item) for item in incoming)},
+            timing=queue,
+            started=now,
+        )
 
     def end_node(
         self,
@@ -480,8 +515,14 @@ class RoutingTrace:
                 "scope": self.key[1],
                 "evaluated": MappingProxyType(self.evaluations),
                 "committed": self.committed,
-                "resolutions": self.resolutions if self.committed else (),
-                "boundaries": self.boundaries if self.committed else (),
+                "resolutions": tuple(
+                    resolution_fields(item) for item in self.resolutions
+                )
+                if self.committed
+                else (),
+                "boundaries": tuple(boundary_fields(item) for item in self.boundaries)
+                if self.committed
+                else (),
             },
             timing=timing,
             started=now,

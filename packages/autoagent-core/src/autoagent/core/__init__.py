@@ -1,27 +1,27 @@
 """Core package for AutoAgent."""
 
-from .codec import Codec
 from .compiler import WorkflowCompiler, WorkflowIR
 from .contract import OperatorContract
 from .errors import (
     AutoAgentError,
+    CheckpointError,
     ContractError,
     ErrorInfo,
     InvocationControlError,
     LoopControlError,
-    SerializationError,
     UnitTimeoutError,
     WorkflowCompileError,
     WorkflowNoOutput,
     WorkflowStalled,
 )
 from .events import (
-    EventSink,
-    LoggingEventSink,
     RuntimeEvent,
+    RuntimeEventHandler,
     RuntimeEventLevel,
     RuntimeEventTiming,
     RuntimeEventType,
+    log_runtime_event,
+    log_user_event,
 )
 from .operator import Operator
 from .runtime import (
@@ -32,11 +32,13 @@ from .runtime import (
     SuspensionID,
     SuspensionInfo,
 )
+from .scheduler.models import LoopIteration
 from .suspension import RuntimeAPI, Suspension
 from .user_events import (
     UserEvent,
     UserEventContext,
     UserEventHandler,
+    UserEventHandlerKind,
     UserEventMapper,
     UserEventPhase,
     UserEvents,
@@ -72,14 +74,13 @@ __all__ = [
     "Aggregation",
     "AggregationContext",
     "AutoAgentError",
-    "Codec",
+    "CheckpointError",
     "Condition",
     "ConditionContext",
     "ContextPatch",
     "ContractError",
     "Edge",
     "ErrorInfo",
-    "EventSink",
     "FailurePolicy",
     "InputMapping",
     "InputMappingContext",
@@ -89,8 +90,8 @@ __all__ = [
     "InvocationResult",
     "InvocationState",
     "InvocationStatus",
-    "LoggingEventSink",
     "LoopControlError",
+    "LoopIteration",
     "Map",
     "Node",
     "Operator",
@@ -100,10 +101,10 @@ __all__ = [
     "RetryPolicy",
     "RuntimeAPI",
     "RuntimeEvent",
+    "RuntimeEventHandler",
     "RuntimeEventLevel",
     "RuntimeEventTiming",
     "RuntimeEventType",
-    "SerializationError",
     "Stream",
     "StreamContext",
     "StreamReducer",
@@ -116,6 +117,7 @@ __all__ = [
     "UserEvent",
     "UserEventContext",
     "UserEventHandler",
+    "UserEventHandlerKind",
     "UserEventMapper",
     "UserEventPhase",
     "UserEventSpec",
@@ -127,4 +129,6 @@ __all__ = [
     "WorkflowNoOutput",
     "WorkflowStalled",
     "__version__",
+    "log_runtime_event",
+    "log_user_event",
 ]

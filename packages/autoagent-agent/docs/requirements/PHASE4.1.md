@@ -101,7 +101,7 @@ on_change 是可选同步回调，在文件操作实际成功及释放锁之后�
 
 Diff 优先复用 V2 difflib.unified_diff，使用简单有界计算：小型普通文本生成标准 unified diff（含无尾换行标记），大文本、密集改写或复杂比较在合理预算内提供紧凑 diff，无法保证时直接提供摘要及明确省略/截断标志；不要求完整大文件 diff，不要求强行生成精确行数（未知为 None），不为此实现专用 diff 算法、两套引擎或全文重复计算。文本创建/删除可用空内容比较，二进制/目录/移动/复制可无文本 diff。LLM 与 UI 输出预算独立，尽量共享计算；没有回调时无额外 UI Diff。可选 Diff 失败不得改变文件操作成功与否；截断 diff 仅供展示，不冒充可应用 patch。
 
-独立用法：`FileTools("/project", on_change=SimpleQueue().put)`（消费者持有队列）。Core 组合示例保留：上层以 ContextVar 为每次 Tool Call 收集 FileChange，to_thread 传播 context，Operator 返回 result 与 file_changes，OutputBinding 只将 result 放入 Conversation，UserEvents.call_output mapper 产生 UserEventSpec(type="file.changed", data={"tool_call_id": ..., "changes": ...})。Core 信封仅 invocation_id/sequence/timestamp/type/data；业务按需提供其他字段。实现独立与真实 Core 示例/测试即可，不新增通用 ToolContext/EventBus/Agent Loop。取消后 Operator 可能无 call_output；已成功提交的文件变化尽可能通知，可靠审计由独立外部消费者负责，不保证全局顺序、持久化或 exactly-once。
+独立用法：`FileTools("/project", on_change=SimpleQueue().put)`（消费者持有队列）。Core 组合示例保留：上层以 ContextVar 为每次 Tool Call 收集 FileChange，to_thread 传播 context，Operator 返回 result 与 file_changes，OutputBinding 只将 result 放入 Conversation，UserEvents.call_output mapper 产生 UserEventSpec(type="file.changed", data={"tool_call_id": ..., "changes": ...})。Core 信封仅 invocation_id/sequence/timestamp/type/data；业务按需提供其他字段。基于已合入的 Core External Interface Simplification（main eca12dd），通过 Invocation(..., user_event_handler=handle_user_event) 绑定同步 Callable（例如 events.append）；未绑定 Handler 时不执行 User Mapper。不得使用已删除的 EventSink、event_sink、user_event_enabled 或 event.kind/payload，也不需要 Core Codec 或 JSON 转换层。实现独立与真实 Core 示例/测试即可，不新增通用 ToolContext/EventBus/Agent Loop。取消后 Operator 可能无 call_output；已成功提交的文件变化尽可能通知，可靠审计由独立外部消费者负责，不保证全局顺序、持久化或 exactly-once。
 
 ## 10. V2 直接复用路线
 
@@ -128,5 +128,5 @@ Diff 优先复用 V2 difflib.unified_diff，使用简单有界计算：小型普
 - 并发同目标、等待锁取消、提交前取消、批量操作取消边界；回调实际变更/无变化/失败、锁外调用、异常隔离、有界 Diff/无尾换行和无需 diff 时正常操作；ContextVar 并行独立及真实 Core type/data 集成。验证 PNG 经两 Adapter 的编码。
 - 重点验证旧实现失败案例：理论巨大扩张不分配结果，合法高密度等长/缩短替换不产生巨量对象；病理 glob/include 不长时间卡住；可选 Diff 不阻止写入；正常大小文本及大文件扫描的内存/性能。只需代表性、可重复的基准与证据，不做独立 benchmark 框架。
 - 不引入 CLI/平台专用依赖；Linux、Windows、macOS 为目标平台，至少提供可执行跨平台测试，优先验证实际 Windows junction/目录 symlink；未运行平台/真实 API 必须诚实披露，不以模拟宣称实机通过。
-- 依 AGENTS.md 执行 uv sync --all-packages、包内及隔离包 pytest、全量 pytest、ruff check/format、uv build --package autoagent-agent、示例。旧 Core type/data 引起的现有集成测试兼容修改可独立修复，不改 Core 公共契约。
+- 依 AGENTS.md 执行 uv sync --all-packages、包内及隔离包 pytest、全量 pytest、ruff check/format、uv build --package autoagent-agent、示例。既有 Agent/Provider 集成测试已按 Core type/data 和 user_event_handler 迁移；新示例及测试沿用当前接口，不改 Core 公共契约。
 - 中文实现报告记录：V2 实际复用位置、删掉的复杂度、源码规模与偏离千行量级的理由、依赖、验证结果、实际限制。验收依据功能正确性、成熟度和可维护性，不以 LOC 或测试数量作为唯一指标。Coding Agent 不自行修改正式设计/需求或宣布验收。

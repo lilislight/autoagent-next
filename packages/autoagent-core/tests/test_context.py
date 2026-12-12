@@ -31,19 +31,21 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 
+from .event_helpers import handlers
+
 
 class FullEventRecorder:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
     runtime_level: RuntimeEventLevel = "full"
 
     def __init__(self) -> None:
         self.events: list[RuntimeEvent] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.events.append(event)
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         pytest.fail("User Event collection is disabled.")
 
 
@@ -283,7 +285,7 @@ async def test_patch_set_delete_none_empty_missing_and_duplicate_deletes_and_eve
         workflow,
         input=1,
         context={"kept": 1, "drop": "x", "also_drop": "y", "untouched": "ok"},
-        event_sink=sink,
+        **handlers(sink),
     ).run()
     assert result.state.status == "completed", result.errors
 
@@ -343,11 +345,11 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
     order: list[str] = []
 
     class WatchFailure:
-        runtime_event_enabled = True
-        user_event_enabled = False
+        collect_runtime = True
+        collect_user = False
         runtime_level: RuntimeEventLevel = "basic"
 
-        def append_runtime_event(self, event: RuntimeEvent) -> None:
+        def record_runtime(self, event: RuntimeEvent) -> None:
             if (
                 event.event_type == "NodeFailed"
                 and event.payload.get("node_id") == "bad"
@@ -355,7 +357,7 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
                 order.append("bad_failed")
                 bad_failed.set()
 
-        def append_user_event(self, event: UserEvent) -> None:
+        def record_user(self, event: UserEvent) -> None:
             pytest.fail("User Event collection is disabled.")
 
     def bad_bind(ctx: OutputBindingContext) -> Any:
@@ -422,7 +424,7 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
         workflow,
         input=1,
         context={"drop": "stay", "orig": 1},
-        event_sink=WatchFailure(),
+        **handlers(WatchFailure()),
     ).run()
     assert result.state.status == "failed"
     assert len(result.errors) == 1
@@ -437,18 +439,18 @@ async def test_invalid_patch_fail_fast_stops_peer_and_preserves_context() -> Non
     observed_after_failure: list[dict[str, Any]] = []
 
     class CaptureOnFail:
-        runtime_event_enabled = True
-        user_event_enabled = False
+        collect_runtime = True
+        collect_user = False
         runtime_level: RuntimeEventLevel = "basic"
 
-        def append_runtime_event(self, event: RuntimeEvent) -> None:
+        def record_runtime(self, event: RuntimeEvent) -> None:
             if (
                 event.event_type == "NodeFailed"
                 and event.payload.get("node_id") == "bad"
             ):
                 observed_after_failure.append(dict(state.context))
 
-        def append_user_event(self, event: UserEvent) -> None:
+        def record_user(self, event: UserEvent) -> None:
             pytest.fail("User Event collection is disabled.")
 
     async def slow_peer(value: int) -> int:
@@ -474,7 +476,7 @@ async def test_invalid_patch_fail_fast_stops_peer_and_preserves_context() -> Non
         failure_policy="fail_fast",
     )
     inv = Invocation(
-        wf, input=1, context={"drop": "stay", "orig": 1}, event_sink=CaptureOnFail()
+        wf, input=1, context={"drop": "stay", "orig": 1}, **handlers(CaptureOnFail())
     )
     state = inv._state
     assert state is not None

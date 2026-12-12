@@ -1,0 +1,114 @@
+{
+  "source_tree": "d1bc8f290313157269120fd36192443fe9b99ec3",
+  "checkpoint_kind": "native",
+  "python": "3.12.16",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+  "warmups": 1,
+  "repeats": 7,
+  "cases": {
+    "map-100-payload-256": {
+      "size": 100,
+      "payload_bytes_per_unit": 256,
+      "max_concurrency": 16,
+      "samples": [
+        {
+          "checkpoint_ns": 77463,
+          "unload_ns": 10593,
+          "load_ns": 183186
+        },
+        {
+          "checkpoint_ns": 74028,
+          "unload_ns": 10413,
+          "load_ns": 177198
+        },
+        {
+          "checkpoint_ns": 61136,
+          "unload_ns": 9720,
+          "load_ns": 175082
+        },
+        {
+          "checkpoint_ns": 66887,
+          "unload_ns": 9687,
+          "load_ns": 174113
+        },
+        {
+          "checkpoint_ns": 69519,
+          "unload_ns": 9749,
+          "load_ns": 174862
+        },
+        {
+          "checkpoint_ns": 67198,
+          "unload_ns": 9711,
+          "load_ns": 187090
+        },
+        {
+          "checkpoint_ns": 60545,
+          "unload_ns": 9679,
+          "load_ns": 195070
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 67198,
+        "unload_ns": 9720,
+        "load_ns": 177198
+      },
+      "memory": {
+        "tracked_parked_bytes": 155709,
+        "tracked_unloaded_bytes": 110565,
+        "tracked_peak_bytes": 156589
+      }
+    },
+    "map-5000-payload-1024": {
+      "size": 5000,
+      "payload_bytes_per_unit": 1024,
+      "max_concurrency": 16,
+      "samples": [
+        {
+          "checkpoint_ns": 3620867,
+          "unload_ns": 402565,
+          "load_ns": 8423310
+        },
+        {
+          "checkpoint_ns": 3405245,
+          "unload_ns": 445526,
+          "load_ns": 8499984
+        },
+        {
+          "checkpoint_ns": 3336596,
+          "unload_ns": 419695,
+          "load_ns": 8582838
+        },
+        {
+          "checkpoint_ns": 3310379,
+          "unload_ns": 423943,
+          "load_ns": 8469680
+        },
+        {
+          "checkpoint_ns": 3077193,
+          "unload_ns": 431552,
+          "load_ns": 8492811
+        },
+        {
+          "checkpoint_ns": 3101094,
+          "unload_ns": 439480,
+          "load_ns": 8697172
+        },
+        {
+          "checkpoint_ns": 3051537,
+          "unload_ns": 423560,
+          "load_ns": 8757634
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 3310379,
+        "unload_ns": 423943,
+        "load_ns": 8499984
+      },
+      "memory": {
+        "tracked_parked_bytes": 11045709,
+        "tracked_unloaded_bytes": 9264453,
+        "tracked_peak_bytes": 11046589
+      }
+    }
+  }
+}

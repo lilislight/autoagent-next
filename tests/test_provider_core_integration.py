@@ -29,7 +29,6 @@ from autoagent.core import (
     Invocation,
     Node,
     Operator,
-    RuntimeEvent,
     Stream,
     StreamContext,
     UserEvent,
@@ -116,18 +115,11 @@ class _LLMResponseReducer:
         return state
 
 
-class _DeltaSink:
-    runtime_event_enabled = False
-    user_event_enabled = True
-    runtime_level = "basic"
-
+class _DeltaCollector:
     def __init__(self) -> None:
         self.deltas: list[str] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
-        raise AssertionError("Runtime events disabled")
-
-    def append_user_event(self, event: UserEvent) -> None:
+    def __call__(self, event: UserEvent) -> None:
         if isinstance(event.data, str):
             self.deltas.append(event.data)
 
@@ -184,7 +176,7 @@ async def test_http_provider_standard_and_streaming_in_core_workflows() -> None:
                 return UserEventSpec("delta", ctx.value.delta)
             return None
 
-        sink = _DeltaSink()
+        collector = _DeltaCollector()
         stream_workflow = Workflow(
             id="http-provider-stream",
             nodes=(
@@ -203,8 +195,8 @@ async def test_http_provider_standard_and_streaming_in_core_workflows() -> None:
             input=[LLMMessage(role="user", content=[TextContent(text="stream")])],
         )
         stream_res = await Invocation(
-            stream_workflow, input=stream_req, event_sink=sink
+            stream_workflow, input=stream_req, user_event_handler=collector
         ).run()
         assert stream_res.state.status == "completed"
         assert stream_res.outputs["consume"] == "demo-2:Core + HTTP!"
-        assert sink.deltas == ["Core ", "+ HTTP!"]
+        assert collector.deltas == ["Core ", "+ HTTP!"]

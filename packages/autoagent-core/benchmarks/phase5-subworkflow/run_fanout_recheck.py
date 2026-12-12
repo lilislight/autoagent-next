@@ -35,7 +35,7 @@ def main() -> None:
         "large_object_fanout_32",
         "off",
         32,
-        lambda sink: Invocation(workflow, input=data, event_sink=sink).run(),
+        lambda _: Invocation(workflow, input=data).run(),
         verify,
         warmups=3,
         repeats=30,

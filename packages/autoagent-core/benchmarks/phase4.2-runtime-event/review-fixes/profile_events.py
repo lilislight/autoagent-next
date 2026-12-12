@@ -42,8 +42,8 @@ def workloads():
 
 
 class MeasuredSink:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
 
     def __init__(self, level: str) -> None:
         self.level = self.runtime_level = level
@@ -56,21 +56,26 @@ class MeasuredSink:
         self.counts[kind] += 1
         self.append_ns[kind] += monotonic_ns() - started
 
-    append_runtime_event = append
+    record_runtime = append
 
-    def append_user_event(self, event: object) -> None:
+    def record_user(self, event: object) -> None:
         raise AssertionError("User Event collection is disabled.")
 
 
 async def profile_case(ir, value, expected, level: str, repeats: int) -> dict:
     async def run(sink) -> None:
-        invocation = Invocation(ir, input=value, event_sink=sink)
+        invocation = Invocation(
+            ir,
+            input=value,
+            runtime_event_handler=sink.record_runtime if sink is not None else None,
+            runtime_event_level="standard" if sink is None else sink.runtime_level,
+        )
         result = await invocation.run()
         assert result.outputs == expected
 
     class CounterSink:
-        runtime_event_enabled = True
-        user_event_enabled = False
+        collect_runtime = True
+        collect_user = False
 
         def __init__(self, level: str) -> None:
             self.level = self.runtime_level = level
@@ -79,9 +84,9 @@ async def profile_case(ir, value, expected, level: str, repeats: int) -> dict:
         def append(self, event: RuntimeEvent) -> None:
             self.counts[event.event_type] += 1
 
-        append_runtime_event = append
+        record_runtime = append
 
-        def append_user_event(self, event: object) -> None:
+        def record_user(self, event: object) -> None:
             raise AssertionError("User Event collection is disabled.")
 
     def sink():

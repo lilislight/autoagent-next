@@ -128,17 +128,17 @@ class CountingSink:
     def __init__(
         self, *, runtime_level: str | None = None, user_enabled: bool = False
     ) -> None:
-        self.runtime_event_enabled = runtime_level is not None
-        self.user_event_enabled = user_enabled
+        self.collect_runtime = runtime_level is not None
+        self.collect_user = user_enabled
         self.runtime_level = runtime_level or "basic"
         self.runtime_counts: Counter[str] = Counter()
         self.user_counts: Counter[str] = Counter()
 
-    def append_runtime_event(self, event: Any) -> None:
+    def record_runtime(self, event: Any) -> None:
         self.runtime_counts[event.event_type] += 1
 
-    def append_user_event(self, event: Any) -> None:
-        self.user_counts[event.phase] += 1
+    def record_user(self, event: Any) -> None:
+        self.user_counts[event.type] += 1
 
 
 def current_rss_bytes() -> int:
@@ -766,7 +766,11 @@ async def run_once(
     if context is not None:
         kwargs["context"] = context
     if sink is not None:
-        kwargs["event_sink"] = sink
+        kwargs.update(
+            runtime_event_handler=sink.record_runtime if sink.collect_runtime else None,
+            user_event_handler=sink.record_user if sink.collect_user else None,
+            runtime_event_level=sink.runtime_level,
+        )
     inv = Invocation(ir, **kwargs)
     result = await inv.run()
     while result.state.status == "suspended":

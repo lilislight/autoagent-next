@@ -2,16 +2,18 @@
 
 import asyncio
 import logging
+from functools import partial
 
 from autoagent.core import (
     Invocation,
-    LoggingEventSink,
     Node,
     Operator,
     UserEventContext,
     UserEvents,
     UserEventSpec,
     Workflow,
+    log_runtime_event,
+    log_user_event,
 )
 
 
@@ -31,12 +33,14 @@ async def main() -> None:
     )
     workflow = Workflow("double", (node,), ())
     # Standard includes operator calls. Full also logs business data.
-    sink = LoggingEventSink(
-        runtime_level="standard",
-        logger=logging.getLogger("example.workflow"),
-        log_level=logging.INFO,
-    )
-    result = await Invocation(workflow, input=21, event_sink=sink).run()
+    logger = logging.getLogger("example.workflow")
+    result = await Invocation(
+        workflow,
+        input=21,
+        runtime_event_handler=partial(log_runtime_event, logger=logger),
+        user_event_handler=partial(log_user_event, logger=logger),
+        runtime_event_level="standard",
+    ).run()
     print(result.outputs["result"])
 
 
