@@ -39,7 +39,7 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 以下记录已验收 Core 的实际契约，不代表新增 Host 实现决策。
 
 - Checkpoint 是带独立结构版本的原生 dict，包含复合 Key、tuple、set、公开 Core 类型以及业务对象；仅在无 active drive 的 created/paused/suspended 稳定边界获取。运行中和终态不支持 Checkpoint；终态结果单独处理。load/from_checkpoint 需要匹配的 Workflow ID/Version，恢复时重新绑定 Handler 与 level。Core 当前不提供 Fork、运行中 Checkpoint、State Operation 或 Event Replay 恢复 API。
-- Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；具体支持范围待 Phase 1.1 确认。
+- Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；所需类型与引用语义在 Phase 1 各功能域及 1.6 汇总确定，Codec 与 Storage 具体支持契约在 Phase 2 确认。
 - RuntimeEvent 与 UserEvent Handler 为独立同步 Callable；不绑定时不生成相应 Event、不调用相应 Mapper、不推进对应序号。两个序号独立，Checkpoint 保留高水位，恢复不补发历史。RuntimeEvent 有 event_type、payload、timing、has_data/data；UserEvent 仅 invocation_id、sequence、timestamp、type、data。两种 timestamp 为 Unix epoch 微秒；Timing duration 为纳秒。普通 Handler 异常被 Core 隔离并记录，不转为业务失败或 Retry。
 - Invocation 构造期间可同步交付 InvocationCreated；Host 接入需考虑 Invocation 尚未登记时的事件。run/resume 可在稳定边界返回而非必然终态；respond 不主动 drive，watch 是当前观察而非历史事件流。Host 应保留 Core 原有控制和 event loop ownership 语义，不能以后台 Task 状态代替 Invocation 状态。
 - 待设计（不视为批准）：事件接收失败的可见性与持久化状态、序号空洞及从旧 Checkpoint 恢复时的历史冲突、Memory 历史隔离、原生与编码记录的边界、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
@@ -47,3 +47,11 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 ## 5. 上层边界
 
 本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host 或 Storage，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可嵌入 Host 并自行管理业务数据。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
+
+## 6. 功能与数据基础设施的设计依赖
+
+负责人于 2026-12-13 确认（HD-005）：先确定 Host 各功能域的能力、对象关系、数据内容、读写/查询需求、所有权、生命周期及异常语义，再据此设计 Codec、Storage Contract 与数据库表结构。实现顺序仍以数据基础设施为先；不为了编码、数据库或实现便利性改变已确认的合法功能语义。
+
+Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Residency、Host Lifecycle 的详细契约在 Phase 1 逐步补充到本文件；统一数据模型与内容重复需求在 1.6 汇总。具体 Codec 格式、类型注册、Storage API、ORM schema、索引及实现策略在 Phase 2 按确认需求设计；不提前选定 Artifact Store 或通用引用系统。Phase 1 为设计阶段，不编写生产代码。
+
+每个重要结论经负责人确认后及时更新本文件及必要的 DECISIONS，不必等待整个 Phase 完成；未决问题明确标记。实现前形成相应 requirements，阶段范围与进度以 [ROADMAP](ROADMAP.md) 为准。
