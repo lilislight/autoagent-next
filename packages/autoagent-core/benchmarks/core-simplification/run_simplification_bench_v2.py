@@ -84,15 +84,15 @@ class CountingSink:
         runtime_level: RuntimeEventLevel = "basic",
         read_data: bool = False,
     ) -> None:
-        self.runtime_event_enabled = runtime_enabled
-        self.user_event_enabled = user_enabled
+        self.collect_runtime = runtime_enabled
+        self.collect_user = user_enabled
         self.runtime_level = runtime_level
         self.read_data = read_data
         self.runtime_count = 0
         self.user_count = 0
         self.data_reads = 0
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.runtime_count += 1
         if self.read_data and event.has_data:
             data = event.data
@@ -101,8 +101,20 @@ class CountingSink:
             else:
                 self.data_reads += 1
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         self.user_count += 1
+
+
+def _handler_options(collector: CountingSink | None) -> dict[str, Any]:
+    if collector is None:
+        return {}
+    return {
+        "runtime_event_handler": collector.record_runtime
+        if collector.collect_runtime
+        else None,
+        "user_event_handler": collector.record_user if collector.collect_user else None,
+        "runtime_event_level": collector.runtime_level,
+    }
 
 
 def _make_sink(mode: str, *, read_data: bool = False) -> CountingSink | None:
@@ -785,7 +797,7 @@ def main() -> None:
             inv = Invocation(
                 retry_suspend_ir,
                 input={"id": i, "tags": ["a", "b"]},
-                event_sink=sink,
+                **_handler_options(sink),
             )
             first = await inv.run()
             if verify_boundaries:
@@ -806,10 +818,10 @@ def main() -> None:
         sink: CountingSink | None, *, verify_boundaries: bool = False
     ) -> int:
         res = await Invocation(
-            large_fanout_32_ir, input=large_payload_1000, event_sink=sink
+            large_fanout_32_ir, input=large_payload_1000, **_handler_options(sink)
         ).run()
         res_large = await Invocation(
-            large_chain_100_ir, input=large_payload_500, event_sink=sink
+            large_chain_100_ir, input=large_payload_500, **_handler_options(sink)
         ).run()
         if verify_boundaries:
             _assert_completed(res)
@@ -858,7 +870,9 @@ def main() -> None:
             "scalar_chain_2k",
             "off",
             2000,
-            lambda sink: Invocation(scalar_2k_ir, input=0, event_sink=sink).run(),
+            lambda sink: Invocation(
+                scalar_2k_ir, input=0, **_handler_options(sink)
+            ).run(),
             _v_scalar_2k,
             False,
         ),
@@ -866,7 +880,9 @@ def main() -> None:
             "scalar_chain_2k",
             "basic",
             2000,
-            lambda sink: Invocation(scalar_2k_ir, input=0, event_sink=sink).run(),
+            lambda sink: Invocation(
+                scalar_2k_ir, input=0, **_handler_options(sink)
+            ).run(),
             _v_scalar_2k,
             False,
         ),
@@ -874,7 +890,9 @@ def main() -> None:
             "scalar_chain_2k",
             "standard",
             2000,
-            lambda sink: Invocation(scalar_2k_ir, input=0, event_sink=sink).run(),
+            lambda sink: Invocation(
+                scalar_2k_ir, input=0, **_handler_options(sink)
+            ).run(),
             _v_scalar_2k,
             False,
         ),
@@ -882,7 +900,9 @@ def main() -> None:
             "scalar_chain_2k",
             "full",
             2000,
-            lambda sink: Invocation(scalar_2k_ir, input=0, event_sink=sink).run(),
+            lambda sink: Invocation(
+                scalar_2k_ir, input=0, **_handler_options(sink)
+            ).run(),
             _v_scalar_2k,
             False,
         ),
@@ -893,7 +913,7 @@ def main() -> None:
             lambda sink: Invocation(
                 struct_2k_ir,
                 input={"count": 0, "items": [0, 1], "meta": {"step": 0}},
-                event_sink=sink,
+                **_handler_options(sink),
             ).run(),
             _v_struct_2k,
             False,
@@ -905,7 +925,7 @@ def main() -> None:
             lambda sink: Invocation(
                 struct_2k_ir,
                 input={"count": 0, "items": [0, 1], "meta": {"step": 0}},
-                event_sink=sink,
+                **_handler_options(sink),
             ).run(),
             _v_struct_2k,
             False,
@@ -915,7 +935,7 @@ def main() -> None:
             "off",
             100,
             lambda sink: Invocation(
-                large_chain_100_ir, input=large_payload_500, event_sink=sink
+                large_chain_100_ir, input=large_payload_500, **_handler_options(sink)
             ).run(),
             _v_large_chain_100,
             False,
@@ -925,7 +945,7 @@ def main() -> None:
             "full",
             100,
             lambda sink: Invocation(
-                large_chain_100_ir, input=large_payload_500, event_sink=sink
+                large_chain_100_ir, input=large_payload_500, **_handler_options(sink)
             ).run(),
             _v_large_chain_100,
             True,
@@ -935,7 +955,7 @@ def main() -> None:
             "off",
             32,
             lambda sink: Invocation(
-                large_fanout_32_ir, input=large_payload_1000, event_sink=sink
+                large_fanout_32_ir, input=large_payload_1000, **_handler_options(sink)
             ).run(),
             _v_large_fanout_32,
             False,
@@ -945,7 +965,7 @@ def main() -> None:
             "full",
             32,
             lambda sink: Invocation(
-                large_fanout_32_ir, input=large_payload_1000, event_sink=sink
+                large_fanout_32_ir, input=large_payload_1000, **_handler_options(sink)
             ).run(),
             _v_large_fanout_32,
             True,
@@ -954,7 +974,9 @@ def main() -> None:
             "map_1k",
             "off",
             1000,
-            lambda sink: Invocation(map_ir, input=map_1k_items, event_sink=sink).run(),
+            lambda sink: Invocation(
+                map_ir, input=map_1k_items, **_handler_options(sink)
+            ).run(),
             _v_map(1000),
             False,
         ),
@@ -962,7 +984,9 @@ def main() -> None:
             "map_10k",
             "off",
             10_000,
-            lambda sink: Invocation(map_ir, input=map_10k_items, event_sink=sink).run(),
+            lambda sink: Invocation(
+                map_ir, input=map_10k_items, **_handler_options(sink)
+            ).run(),
             _v_map(10_000),
             False,
         ),
@@ -970,7 +994,9 @@ def main() -> None:
             "map_10k",
             "basic",
             10_000,
-            lambda sink: Invocation(map_ir, input=map_10k_items, event_sink=sink).run(),
+            lambda sink: Invocation(
+                map_ir, input=map_10k_items, **_handler_options(sink)
+            ).run(),
             _v_map(10_000),
             False,
         ),
@@ -978,7 +1004,9 @@ def main() -> None:
             "map_10k",
             "standard",
             10_000,
-            lambda sink: Invocation(map_ir, input=map_10k_items, event_sink=sink).run(),
+            lambda sink: Invocation(
+                map_ir, input=map_10k_items, **_handler_options(sink)
+            ).run(),
             _v_map(10_000),
             False,
         ),
@@ -986,7 +1014,9 @@ def main() -> None:
             "map_10k",
             "full",
             10_000,
-            lambda sink: Invocation(map_ir, input=map_10k_items, event_sink=sink).run(),
+            lambda sink: Invocation(
+                map_ir, input=map_10k_items, **_handler_options(sink)
+            ).run(),
             _v_map(10_000),
             False,
         ),
@@ -995,7 +1025,7 @@ def main() -> None:
             "off",
             100_000,
             lambda sink: Invocation(
-                map_ir, input=map_100k_items, event_sink=sink
+                map_ir, input=map_100k_items, **_handler_options(sink)
             ).run(),
             _v_map(100_000),
             False,
@@ -1005,7 +1035,7 @@ def main() -> None:
             "off",
             10_000,
             lambda sink: Invocation(
-                map_agg_ir, input=map_10k_items, event_sink=sink
+                map_agg_ir, input=map_10k_items, **_handler_options(sink)
             ).run(),
             _v_map_agg_10k,
             False,
@@ -1015,7 +1045,7 @@ def main() -> None:
             "off",
             100_000,
             lambda sink: Invocation(
-                stream_dict_ir, input=100_000, event_sink=sink
+                stream_dict_ir, input=100_000, **_handler_options(sink)
             ).run(),
             _v_stream_100k,
             False,
@@ -1025,7 +1055,7 @@ def main() -> None:
             "off",
             100_000,
             lambda sink: Invocation(
-                stream_model_ir, input=100_000, event_sink=sink
+                stream_model_ir, input=100_000, **_handler_options(sink)
             ).run(),
             _v_stream_100k,
             False,
@@ -1035,7 +1065,7 @@ def main() -> None:
             "off",
             10_000,
             lambda sink: Invocation(
-                nested_dto_ir, input=dto_10k_items, event_sink=sink
+                nested_dto_ir, input=dto_10k_items, **_handler_options(sink)
             ).run(),
             _v_nested_dto_10k,
             False,
@@ -1045,7 +1075,7 @@ def main() -> None:
             "full",
             10_000,
             lambda sink: Invocation(
-                nested_dto_ir, input=dto_10k_items, event_sink=sink
+                nested_dto_ir, input=dto_10k_items, **_handler_options(sink)
             ).run(),
             _v_nested_dto_10k,
             False,
@@ -1058,7 +1088,7 @@ def main() -> None:
                 repeated_dag_ir,
                 input=shared_dag,
                 context={"dag": shared_dag},
-                event_sink=sink,
+                **_handler_options(sink),
             ).run(),
             _v_repeated_dag,
             False,
@@ -1068,7 +1098,7 @@ def main() -> None:
             "off",
             200,
             lambda sink: Invocation(
-                ctx_small_ir, input=0, context=ctx_500, event_sink=sink
+                ctx_small_ir, input=0, context=ctx_500, **_handler_options(sink)
             ).run(),
             _v_ctx_small_200,
             False,
@@ -1078,7 +1108,7 @@ def main() -> None:
             "full",
             200,
             lambda sink: Invocation(
-                ctx_small_ir, input=0, context=ctx_500, event_sink=sink
+                ctx_small_ir, input=0, context=ctx_500, **_handler_options(sink)
             ).run(),
             _v_ctx_small_200,
             False,
@@ -1088,7 +1118,7 @@ def main() -> None:
             "off",
             20,
             lambda sink: Invocation(
-                ctx_large_ir, input=0, context={"init": 1}, event_sink=sink
+                ctx_large_ir, input=0, context={"init": 1}, **_handler_options(sink)
             ).run(),
             _v_ctx_large_20,
             False,
@@ -1098,7 +1128,7 @@ def main() -> None:
             "full",
             20,
             lambda sink: Invocation(
-                ctx_large_ir, input=0, context={"init": 1}, event_sink=sink
+                ctx_large_ir, input=0, context={"init": 1}, **_handler_options(sink)
             ).run(),
             _v_ctx_large_20,
             False,
@@ -1140,7 +1170,7 @@ def main() -> None:
             "user+off",
             10_000,
             lambda sink: Invocation(
-                user_event_map_ir, input=map_10k_items, event_sink=sink
+                user_event_map_ir, input=map_10k_items, **_handler_options(sink)
             ).run(),
             _v_user_map_10k,
             False,
@@ -1150,7 +1180,7 @@ def main() -> None:
             "user+standard",
             10_000,
             lambda sink: Invocation(
-                user_event_map_ir, input=map_10k_items, event_sink=sink
+                user_event_map_ir, input=map_10k_items, **_handler_options(sink)
             ).run(),
             _v_user_map_10k,
             False,
@@ -1162,7 +1192,7 @@ def main() -> None:
             lambda sink: Invocation(
                 long_loop_ir,
                 input={"i": 0, "blob": "x" * 4096, "items": [0, 1]},
-                event_sink=sink,
+                **_handler_options(sink),
             ).run(),
             _v_long_loop_2k,
             False,

@@ -33,6 +33,8 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 
+from .event_helpers import handlers
+
 
 def single(operator: Operator, **options: Any) -> Workflow:
     return Workflow("single", (Node("work", operator, **options),), ())
@@ -50,17 +52,17 @@ class Last:
 
 
 class StreamMessages:
-    runtime_event_enabled = False
-    user_event_enabled = True
+    collect_runtime = False
+    collect_user = True
     runtime_level = "basic"
 
     def __init__(self) -> None:
         self.chunks: list[tuple[int, int]] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         pytest.fail("Runtime Event collection is disabled.")
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         if event.type == "chunk":
             self.chunks.append(event.data)
 
@@ -183,7 +185,7 @@ async def test_sync_and_async_stream_parity_with_a_chunk_mapper(
             ),
         )
         result = await Invocation(
-            graph, event_sink=None if mode == "off" else sink
+            graph, **handlers(None if mode == "off" else sink)
         ).run()
         errors = [(error.phase, error.type, error.message) for error in result.errors]
         if phase is None:
@@ -232,7 +234,7 @@ async def test_native_stream_cancellation_closes_in_each_mapper_mode(mode: str) 
                 else UserEvents(chunk=stream_message)
             ),
         ),
-        event_sink=None if mode == "off" else sink,
+        **handlers(None if mode == "off" else sink),
     )
     drive = asyncio.create_task(invocation.run())
     await asyncio.wait_for(reading.wait(), timeout=1)
@@ -590,16 +592,16 @@ async def test_unretained_chunk_is_released_before_next_async_read(
     records = []
 
     class Record:
-        runtime_event_enabled = True
-        user_event_enabled = False
+        collect_runtime = True
+        collect_user = False
 
-        def append_user_event(self, event: UserEvent) -> None:
+        def record_user(self, event: UserEvent) -> None:
             pytest.fail("User Event collection is disabled.")
 
         def __init__(self, level: RuntimeEventLevel) -> None:
             self.runtime_level = level
 
-        def append_runtime_event(self, event: RuntimeEvent) -> None:
+        def record_runtime(self, event: RuntimeEvent) -> None:
             records.append(event)
 
     async def send(value: int) -> AsyncIterator[Chunk]:
@@ -616,7 +618,7 @@ async def test_unretained_chunk_is_released_before_next_async_read(
     result = await Invocation(
         single(Operator("send", send), stream=Stream(Remember())),
         input=2,
-        event_sink=Record(level) if level is not None else None,
+        **handlers(Record(level) if level is not None else None),
     ).run()
     assert result.outputs["work"] == 3
     assert all(reference() is None for reference in references)

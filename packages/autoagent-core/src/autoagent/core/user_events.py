@@ -6,14 +6,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from .codec import _DEFAULT_CODEC, Codec
-from .errors import ErrorInfo, SerializationError
-from .scheduler.models import ExecutionScope, LoopIteration
+from .scheduler.models import ExecutionScope
 
 UserEventPhase = Literal[
     "chunk", "call_output", "node_output", "suspended", "responded", "error"
 ]
-UserEventHandler = Literal["entry", "continuation"]
+UserEventHandlerKind = Literal["entry", "continuation"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +30,7 @@ class UserEventContext:
     unit_index: int | None = None
     attempt: int | None = None
     segment_index: int | None = None
-    handler: UserEventHandler | None = None
+    handler: UserEventHandlerKind | None = None
     handler_name: str | None = None
     suspension_id: str | None = None
     continuation_name: str | None = None
@@ -72,25 +70,5 @@ class UserEvent:
     type: str
     data: Any
 
-    def to_json(self, *, codec: Codec | None = None) -> str:
-        """Encode this business message with the Core Codec."""
-        return (codec or _DEFAULT_CODEC)._dumps("user-event", self, _USER_RECORDS)
 
-    @classmethod
-    def from_json(cls, data: str, *, codec: Codec | None = None) -> UserEvent:
-        """Decode a User Event without calling its mapper."""
-        value = (codec or _DEFAULT_CODEC)._loads("user-event", data, _USER_RECORDS)
-        if (
-            type(value) is not UserEvent
-            or type(value.invocation_id) is not str
-            or type(value.sequence) is not int
-            or type(value.timestamp) is not int
-            or type(value.type) is not str
-            or not value.type.strip()
-        ):
-            raise SerializationError("Invalid User Event fields.")
-        return value
-
-
-# Mapper data can explicitly contain execution scopes and errors.
-_USER_RECORDS = (UserEvent, LoopIteration, ErrorInfo)
+UserEventHandler = Callable[[UserEvent], None]
