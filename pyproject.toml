@@ -20,6 +20,7 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 autoagent-core = { workspace = true }
+autoagent-host = { workspace = true }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
