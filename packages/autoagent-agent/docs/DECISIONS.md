@@ -79,3 +79,9 @@ ResponsesAdapter 对纯文本保持原字符串 output，对图片及文本混�
 负责人确认方案 B：FileTools 通过可选同步 on_change(FileChange) 通知实际文件变更，必要时生成有界 Unified Diff；回调在提交成功和释放锁后由 I/O 工作线程调用，异常记录不改变已成功结果；无变化不通知。外部消费者自行记录、聚合和渲染，LLM 仅接收普通工具结果及紧凑有界编辑 Diff。相较完整 Diff 注入模型或恢复通用 ToolOutput/metadata，普通回调无需改变通用工具契约，亦不滥用 Provider native。
 
 上层可使用线程安全队列，或用每次调用独立 ContextVar 收集后经 Operator Output 与 Core UserEvents.call_output 映射 type/data；业务数据可关联 tool_call_id，FileTools 本身不知晓 Core/Session/Invocation。集成仅提供示例和验证，不增加通用 ToolContext、EventBus 或 Agent Loop；不保证取消后 call_output 一定生成、事务一致性、全局顺序或可靠审计。Snapshot、Undo/Redo、Session 聚合及 UI 后续设计。详见 DESIGN §8.3 与 PHASE4.1 §9。
+
+## AD-012 — Phase 4.1 撤回首次实现，以 V2 为起点简化重新实现（2026-12-13）
+
+负责人决定撤回首次实现及其修复（3515 → 4271 行 Built-in 源码），将 agent-rebuild 回到首次正式需求定稿 `25685f9`，原实现、测试及两轮报告保留于 agent-rebuild-filetools-first-attempt。不是继续修补旧代码，而是直接复用 V2 已成熟的文件操作和算法，移除旧架构，优先 Python 标准库与现有 regex/pathspec，少量私有 helper；不新建平台专用依赖或 CLI。V2 约千行作为规模参照，不设硬 LOC 门槛，以功能、正确性及可维护性为准。
+
+AD-009–011 的七工具、Workspace、Provider、多模态降级、FileChange 回调和 Core 组合等公共设计不变；本决策调整实现要求：有界按需读取可复用标准 I/O 而非强制自行编写流式引擎；路径锁可复用 V2 或简单等价实现；标准库批量文件操作允许仅在调用/自然逐项边界协作取消，已开始的操作可能完成；Diff 优先复用 difflib，超预算或复杂比较明确省略/截断，不要求自定义算法或完整大文件 diff。保留原子写、匹配正确性、no-op、必要的链接与预算防护，不以简化为由删功能、限制合法操作。现行实现要求以修订后的 PHASE4.1.md 为准；旧设计及审查的内部算法建议不再具有约束力。
