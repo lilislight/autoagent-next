@@ -26,10 +26,12 @@ Host 分支从已验收 Core 合入后的 main 创建。各 Package 独立开发
 
 ## HD-004 — 原生 Core 数据与 Host 序列化边界
 
-**状态：边界已确认，Core DEC-038 待实现/验收，Host Codec 详细契约待讨论。**
+**状态：边界已确认，Core DEC-038 已验收并同步至 host，Host Codec 详细契约待讨论。**
 
 Core 负责其私有运行结构转换、Checkpoint 提取/重建及原生 Event 生成；Host 默认提供统一 Codec，负责需要的公开 Core 数据和业务数据编解码，独立同步 Runtime/User Event Handler 负责消费入口，Checkpoint 仍由 Host 主动获取。具体 Sink、Buffer、分发、持久化与引用隔离均在 Core 之外；不预设所有路径必须编码，不在本决策选定格式、注册 API 或存储策略。
 
 原因：序列化是存储与传输边界，不属于 Runtime；独立 Callable 允许两种 Event 各自消费而不要求 Core 管理分发。需要历史一致性时在同步交付或稳定边界内编码/隔离，延迟处理责任由外部承担。
 
 依赖：[Core External Interface Simplification](https://github.com/lilislight/autoagent-next/blob/728febe55853bc23595ccb653a2343b85bac6093/packages/autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)；按 HD-003 仅在 Core 验收合入 main 后同步代码与 Core 文档。本次不实现 Host 功能。
+
+同步记录（2026-12-13）：main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host，merge `9e3369599d3e9180048e8e0b31f2ce52553cef8f`。本次仅同步已验收 Core 与更新文档状态，不新增 Host 功能决策或授权实现。
