@@ -1,6 +1,7 @@
 """One bounded directory walk and the V2-based content search."""
 
 import os
+import re
 from collections import deque
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
@@ -9,6 +10,7 @@ from threading import Event
 
 import regex as regex_lib
 from pathspec import GitIgnoreSpec
+from pathspec.pattern import RegexPattern
 
 from ._file_content import _image_type
 from ._file_io import (
@@ -117,6 +119,26 @@ def _ignore_spec(
         return None
 
 
+def _explicit_root_spec(spec: GitIgnoreSpec, name: str) -> GitIgnoreSpec:
+    """Let directory exclusions match again only below the explicit root."""
+    patterns = list(spec.patterns)
+    changed = False
+    for index, pattern in enumerate(patterns):
+        if pattern.include is not True or (match := pattern.match_file(name)) is None:
+            continue
+        if not match.match.groupdict().get("ps_d"):
+            continue
+        # pathspec marks directory matches at the matched slash. Keep its
+        # precedence and let this same rule match a deeper directory or file.
+        regex = pattern.regex
+        beyond_root = rf"(?<=[\s\S]{{{len(name) + 1}}})"
+        patterns[index] = RegexPattern(
+            re.compile(f"(?:{regex.pattern}){beyond_root}", regex.flags), include=True
+        )
+        changed = True
+    return GitIgnoreSpec(patterns) if changed else spec
+
+
 def _entries(
     root: Path,
     workspace: Path,
@@ -151,7 +173,8 @@ def _entries(
                 parent.is_relative_to(workspace)
                 and (spec := _ignore_spec(parent, scan, results)) is not None
             ):
-                rules.append((parent, spec))
+                name = root.relative_to(parent).as_posix() + "/"
+                rules.append((parent, _explicit_root_spec(spec, name)))
     enter(root)
     try:
         while stack:

@@ -7,7 +7,10 @@ import io
 import logging
 import mimetypes
 import os
+import re
 import stat
+from array import array
+from bisect import bisect_left
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -39,6 +42,9 @@ from ._file_io import (
 UI_DIFF = 50 * 1024
 _LOG = logging.getLogger(__name__)
 _IMAGE_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_NEWLINE = re.compile(r"\r\n?|\n")
+_CRLF = re.compile(r"\r\n")
+_LF = re.compile("\n")
 
 
 class FileEdit(Model):
@@ -231,11 +237,68 @@ def _matches(
         start = text.find(needle, end)
 
 
+def _lf_only(value: str) -> bool:
+    return "\n" in value and "\r" not in value
+
+
+def _write_edit(output: io.BytesIO, part: bytes) -> None:
+    if output.tell() + len(part) > MAX_FILE:
+        raise ValueError("Edit result exceeds the 8 MiB byte limit.")
+    output.write(part)
+
+
+def _write_mixed_replacement(
+    output: io.BytesIO,
+    replacement: str,
+    endings: Iterator[re.Match[str]],
+    style: str,
+    codec: str,
+    cancel: Event,
+) -> None:
+    # Preserve each matched ending in order, repeating the last for inserted lines.
+    start = 0
+    for index, line in enumerate(_LF.finditer(replacement)):
+        if index % 4096 == 0:
+            check(cancel)
+        ending = next(endings, None)
+        if ending is not None:
+            style = ending[0]
+        _write_edit(output, (replacement[start : line.start()] + style).encode(codec))
+        start = line.end()
+    _write_edit(output, replacement[start:].encode(codec))
+
+
 def edit_bytes(original: bytes, edits: Sequence[FileEdit], cancel: Event) -> bytes:
     text, codec, bom = decode(original)
+    style = "\n"
+    mixed = False
+    logical = text
+    offsets: Sequence[int] = ()
+    if "\r" in text and any(
+        _lf_only(edit.old_text) or _lf_only(edit.new_text) for edit in edits
+    ):
+        first_ending = _NEWLINE.search(text)
+        assert first_ending is not None
+        style = first_ending[0]
+        crlf_count = text.count("\r\n")
+        mixed = style == "\n" or (
+            "\n" in text
+            and (text.count("\n") != crlf_count or text.count("\r") != crlf_count)
+        )
+        if mixed and any(_lf_only(edit.old_text) for edit in edits):
+            logical = text.replace("\r\n", "\n").replace("\r", "\n")
+            crlf_offsets = array("I")
+            for index, newline in enumerate(_CRLF.finditer(text)):
+                if index % 4096 == 0:
+                    check(cancel)
+                # A logical boundary skips the CRs whose LF precedes it.
+                crlf_offsets.append(newline.start() - index)
+            offsets = crlf_offsets
+
     size = len(original)
     argument_size = 0
-    replacements: list[bytes] = []
+    replacements: list[bytes | str] = []
+    intervals: list[Iterator[tuple[int, int, int]]] = []
     # V2's original-text find/overlap semantics, with a native count before allocation.
     for index, edit in enumerate(edits, 1):
         check(cancel)
@@ -245,41 +308,63 @@ def edit_bytes(original: bytes, edits: Sequence[FileEdit], cancel: Event) -> byt
         argument_size += len(needle.encode()) + len(replacement.encode())
         if argument_size > MAX_FILE:
             raise ValueError("Edit input exceeds the 8 MiB byte limit.")
-        start = text.find(needle)
+        normalized = mixed and _lf_only(needle)
+        source = logical if normalized else text
+        if not mixed and style != "\n":
+            if _lf_only(needle):
+                needle = needle.replace("\n", style)
+            if _lf_only(replacement):
+                if style == "\r\n" and (
+                    len(replacement.encode(codec))
+                    + replacement.count("\n") * len("\r".encode(codec))
+                    > MAX_FILE
+                ):
+                    raise ValueError("Edit result exceeds the 8 MiB byte limit.")
+                replacement = replacement.replace("\n", style)
+        start = source.find(needle)
         if start < 0:
             raise ValueError(
                 f"Edit {index}: old_text was not found; reread and use exact text."
             )
-        if not edit.replace_all and text.find(needle, start + 1) >= 0:
+        if not edit.replace_all and source.find(needle, start + 1) >= 0:
             raise ValueError(
                 f"Edit {index}: old_text is ambiguous; include context or use replace_all."
             )
-        count = text.count(needle) if edit.replace_all else 1
+        count = source.count(needle) if edit.replace_all else 1
         encoded = replacement.encode(codec)
-        replacements.append(encoded)
-        size += count * (len(encoded) - len(needle.encode(codec)))
+        variable_endings = mixed and _lf_only(replacement)
+        replacements.append(replacement if variable_endings else encoded)
+        removed_size = len(needle.encode(codec))
+        if normalized and offsets:
+            # Bound the original bytes removed before checking the exact output below.
+            removed_size += needle.count("\n") * len("\r".encode(codec))
+        size += count * (len(encoded) - removed_size)
+        spans = _matches(source, needle, index - 1, edit.replace_all)
+        if normalized and offsets:
+            spans = (
+                (
+                    start + bisect_left(offsets, start),
+                    end + bisect_left(offsets, end),
+                    i,
+                )
+                for start, end, i in spans
+            )
+        intervals.append(spans)
 
     if size > MAX_FILE:
         raise ValueError("Edit result exceeds the 8 MiB byte limit.")
     check(cancel)
-    if len(edits) == 1:
-        edit = edits[0]
+    if len(edits) == 1 and not (normalized or variable_endings):
         return bom + text.replace(
-            edit.old_text, edit.new_text, -1 if edit.replace_all else 1
+            needle, replacement, -1 if edits[0].replace_all else 1
         ).encode(codec)
 
     # Merge the V2 match intervals lazily. BytesIO avoids retaining a piece
     # object for every occurrence in dense edits.
-    matches = heapq.merge(
-        *(
-            _matches(text, edit.old_text, index, edit.replace_all)
-            for index, edit in enumerate(edits)
-        )
-    )
     output = io.BytesIO(bom)
     output.seek(len(bom))
     end = 0
-    for count, (start, stop, index) in enumerate(matches):
+    for count, (start, stop, index) in enumerate(heapq.merge(*intervals)):
         if count % 1024 == 0:
             check(cancel)
         if start < end:
@@ -287,12 +372,19 @@ def edit_bytes(original: bytes, edits: Sequence[FileEdit], cancel: Event) -> byt
                 "Edits overlap in the original file; use disjoint replacements."
             )
         prefix = text[end:start].encode(codec)
-        if output.tell() + len(prefix) + len(replacements[index]) > MAX_FILE:
-            raise ValueError("Edit result exceeds the 8 MiB byte limit.")
-        output.write(prefix)
-        output.write(replacements[index])
+        part = replacements[index]
+        if isinstance(part, str):
+            _write_edit(output, prefix)
+            _write_mixed_replacement(
+                output, part, _NEWLINE.finditer(text, start, stop), style, codec, cancel
+            )
+        else:
+            if output.tell() + len(prefix) + len(part) > MAX_FILE:
+                raise ValueError("Edit result exceeds the 8 MiB byte limit.")
+            output.write(prefix)
+            output.write(part)
         end = stop
-    output.write(text[end:].encode(codec))
+    _write_edit(output, text[end:].encode(codec))
     return output.getvalue()
 
 
@@ -310,7 +402,9 @@ def add_diff(
     try:
         left = io.StringIO(old, newline="").readlines()
         right = io.StringIO(new, newline="").readlines()
-        if max(len(left), len(right)) > 1000:
+        if max(len(left), len(right)) > 1000 or any(
+            line.endswith("\r") for line in (*left, *right)
+        ):
             change.diff_truncated = True
             return
         rows: list[str] = []
@@ -327,7 +421,7 @@ def add_diff(
             if index >= 2:
                 additions += line.startswith("+")
                 deletions += line.startswith("-")
-                if not line.endswith(("\n", "\r")):
+                if not line.endswith("\n"):
                     line += "\n\\ No newline at end of file\n"
             size = len(line.encode())
             if size > remaining:

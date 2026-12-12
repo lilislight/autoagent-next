@@ -194,7 +194,7 @@ async def test_edit_is_atomic_uses_original_text_and_preserves_bom(
     )
     [change] = changes
     assert change.operation == "modify" and change.path == str(target)
-    assert change.diff is not None and r"\ No newline at end of file" in change.diff
+    assert change.diff is None and change.diff_truncated
     noop = await invoke(
         api.edit_file, path="data", edits=[{"old_text": "last", "new_text": "last"}]
     )
@@ -233,6 +233,96 @@ async def test_edit_large_expansion_and_dense_replacement(tmp_path: Path) -> Non
     assert not success.is_error and "Diff omitted" in message(success)
     assert path.read_bytes() == b"c" * 150_000
     assert output.get_nowait().diff_truncated
+
+
+@pytest.mark.parametrize(
+    ("separators", "codec", "bom"),
+    [
+        (("\r\n", "\r\n", "\r\n"), "utf-8", codecs.BOM_UTF8),
+        (("\r", "\r", "\r"), "utf-16-le", codecs.BOM_UTF16_LE),
+        (("\r\n", "\r", "\n"), "utf-16-be", codecs.BOM_UTF16_BE),
+    ],
+)
+async def test_edit_accepts_multiline_text_from_read(
+    tmp_path: Path, separators: tuple[str, str, str], codec: str, bom: bytes
+) -> None:
+    first, second, third = separators
+    target = tmp_path / "lines"
+    original = bom + f"one{first}two{second}three{third}rest".encode(codec)
+    target.write_bytes(original)
+    changes: list[FileChange] = []
+    api = FileTools(tmp_path, on_change=changes.append)
+    read = await invoke(api.read_file, path="lines", limit=3)
+    assert not read.is_error
+    old = "\n".join(row.split(": ", 1)[1] for row in message(read).splitlines()[1:4])
+    assert old == "one\ntwo\nthree"
+    same = await invoke(
+        api.edit_file, path="lines", edits=[{"old_text": old, "new_text": old}]
+    )
+    assert not same.is_error and target.read_bytes() == original and changes == []
+    result = await invoke(
+        api.edit_file,
+        path="lines",
+        edits=[{"old_text": old, "new_text": "one\nsecond\nthree"}],
+    )
+    assert not result.is_error, message(result)
+    assert (
+        target.read_bytes()
+        == bom + f"one{first}second{second}three{third}rest".encode(codec)
+    )
+
+
+async def test_mixed_newline_edit_validates_original_spans(tmp_path: Path) -> None:
+    target = tmp_path / "lines"
+    original = b"left\r\nright\rleft\nright\nend"
+    target.write_bytes(original)
+    api = FileTools(tmp_path)
+    logical = {"old_text": "left\nright", "new_text": "changed\nright"}
+    ambiguous = await invoke(api.edit_file, path="lines", edits=[logical])
+    assert ambiguous.is_error and "ambiguous" in message(ambiguous)
+    logical["replace_all"] = True
+    overlap = await invoke(
+        api.edit_file,
+        path="lines",
+        edits=[logical, {"old_text": "right\rleft", "new_text": "x"}],
+    )
+    assert overlap.is_error and "overlap" in message(overlap)
+    assert target.read_bytes() == original
+    edited = await invoke(
+        api.edit_file,
+        path="lines",
+        edits=[logical, {"old_text": "\nend", "new_text": "\r\nend"}],
+    )
+    assert not edited.is_error, message(edited)
+    assert target.read_bytes() == b"changed\r\nright\rchanged\nright\r\nend"
+
+
+@pytest.mark.parametrize(
+    ("separator", "omit"), [("\n", False), ("\r\n", False), ("\r", True)]
+)
+async def test_edit_diff_has_patch_line_boundaries_or_is_omitted(
+    tmp_path: Path, separator: str, omit: bool
+) -> None:
+    target = tmp_path / "lines"
+    target.write_bytes(f"first{separator}old".encode())
+    changes: list[FileChange] = []
+    api = FileTools(tmp_path, on_change=changes.append)
+    result = await invoke(
+        api.edit_file, path="lines", edits=[{"old_text": "old", "new_text": "new"}]
+    )
+    assert (
+        not result.is_error and target.read_bytes() == f"first{separator}new".encode()
+    )
+    [change] = changes
+    if omit:
+        assert change.diff is None and change.diff_truncated
+        assert "Diff omitted" in message(result)
+    else:
+        assert change.diff is not None and not change.diff_truncated
+        assert (
+            f" first{separator}-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"
+            in change.diff
+        )
 
 
 async def test_write_follows_target_and_ignores_optional_probe_or_diff_failure(
@@ -334,6 +424,47 @@ async def test_discovery_respects_gitignore_segments_and_does_not_walk_links(
     assert not explicit.is_error
     assert "a.py" in message(await invoke(api.glob, path="linked", pattern="*.py"))
     assert "Incomplete" in message(await invoke(api.glob, pattern="**", limit=1))
+
+
+async def test_glob_and_grep_enter_explicit_gitignored_roots(tmp_path: Path) -> None:
+    for name in (
+        "build/root.py",
+        "build/nested/kept.py",
+        "build/nested/inherited.py",
+        "build/nested/local.py",
+        "build/nested/restored.py",
+        "build/nested/drop.log",
+        "build/nested/saved.log",
+        "build/nested/build/deeper.py",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("match", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(
+        "**/build/\n/build/nested/\n/build/nested/inherited.py\n*.log\n!/build/nested/saved.log\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "build/.gitignore").write_text(
+        "nested/local.py\nnested/restored.py\n", encoding="utf-8"
+    )
+    (tmp_path / "build/nested/.gitignore").write_text(
+        "!restored.py\n", encoding="utf-8"
+    )
+    api = FileTools(tmp_path, ignore_directories=())
+    for tool, pattern in ((api.glob, "**/*"), (api.grep, "match")):
+        broad = await invoke(tool, pattern=pattern)
+        assert "root.py" not in message(broad)
+        explicit = await invoke(tool, path="build", pattern=pattern)
+        assert not explicit.is_error and "root.py" in message(explicit)
+        deep = await invoke(tool, path="build/nested", pattern=pattern)
+        assert not deep.is_error
+        assert all(
+            name in message(deep) for name in ("kept.py", "saved.log", "restored.py")
+        )
+        assert all(
+            name not in message(deep)
+            for name in ("local.py", "inherited.py", "drop.log", "deeper.py")
+        )
 
 
 async def test_grep_preserves_match_context_diagnostics_and_timeout(

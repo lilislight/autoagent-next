@@ -1,5 +1,51 @@
 # Agent Phase 4.1 File Tools 重新实现报告
 
+## 最终审查修复
+
+以远程分支的 6207b51 为基线。新增回归在基线上得到 6 项失败、2 项通过，确认三项审查问题。修复后 FileTools 的 23 项测试全部通过。交付范围按 AD-013 执行，验证由 Agent 包内测试和独立组件示例覆盖。 [审查记录](../reviews/PHASE4.1-REIMPLEMENTATION-REVIEW.md) · [Phase 4.1 需求](../requirements/PHASE4.1.md)
+
+| 问题 | 复现与修复 |
+| --- | --- |
+| F1 · Read → Edit | Read 把 CRLF 和 CR 展示为 LF，基线 Edit 在原文上按字面查找，跨行选段会匹配失败或漏掉歧义。纯 CRLF 或 CR 文件按原换行转换 LF 参数，混合文件把 LF 匹配映射回原文区间并逐个保留匹配的原换行。新增行复用区间最后一个换行，区间无换行时使用文件首个换行。含 CR 的显式参数按字面处理。测试覆盖 UTF-8/UTF-16 BOM、原文字节、no-op 无通知、歧义、replace_all 和跨 edit 重叠检查。 |
+| F2 · 显式搜索根 | 搜索已被父级规则忽略的目录时，基线进入目录后仍把其所有后代视为忽略。显式根只解除命中其自身或祖先的继承目录排除效力，沿用 pathspec 已编译的匹配规则与优先级。Glob 与 Grep 共同验证继承排除、局部规则、否定规则、同一规则对更深目录的独立命中，以及工作区发现仍跳过该目录。 |
+| F3 · Unified Diff | 基线把单独的 CR 当作补丁行尾，导致 hunk 缺少 LF 行界。前后版本任一含单独 CR 时，省略 Diff 并设置 diff_truncated。纯 LF、CRLF 和无尾换行继续生成标准行界和标记。测试同时验证文件成功修改、回调与工具返回。 |
+
+改动集中在原有编辑和 Diff 函数、目录搜索的继承规则，以及 Agent 包内测试。按 wc -l 统计，Built-in 源码由 1,608 行增至 1,725 行，运行依赖仍为已锁定的 regex 与 pathspec。LF 编辑继续使用原生字符串查找与替换，只有混合换行的必要路径会生成紧凑的 CRLF 位置索引。
+
+### 验证结果
+
+| 项目 | 实际结果 |
+| --- | --- |
+| uv sync --locked --all-packages | 通过 |
+| Agent 包内 pytest | 69 项通过，其中 FileTools 23 项 |
+| 隔离 Agent 包 pytest（--isolated --package autoagent-agent --no-dev） | 69 项通过 |
+| 工作区全量 pytest | 895 项通过 |
+| Ruff lint、本次修改文件的 Ruff 格式、Git 空白检查 | 通过 |
+| 全仓 Ruff 格式 | 基线已有 3 个独立示例和 13 份 Markdown 的格式差异 |
+| Agent sdist 和 wheel | 构建通过，验证两份产物均含 FileTools 和 py.typed，wheel 保留命名空间 |
+| AD-013 的四个独立示例 | models.py、providers.py、tools.py、file_tools.py 均通过 |
+
+环境为 Linux x86_64、CPython 3.12.16。macOS、Windows、实际 Windows junction 和真实 Provider API 未运行。
+
+### 代表性性能复测
+
+同机同依赖顺序运行原有脚本，对比 6207b51 与本次修复源码。每项预热一次、计时三次，另用 tracemalloc 记录一次 Python 峰值分配。原始记录含源码 SHA-256。 [基线原始数据](../../benchmarks/phase4.1-file-tools/linux-cpython312-review-baseline.json) · [修复后原始数据](../../benchmarks/phase4.1-file-tools/linux-cpython312-review-fix.json)
+
+| 负载 | 基线中位耗时（ms） | 修复后中位耗时（ms） | Python 峰值（字节，基线 → 修复后） |
+| --- | ---: | ---: | ---: |
+| 普通 Edit 和 Diff | 0.591 | 0.709 | 118,495 → 118,495 |
+| 密集单项等长替换 | 1.215 | 1.369 | 2,407,925 → 2,408,197 |
+| 密集双项替换并缩短 | 312.166 | 325.173 | 1,544,662 → 1,544,638 |
+| 拒绝理论超大扩张 | 0.708 | 0.642 | 1,221,557 → 1,221,949 |
+| Read 跳到大文件末尾 | 61.418 | 61.146 | 41,440 → 41,440 |
+| Grep 扫描大文件到末尾 | 526.172 | 528.236 | 44,351 → 44,351 |
+| 病理 Glob | 8.100 | 8.033 | 22,647 → 22,647 |
+| 病理 Grep include | 7.823 | 7.684 | 16,176 → 16,192 |
+
+本次样本中，密集单项编辑增加 0.154 ms，双项编辑增加 13.007 ms（约 4.2%），编辑峰值分配最大变化为 392 字节。Read、Grep 的峰值分配与基线相同。测量限于现有脚本的负载和单一 Linux 环境，未单独计时混合换行或大规模继承忽略规则。
+
+## 重新实现首轮记录
+
 本次从 `agent-rebuild` 的 `e6325b6` 开始，按 [Phase 4.1 正式需求](../requirements/PHASE4.1.md) 和 [AD-012](../DECISIONS.md#ad-012--phase-41-撤回首次实现以-v2-为起点简化重新实现2026-12-13) 重建七个工具。交付包括通用 Provider 编码、文件变更回调、有界 Diff 与真实 Core 组合示例。
 
 ## V2 复用与实现规模
