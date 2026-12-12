@@ -9,8 +9,8 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from heapq import heappush
-from time import monotonic_ns
-from typing import Any
+from time import monotonic, monotonic_ns
+from typing import Any, Self
 from uuid import uuid4
 
 from .._event_recording import (
@@ -23,6 +23,7 @@ from .._event_recording import (
     seconds_ns,
 )
 from .._user_event_recording import UserEventCall, UserEventRecorder
+from ..codec import Codec
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
 from ..contract import UNSET
@@ -31,6 +32,7 @@ from ..errors import (
     ErrorInfo,
     InvocationControlError,
     LoopControlError,
+    SerializationError,
     WorkflowNoOutput,
     WorkflowStalled,
     error_code,
@@ -66,6 +68,7 @@ from ..workflow import (
     OutputBindingContext,
     Workflow,
 )
+from . import checkpoint as _checkpoint
 from .result import (
     InvocationResult,
     InvocationState,
@@ -144,11 +147,7 @@ class Invocation:
             not isinstance(invocation_id, str) or not invocation_id.strip()
         ):
             raise ValueError("Invocation ID must be a non-empty string.")
-        ir = (
-            workflow
-            if isinstance(workflow, WorkflowIR)
-            else WorkflowCompiler().compile(workflow)
-        )
+        ir = _compile(workflow)
         entry_id = _entry(ir, entry)
         self._id = uuid4().hex if invocation_id is None else invocation_id
         self._ir: WorkflowIR | None = ir
@@ -163,8 +162,26 @@ class Invocation:
         self._terminal: InvocationResult | None = None
         self._owner: asyncio.AbstractEventLoop | None = None
         self._active: _Drive | None = None
+        self._managing = False
+        self._settling = 0
         if event_sink is None:
             return
+        self._settling += 1
+        try:
+            self._configure_events(
+                event_sink, ir, entry_id, captured_input, captured_context
+            )
+        finally:
+            self._settling -= 1
+
+    def _configure_events(
+        self,
+        event_sink: EventSink,
+        ir: WorkflowIR,
+        entry_id: str,
+        captured_input: Any,
+        captured_context: dict[str, Any],
+    ) -> None:
         runtime_level, user_enabled = _sink_configuration(event_sink)
         if user_enabled:
             self._state.user_events = UserEventRecorder(self.id, event_sink)
@@ -195,13 +212,120 @@ class Invocation:
         """Read the current live observation or the final settled result."""
         if self._terminal is not None:
             return self._terminal
+        if self._state is None:
+            raise InvocationControlError(
+                "Cannot read the result of an unloaded invocation."
+            )
         return InvocationResult(self._id, InvocationState(self._state.observation))
+
+    def checkpoint(self, *, codec: Codec | None = None) -> str:
+        """Encode a stable invocation's current logical state as JSON."""
+        state = self._stable_state("checkpoint")
+        self._managing = True
+        try:
+            now = monotonic() if self._owner is None else self._owner.time()
+            return _checkpoint.capture(state, self._ir, self.id, now, codec)
+        finally:
+            self._managing = False
+
+    def unload(self) -> None:
+        """Release all runtime state of a stable invocation."""
+        state = self._stable_state("unload")
+        self._state = self._owner = None
+        if (changes := state.observation.changes) is not None:
+            changes.close()
+            state.observation.changes = None
+
+    def load(
+        self,
+        data: str,
+        *,
+        workflow: Workflow | WorkflowIR | None = None,
+        event_sink: EventSink | None = None,
+        codec: Codec | None = None,
+    ) -> Self:
+        """Rebuild this unloaded invocation from a matching JSON checkpoint."""
+        self._check_management("load")
+        if self._state is not None or self._terminal is not None:
+            raise InvocationControlError(
+                "Cannot load a checkpoint into a resident invocation."
+            )
+        self._managing = True
+        try:
+            value = _checkpoint.read(data, codec)
+            if value.invocation_id != self.id:
+                raise SerializationError(
+                    "Checkpoint Invocation ID does not match the unloaded invocation."
+                )
+            if (value.workflow_id, value.workflow_version) != (
+                self._ir.workflow_id,
+                self._ir.version,
+            ):
+                raise SerializationError(
+                    "Checkpoint Workflow ID or Version does not match the unloaded invocation."
+                )
+            ir = self._ir if workflow is None else _compile(workflow)
+            state = _checkpoint.restore(value, ir, event_sink)
+            self._ir, self._state = ir, state
+            return self
+        finally:
+            self._managing = False
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        workflow: Workflow | WorkflowIR,
+        data: str,
+        *,
+        event_sink: EventSink | None = None,
+        codec: Codec | None = None,
+    ) -> Self:
+        """Build a parked invocation from JSON without running its workflow."""
+        value = _checkpoint.read(data, codec)
+        ir = _compile(workflow)
+        state = _checkpoint.restore(value, ir, event_sink)
+        result = cls.__new__(cls)
+        result._id = value.invocation_id
+        result._ir = ir
+        result._state = state
+        result._terminal = result._owner = result._active = None
+        result._managing = False
+        result._settling = 0
+        return result
+
+    def _check_management(self, operation: str) -> None:
+        if self._managing:
+            raise InvocationControlError(
+                f"Cannot {operation} during checkpoint or load."
+            )
+
+    def _stable_state(self, operation: str) -> RuntimeState:
+        self._check_management(operation)
+        state = self._state
+        if (
+            state is None
+            or self._active is not None
+            or self._settling
+            or state.observation.status not in ("created", "paused", "suspended")
+        ):
+            raise InvocationControlError(
+                f"Cannot {operation} outside a resident stable boundary."
+            )
+        if self._owner is not None:
+            try:
+                owner = asyncio.get_running_loop()
+            except RuntimeError:
+                owner = None
+            self._check_owner(operation, owner)
+        return state
 
     async def watch(self) -> AsyncIterator[InvocationResult]:
         """Yield the latest observation on public changes, then the final result."""
         if self._terminal is not None:
             yield self._terminal
             return
+        if self._state is None:
+            raise InvocationControlError("Cannot watch an unloaded invocation.")
 
         owner = asyncio.get_running_loop()
         self._check_owner("watch", owner)
@@ -209,16 +333,20 @@ class Invocation:
         if observation.changes is None:
             observation.changes = ObservationChanges()
         changes = observation.changes
-        while self._terminal is None:
+        del observation
+        while self._terminal is None and not changes.closed:
             revision = changes.revision
             yield self.result
+            if changes.closed:
+                return
             if asyncio.get_running_loop() is not owner:
                 raise InvocationControlError(
                     "Cannot continue watching on a different event loop."
                 )
             self._check_owner("watch", owner)
             await changes.wait(revision)
-        yield self._terminal
+        if not changes.closed:
+            yield self._terminal
 
     async def run(self) -> InvocationResult:
         """Drive a created, paused, or suspended invocation to a stable boundary."""
@@ -229,7 +357,7 @@ class Invocation:
         """Stop admitting segments and wait for a safe boundary."""
         _, state = self._admit("pause", ("running", "suspended"))
         if state.observation.status == "suspended":
-            return _publish_boundary(state, self._finish(state, "paused"))
+            return self._publish_boundary(state, self._finish(state, "paused"))
         state.observation.set_status("pausing")
         drive = self._active
         drive.wake()
@@ -246,46 +374,62 @@ class Invocation:
             try:
                 state.discard_execution()
             except BaseException as exc:
-                _publish_boundary(
+                self._publish_boundary(
                     state, self._finish(state, "failed", error=exc), error=exc
                 )
                 raise
-            return _publish_boundary(state, self._finish(state, "cancelled"))
+            return self._publish_boundary(state, self._finish(state, "cancelled"))
         drive.wake()
         return await asyncio.shield(drive.boundary)
 
     async def resume(self, responses: Mapping[SuspensionID, Any]) -> InvocationResult:
         """Atomically accept responses and wait for the resulting drive boundary."""
-        owner, state = self._accept_responses(
+        owner, state, batch = self._response_batch(
             "resume", ("running", "paused", "suspended"), responses
         )
         del responses
-        if self._terminal is not None:
-            return self._terminal
         drive = self._active
         if drive is None:
-            return await self._drive(owner, state)
+            driving = self._drive(owner, state, batch)
+            del batch
+            return await driving
+        self._accept_responses(state, batch)
+        del batch
         return await asyncio.shield(drive.boundary)
 
     def respond(self, responses: Mapping[SuspensionID, Any]) -> None:
         """Atomically stage responses without driving or waiting for execution."""
-        self._accept_responses(
+        _, state, batch = self._response_batch(
             "respond", ("running", "pausing", "paused", "suspended"), responses
         )
+        self._accept_responses(state, batch)
 
-    def _accept_responses(
+    def _response_batch(
         self,
         operation: str,
         allowed: tuple[InvocationStatus, ...],
         responses: Mapping[SuspensionID, Any],
-    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState]:
+    ) -> tuple[asyncio.AbstractEventLoop, RuntimeState, dict[SuspensionID, Any]]:
         owner, state = self._admit(operation, allowed)
+        self._settling += 1
+        try:
+            batch = self._validate_responses(operation, allowed, responses, state)
+        finally:
+            self._settling -= 1
+        return owner, state, batch
+
+    def _validate_responses(
+        self,
+        operation: str,
+        allowed: tuple[InvocationStatus, ...],
+        responses: Mapping[SuspensionID, Any],
+        state: RuntimeState,
+    ) -> dict[SuspensionID, Any]:
         if not isinstance(responses, Mapping):
             raise InvocationControlError(
                 f"{operation.capitalize()} requires a non-empty response mapping."
             )
 
-        ir = self._ir
         batch: dict[SuspensionID, Any] = {}
         for suspension_id, response in responses.items():
             if not isinstance(suspension_id, str) or suspension_id in batch:
@@ -311,6 +455,21 @@ class Invocation:
                 raise InvocationControlError(
                     f"Unknown suspension ID {suspension_id!r}."
                 )
+        return batch
+
+    def _accept_responses(
+        self, state: RuntimeState, batch: dict[SuspensionID, Any]
+    ) -> None:
+        self._settling += 1
+        try:
+            self._commit_responses(state, batch)
+        finally:
+            self._settling -= 1
+
+    def _commit_responses(
+        self, state: RuntimeState, batch: dict[SuspensionID, Any]
+    ) -> None:
+        ir = self._ir
         events = state.events
         ready_ns = monotonic_ns() if events is not None and events.standard else None
         user_responses = None
@@ -326,7 +485,12 @@ class Invocation:
                 events.nodes[waiting.occurrence].accept_response(
                     waiting.unit.index, ready_ns
                 )
-            if waiting.user_call is not None:
+            mappers = (
+                ir.node(waiting.occurrence[0]).user_events
+                if state.user_events is not None
+                else None
+            )
+            if mappers is not None and mappers.responded is not None:
                 if user_responses is None:
                     user_responses = []
                 user_responses.append(
@@ -334,7 +498,12 @@ class Invocation:
                         suspension_id,
                         waiting.occurrence,
                         waiting.continuation,
-                        waiting.user_call,
+                        UserEventCall(
+                            waiting.unit.index,
+                            waiting.unit.attempt,
+                            waiting.unit.segment - 1,
+                            waiting.handler_name,
+                        ),
                     )
                 )
         del waiting
@@ -361,12 +530,14 @@ class Invocation:
                     suspension_id=suspension_id,
                     continuation_name=continuation,
                 )
-        return owner, state
 
     def _admit(
         self, operation: str, allowed: tuple[InvocationStatus, ...]
     ) -> tuple[asyncio.AbstractEventLoop, RuntimeState]:
+        self._check_management(operation)
         state = self._state
+        if state is None and self._terminal is None:
+            raise InvocationControlError(f"Cannot {operation} an unloaded invocation.")
         status = (
             state.observation.status
             if state is not None
@@ -376,11 +547,18 @@ class Invocation:
             raise InvocationControlError(
                 f"Cannot {operation} an invocation in state {status!r}."
             )
-        owner = asyncio.get_running_loop()
+        try:
+            owner = asyncio.get_running_loop()
+        except RuntimeError as exc:
+            raise InvocationControlError(
+                f"Cannot {operation} outside a running event loop."
+            ) from exc
         self._check_owner(operation, owner)
         return owner, state
 
-    def _check_owner(self, operation: str, loop: asyncio.AbstractEventLoop) -> None:
+    def _check_owner(
+        self, operation: str, loop: asyncio.AbstractEventLoop | None
+    ) -> None:
         if self._owner is not None and self._owner is not loop:
             raise InvocationControlError(
                 f"Cannot {operation} outside the owning event loop."
@@ -421,17 +599,32 @@ class Invocation:
         return result
 
     async def _drive(
-        self, owner: asyncio.AbstractEventLoop, state: RuntimeState
+        self,
+        owner: asyncio.AbstractEventLoop,
+        state: RuntimeState,
+        responses: dict[SuspensionID, Any] | None = None,
     ) -> InvocationResult:
         ir = self._ir
         previous = state.observation.status
         first = previous == "created"
+        if state.retry_clock:
+            difference = owner.time() - monotonic()
+            state.retries = [
+                (deadline + difference, order, key, unit)
+                for deadline, order, key, unit in state.retries
+            ]
+            state.retry_clock = False
         self._owner = owner
         drive = self._active = _Drive(owner.create_future())
         scheduler = loop if state.uses_loops else dag
         try:
             try:
                 state.observation.set_status("running")
+                if responses is not None:
+                    # Reentrant controls see this drive before acceptance events
+                    # can run user code. No segments have been admitted yet.
+                    self._accept_responses(state, responses)
+                    del responses
                 if (events := state.events) is not None:
                     if first:
                         events.emit("InvocationStarted")
@@ -458,14 +651,38 @@ class Invocation:
                     status = "cancelled"
             result = self._finish(state, status)
         except asyncio.CancelledError:
-            _publish_boundary(state, self._finish(state, "cancelled"), native=True)
+            self._publish_boundary(state, self._finish(state, "cancelled"), native=True)
             raise
         except BaseException as exc:
-            _publish_boundary(
+            self._publish_boundary(
                 state, self._finish(state, "failed", error=exc), error=exc
             )
             raise
-        return _publish_boundary(state, result)
+        return self._publish_boundary(state, result)
+
+    def _publish_boundary(
+        self,
+        state: RuntimeState,
+        result: InvocationResult,
+        *,
+        error: BaseException | None = None,
+        native: bool = False,
+    ) -> InvocationResult:
+        if state.events is None:
+            return result
+        self._settling += 1
+        try:
+            return _publish_boundary(state, result, error=error, native=native)
+        finally:
+            self._settling -= 1
+
+
+def _compile(workflow: Workflow | WorkflowIR) -> WorkflowIR:
+    return (
+        workflow
+        if isinstance(workflow, WorkflowIR)
+        else WorkflowCompiler().compile(workflow)
+    )
 
 
 _BOUNDARY_EVENTS: dict[InvocationStatus, RuntimeEventType] = {
@@ -505,7 +722,7 @@ def _publish_boundary(
         events.end_node(key, "NodeCancelled", {"reason": reason} if reason else None)
     started = monotonic_ns()
     timing = RuntimeEventTiming(
-        elapsed_ns=started - events.created_ns,
+        elapsed_ns=None if events.created_ns is None else started - events.created_ns,
         event_overhead_ns=events.overhead_ns,
     )
     data = (
@@ -644,6 +861,8 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     node = ir.node(key[0])
     occurrence = state.occurrences[key]
     occurrence.status = "running"
+    if (parked := state.parked_events) is not None:
+        parked.consume_ready(key)
     events = state.events
     trace = None
     if events is not None:
@@ -714,20 +933,11 @@ async def _run_slot(
     events = state.events
     user_events = state.user_events
     mappers = node.user_events if user_events is not None else None
-    chunk_mapper = call_mapper = suspend_mapper = response_mapper = None
+    chunk_mapper = call_mapper = suspend_mapper = None
     if mappers is not None:
         chunk_mapper = mappers.chunk
         call_mapper = mappers.call_output
         suspend_mapper = mappers.suspended
-        response_mapper = mappers.responded
-    track_segments = (
-        any(
-            mapper is not None
-            for mapper in (chunk_mapper, call_mapper, suspend_mapper, response_mapper)
-        )
-        if mappers is not None
-        else False
-    )
     trace = events.nodes[key] if events is not None else None
     call = None
     if trace is not None:
@@ -746,44 +956,38 @@ async def _run_slot(
             else:
                 index, budget, continuation = unit.index, unit.budget, unit.continuation
                 unit.continuation = None
-            segment_index = 1
-            handler_name = None
-            if call is not None or (trace is not None and continuation is not None):
+                if (parked := state.parked_events) is not None:
+                    parked.consume_unit(key, index)
+            segment_index = 1 if fresh else unit.segment
+            handler_name = None if continuation is None else continuation[0]
+            if call is not None:
                 bookkeeping = monotonic_ns()
-                if fresh:
-                    queued = trace.units_ready_ns
-                else:
-                    segment_index, queued = trace.take_progress(index)
-                handler_name = None if continuation is None else continuation[0]
-                if call is not None:
-                    call.prepare(
+                queued = trace.units_ready_ns if fresh else trace.take_progress(index)
+                call.prepare(
+                    index,
+                    1 if fresh else unit.attempt,
+                    segment_index,
+                    handler_name,
+                    queued,
+                )
+                events.charge(bookkeeping, trace)
+            user_call = on_chunk = None
+            if chunk_mapper is not None:
+                handler = (
+                    node.entry
+                    if handler_name is None
+                    else node.continuations[handler_name]
+                )
+                if handler.stream_kind is not None:
+                    user_call = UserEventCall(
                         index,
                         1 if fresh else unit.attempt,
                         segment_index,
                         handler_name,
-                        queued,
                     )
-                events.charge(bookkeeping, trace)
-            user_call = on_chunk = None
-            if track_segments:
-                segment_index = 1 if fresh else unit.user_segment
-                handler_name = None if continuation is None else continuation[0]
-                if chunk_mapper is not None:
-                    handler = (
-                        node.entry
-                        if handler_name is None
-                        else node.continuations[handler_name]
+                    on_chunk = partial(
+                        user_events.map, chunk_mapper, "chunk", key, call=user_call
                     )
-                    if handler.stream_kind is not None:
-                        user_call = UserEventCall(
-                            index,
-                            1 if fresh else unit.attempt,
-                            segment_index,
-                            handler_name,
-                        )
-                        on_chunk = partial(
-                            user_events.map, chunk_mapper, "chunk", key, call=user_call
-                        )
             segment = execute_segment(
                 node,
                 execution.inputs[index] if options is not None else execution.inputs,
@@ -800,11 +1004,7 @@ async def _run_slot(
             except ExecutionFailure as exc:
                 stopped = monotonic_ns() if call is not None else None
                 exc.detach()
-                if (
-                    execution.abandoned
-                    or state.observation.status == "cancelling"
-                    or asyncio.current_task().cancelling()
-                ):
+                if execution.abandoned or state.observation.status == "cancelling":
                     if call is not None:
                         _cancelled_call(call, state, execution, stopped)
                     return
@@ -829,8 +1029,7 @@ async def _run_slot(
                 else:
                     unit.attempt += 1
                     unit.budget = initial_budget
-                    if track_segments:
-                        unit.user_segment = 1
+                    unit.segment = 1
                 deadline = None
                 if delay:
                     state.retry_order += 1
@@ -852,7 +1051,7 @@ async def _run_slot(
                     bookkeeping = monotonic_ns()
                     backoff = seconds_ns(delay)
                     trace.save_progress(
-                        index, 1, bookkeeping if deadline is None else float(deadline)
+                        index, bookkeeping if deadline is None else float(deadline)
                     )
                     events.charge(bookkeeping, trace)
                     call.end(
@@ -882,9 +1081,8 @@ async def _run_slot(
                 if isinstance(output, SegmentSuspension):
                     if fresh:
                         unit = Unit(index)
-                    if track_segments:
-                        unit.user_segment = segment_index + 1
-                    if suspend_mapper is not None or response_mapper is not None:
+                    unit.segment = segment_index + 1
+                    if suspend_mapper is not None:
                         user_call = UserEventCall(
                             index, unit.attempt, segment_index, handler_name
                         )
@@ -895,7 +1093,7 @@ async def _run_slot(
                         execution,
                         unit,
                         output,
-                        user_call if response_mapper is not None else None,
+                        handler_name,
                     )
                     if trace is not None:
                         _record_suspension(
@@ -1001,6 +1199,10 @@ def _settle_slot(
             _node_failed(ir, state, key, execution.failure)
     else:
         node = ir.node(key[0])
+        if (parked := state.parked_events) is not None and (
+            execution.outputs is None or execution.next_index == len(execution.outputs)
+        ):
+            parked.finish_admitting_fresh_units(key)
         if not execution.remaining and not execution.active:
             del state.executions[key]
             state.runnable.pop(key, None)
@@ -1019,12 +1221,12 @@ def _suspend(
     execution: NodeExecution,
     unit: Unit,
     suspended: SegmentSuspension,
-    user_call: UserEventCall | None,
+    handler_name: str | None,
 ) -> str:
     suspension_id = uuid4().hex
     unit.budget = suspended.budget
     state.suspensions[suspension_id] = WaitingSegment(
-        key, unit, suspended.continuation, suspended.output, user_call
+        key, unit, suspended.continuation, suspended.output, handler_name
     )
     state.observation.suspensions[suspension_id] = SuspensionInfo(
         suspension_id, suspended.request
@@ -1058,7 +1260,6 @@ def _record_suspension(
     stopped: int | None,
 ) -> None:
     started = monotonic_ns()
-    trace.save_progress(unit.index, segment_index + 1)
     payload = {
         "suspension_id": suspension_id,
         "continuation_name": suspended.continuation,
@@ -1221,7 +1422,7 @@ def _prepare_node(
         prepared = prepare_input(
             node,
             state.context,
-            state.incoming(occurrence),
+            state.incoming(occurrence, node._incoming_edge_ids),
             state.input if occurrence.node_id == state.entry else UNSET,
             trace,
         )
@@ -1286,8 +1487,11 @@ def _settle_outgoing(
             if routing is not None:
                 routing.evaluations[edge.id] = True
             continue
-        if ctx is None:
-            ctx = ConditionContext(state.context, node_id, output)
+        source_id = node_id
+        if (sources := workflow._condition_sources) is not None:
+            source_id = sources.get(edge.id, node_id)
+        if ctx is None or ctx.source_node_id != source_id:
+            ctx = ConditionContext(state.context, source_id, output)
         started = monotonic_ns() if timed else None
         try:
             decision = call_hook(edge.condition, ctx)

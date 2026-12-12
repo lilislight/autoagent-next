@@ -35,10 +35,11 @@ class SuspensionInfo:
 class ObservationChanges:
     """Wake current waiters and let slow observers detect coalesced changes."""
 
-    __slots__ = ("_waiters", "revision")
+    __slots__ = ("_waiters", "closed", "revision")
 
     def __init__(self) -> None:
         self.revision = 0
+        self.closed = False
         self._waiters: set[asyncio.Future[None]] = set()
 
     def publish(self) -> None:
@@ -54,7 +55,7 @@ class ObservationChanges:
                 waiter.set_result(None)
 
     async def wait(self, revision: int) -> None:
-        if revision != self.revision:
+        if self.closed or revision != self.revision:
             return
         waiter = asyncio.get_running_loop().create_future()
         self._waiters.add(waiter)
@@ -62,6 +63,19 @@ class ObservationChanges:
             await waiter
         finally:
             self._waiters.discard(waiter)
+
+    def close(self) -> None:
+        self.closed = True
+        for waiter in self._waiters:
+            loop = waiter.get_loop()
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_wake_waiter, waiter)
+        self._waiters.clear()
+
+
+def _wake_waiter(waiter: asyncio.Future[None]) -> None:
+    if not waiter.done():
+        waiter.set_result(None)
 
 
 @dataclass(slots=True)
