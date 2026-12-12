@@ -207,3 +207,7 @@ Spawn/Await Workflow、跨 Invocation 关系、跨 Worker 调度、Session、持
 Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。负责人决定暂不补充 Examples。基于 [原始全模块审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [实际复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)，开展 [Core Correctness Fix](requirements/CORE-CORRECTNESS-FIX.md)：修复 10 个已确认缺陷、按既有 FailurePolicy 核对 R4，R7/R13 保持现状（DEC-036）。维护修复已于 2026-12-11 经负责人验收，R4 保持父 Scope 独立直接出边语义。源码基线 `d4d6da8`；[实现报告](reports/REPORT-CORE-CORRECTNESS-FIX.md) · [最终验收](reviews/CORE-CORRECTNESS-FIX-ACCEPTANCE.md)。不新设 Phase，不扩展功能。下一步建议将已验收 Core 同步至主分支及 Agent 开发分支，验证集成后继续 Agent 模块；分支合并另经授权。动态 Operator、State Operation、Replay/Fork 等继续延期，外部 Invocation 管理与跨 Worker 协调仍不属于 Core。旧 `core` 和独立原型等历史分支继续保留；本次验收不合并或删除分支。
 
 [归档前 Roadmap（固定提交，含历史详细阶段描述）](https://github.com/lilislight/autoagent-next/blob/0cee21b3eed3ec9486a7b801ea1506b5f1f5f120/packages/autoagent-core/docs/ROADMAP.md)
+
+### User Event Simplification（定向维护）
+
+**状态：负责人已确认设计，待实现与验收。** 基于 `3d3dcffc88be571a520f7c4ceed18a9bc721c50d`，面向 Host 与业务 UI 简化 UserEventSpec / UserEvent，保留 Mapper Context、触发及执行语义。范围与验收标准见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)，设计见 DESIGN §12.3、DEC-037。不新设 Phase；不修改既有验收记录，待本次独立审查及负责人确认后再合并 main。Host 与 Agent 通过 main 同步已验收 Core 变更。
