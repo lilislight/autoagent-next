@@ -638,15 +638,6 @@ async def test_external_errors_and_unsupported_boundaries() -> None:
                 )
             ],
         ),
-        LLMRequest(
-            model="gpt-4.1",
-            input=[
-                LLMToolResult(
-                    call_id="c1",
-                    content=[ImageContent(data="AA==", mime_type="image/png")],
-                )
-            ],
-        ),
     ]
     for bad_req in unsupported_inputs:
         with pytest.raises(ProviderProtocolError):

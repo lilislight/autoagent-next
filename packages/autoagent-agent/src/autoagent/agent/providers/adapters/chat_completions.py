@@ -208,18 +208,24 @@ def _encode_messages(request: LLMRequest) -> list[JsonValue]:
         flush_assistant()
 
         if isinstance(item, LLMToolResult):
-            texts: list[str] = []
-            for part in item.content:
-                if not isinstance(part, TextContent):
-                    raise ProviderProtocolError(
-                        "Chat Completions tool results only support text content"
-                    )
-                texts.append(part.text)
+            text = "".join(
+                part.text for part in item.content if isinstance(part, TextContent)
+            )
+            unsupported = dict.fromkeys(
+                part.type for part in item.content if not isinstance(part, TextContent)
+            )
+            if unsupported:
+                notice = (
+                    "Chat Completions cannot transmit tool content of type: "
+                    + ", ".join(unsupported)
+                    + "."
+                )
+                text = f"{text}\n{notice}" if text else notice
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": item.call_id,
-                    "content": "".join(texts),
+                    "content": text,
                 }
             )
             continue

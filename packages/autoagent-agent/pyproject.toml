@@ -11,6 +11,8 @@ dependencies = [
     "autoagent-core",
     "httpx>=0.28,<1",
     "pydantic>=2.11,<3",
+    "pathspec>=0.12,<2",
+    "regex>=2024.11.6",
 ]
 
 [tool.hatch.build.targets.wheel]

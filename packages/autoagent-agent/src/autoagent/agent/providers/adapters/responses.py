@@ -9,6 +9,7 @@ from pydantic import JsonValue
 
 from autoagent.agent.models import (
     ImageContent,
+    LLMContent,
     LLMItem,
     LLMMessage,
     LLMReasoning,
@@ -161,8 +162,12 @@ def _encode_message(msg: LLMMessage) -> dict[str, JsonValue]:
             ),
         }
 
+    return {"type": "message", "role": msg.role, "content": _input_blocks(msg.content)}
+
+
+def _input_blocks(content: list[LLMContent]) -> list[JsonValue]:
     content_blocks: list[JsonValue] = []
-    for part in msg.content:
+    for part in content:
         if isinstance(part, TextContent):
             content_blocks.append({"type": "input_text", "text": part.text})
         elif isinstance(part, ImageContent):
@@ -173,7 +178,11 @@ def _encode_message(msg: LLMMessage) -> dict[str, JsonValue]:
                     "detail": "auto",
                 }
             )
-    return {"type": "message", "role": msg.role, "content": content_blocks}
+        else:
+            raise ProviderProtocolError(
+                f"Responses standard adapter does not support {part.type!r} content"
+            )
+    return content_blocks
 
 
 def _encode_input(items: list[LLMItem]) -> list[JsonValue]:
@@ -195,18 +204,18 @@ def _encode_input(items: list[LLMItem]) -> list[JsonValue]:
                         fc[key] = val
             encoded.append(fc)
         elif isinstance(item, LLMToolResult):
-            texts: list[str] = []
-            for part in item.content:
-                if not isinstance(part, TextContent):
-                    raise ProviderProtocolError(
-                        "Responses tool results only support text content"
-                    )
-                texts.append(part.text)
+            output: JsonValue
+            if all(isinstance(part, TextContent) for part in item.content):
+                output = "".join(
+                    part.text for part in item.content if isinstance(part, TextContent)
+                )
+            else:
+                output = _input_blocks(item.content)
             encoded.append(
                 {
                     "type": "function_call_output",
                     "call_id": item.call_id,
-                    "output": "".join(texts),
+                    "output": output,
                 }
             )
         elif isinstance(item, LLMReasoning):

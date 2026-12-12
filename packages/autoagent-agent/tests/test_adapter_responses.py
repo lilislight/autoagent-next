@@ -736,7 +736,7 @@ async def test_statuses_incomplete_errors_and_unsupported_boundaries() -> None:
             input=[
                 LLMToolResult(
                     call_id="c1",
-                    content=[ImageContent(data="AA==", mime_type="image/png")],
+                    content=[AudioContent(data="AA==", mime_type="audio/wav")],
                 )
             ],
         ),

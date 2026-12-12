@@ -1,0 +1,59 @@
+# Agent Phase 4.1 File Tools 重新实现报告
+
+本次从 `agent-rebuild` 的 `e6325b6` 开始，按 [Phase 4.1 正式需求](../requirements/PHASE4.1.md) 和 [AD-012](../DECISIONS.md#ad-012--phase-41-撤回首次实现以-v2-为起点简化重新实现2026-12-13) 重建七个工具。交付包括通用 Provider 编码、文件变更回调、有界 Diff 与真实 Core 组合示例。
+
+## V2 复用与实现规模
+
+逐个阅读了 [V2 指定提交的文件工具目录](https://github.com/lilislight/AutoAgent/tree/63a22a0bb1fbd63c7c5ce59cc05e3af4384bd81f/autoagent/agent/files) 中的六个源码文件，并从下列成熟逻辑改造实现。
+
+| V2 来源 | 实际复用及适配 |
+| --- | --- |
+| `group.py`、`tools.py`、`models.py` | 保留工作目录绑定、精确编辑参数及错误恢复提示，直接用绑定方法构造现有 FunctionTool。 |
+| `service.py:43–96,112–128` | 保留规范化路径、进程内路径锁和 `fnmatchcase`。锁表改为固定分片并支持等待时取消，Glob 只按路径段匹配并处理 `**`。 |
+| `service.py:233–405` | 移植普通文件句柄检查、BOM 解码、编号 Read、同目录临时写入与替换、原文 `find`/重叠检查以及 `difflib.unified_diff`。Read 用标准缓冲与严格增量解码。Edit 使用原生 `count` 预估扩张，单编辑走原生替换，多编辑惰性合并区间。 |
+| `service.py:459–744` | 保留 `os.scandir` 深度优先遍历、`GitIgnoreSpec` 的基于目录规则和继承、`regex.compile/search(timeout=...)`。输出采用有界文本，Grep 合并匹配上下文。 |
+| `service.py:745–790` | 保留统一管理入口及路径等值检查，按新版契约补充链接末项处理。管理大文件和目录使用 `pathlib`、`shutil.copy2/copytree/rmtree`，跨文件系统移动在重命名失败后复制再删除。 |
+
+以 `wc -l` 计，V2 参考目录为 **1,055 行**。新版 Built-in 源码为 **1,608 行**，包含 384 行工具绑定、343 行内容和 Diff、379 行发现和搜索、257 行共享路径及有界 I/O、240 行管理操作和 5 行导出。相对 V2 的增量主要用于七工具的 API、分段 Glob、按需大文件读取、取消边界、目录与链接语义和 FileChange。实现去掉了 V2 的服务协议、执行权限规划、目录指纹、版本前置条件、游标和旧结果 DTO。Provider、示例、测试及基准脚本独立于上述行数。
+
+运行依赖只新增 V2 采用的 `regex` 和 `pathspec`，uv 锁定版本分别为 `2026.12.10` 和 `1.1.1`。文件操作使用 Python API，遵循操作系统的权限与文件系统行为。
+
+## 验证结果
+
+| 项目 | 实际结果 |
+| --- | --- |
+| `uv sync --all-packages` | 通过，依赖锁由 uv 生成 |
+| Agent 包测试及新增 Core 集成测试 | 分别为 61 项和 1 项通过 |
+| 隔离 Agent 包测试 | 61 项通过 |
+| 工作区全量 pytest | 890 项通过 |
+| Ruff lint、全仓 Python 格式、改动报告格式及 Git 空白检查 | 通过 |
+| `ruff format --check .` | 报告 12 个已有 Markdown 文件的代码块格式差异 |
+| Agent sdist 和 wheel | 构建通过，确认 FileTools 和 `py.typed` 入包，命名空间布局符合约定 |
+| Agent 六个离线示例 | 通过 |
+
+文件回归覆盖 BOM、换行、读取行区间、链接、不可读旧文件、精确匹配、外部修改检查、大规模扩张拒绝、密集批量替换、嵌套 Gitignore、Grep 上下文与正则超时、目录管理和部分失败。取消测试分别等待目标锁、拦在原子提交前及已进入批量复制时，检查文件状态与实际回调。跨文件系统移动用模拟 `EXDEV` 触发真实复制和源删除。
+
+离线测试把同一 PNG 工具结果送入两种 Adapter，检查 Responses 内容块、Chat Completions 文本降级及原 DTO。Core 示例用真实并行 Workflow 和每次调用独立的 ContextVar，分别校验 Conversation 工具结果与 `file.changed` 的 type/data。两处既有根目录集成测试只对齐当前 Core 的事件字段。
+
+## 性能与驻存
+
+在 Linux x86_64、CPython 3.12.16 和四个可见逻辑 CPU 的环境中执行。每个工作负载预热一次、计时三次，另以 `tracemalloc` 采集一次 Python 峰值分配。扫描文件为 14,400,017 字节，候选匹配在 240,000 行之后。密集测试为 600,000 字节原文，每项编辑有 300,000 次匹配。病理 Glob 和 include 工作负载各检查 100 个具有长共同前缀的文件名。
+
+| 负载 | 最终中位耗时（ms） | 最终 Python 峰值（字节） |
+| --- | ---: | ---: |
+| 普通常规 Edit 和 Diff | 0.706 | 118,495 |
+| 密集单项等长替换 | 1.331 | 2,407,925 |
+| 密集双项替换并缩短 | 313.522 | 1,544,662 |
+| 拒绝超过 1 GB 的理论扩张 | 0.583 | 1,221,557 |
+| Read 跳到大文件末尾 | 62.346 | 41,440 |
+| Grep 扫描大文件到末尾匹配 | 539.918 | 44,351 |
+| 病理 Glob | 8.095 | 22,647 |
+| 病理 Grep include | 7.684 | 16,176 |
+
+首轮测量发现，普通 Edit 的有界读取会按最大请求分配约 8 MiB。改为按实际文件大小读取，并在增长时分块续读后，同样工作负载的峰值从 8,421,168 降至 118,495 字节。拒绝扩张的测试同时检查源文件字节未变。Linux 两轮原始记录包含源码 SHA-256 与依赖版本。耗时用于描述此工作负载和机型，峰值为 Python 跟踪分配。 [运行脚本](../../benchmarks/phase4.1-file-tools/run_file_tools.py) · [优化前样本](../../benchmarks/phase4.1-file-tools/linux-cpython312-before-sized-read.json) · [最终样本](../../benchmarks/phase4.1-file-tools/linux-cpython312-final.json)
+
+## 已知边界与未验证项
+
+- macOS、Windows 和实际 Windows junction 行为未实机运行。目录复制会明确拒绝标准库无法可靠重建类型的嵌套 Windows 目录链接。跨卷移动用模拟 EXDEV 验证。
+- 标准库批量操作开始后可能继续完成。管理工具在可确认时报告部分副作用，回调按成功变更发布。路径锁覆盖进程内同一规范化路径的 Write/Edit，原子替换及编辑复核依赖文件系统提供的行为。
+- Grep 对超过可完整匹配长度的行给出诊断，Diff 对过大或复杂的文本明确省略。Provider 的编码验证均为离线请求，真实 API 及跨平台性能未测。
