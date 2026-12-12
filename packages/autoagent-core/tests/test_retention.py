@@ -27,6 +27,8 @@ from autoagent.core import (
     Workflow,
 )
 
+from .event_helpers import handlers
+
 
 @dataclass
 class Payload:
@@ -34,15 +36,15 @@ class Payload:
 
 
 class DiscardEvents:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         pytest.fail("User Event collection is disabled.")
 
     runtime_level: RuntimeEventLevel = "full"
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         pass
 
 
@@ -97,7 +99,7 @@ async def test_output_is_retained_through_join_and_released_after_mapping(
             Edge("watch-join", "watch", "join"),
         ),
     )
-    task = asyncio.create_task(Invocation(workflow, input=0, event_sink=events).run())
+    task = asyncio.create_task(Invocation(workflow, input=0, **handlers(events)).run())
     try:
         async with asyncio.timeout(2):
             await first_started.wait()
@@ -184,7 +186,7 @@ async def test_failed_join_releases_buffered_payload_before_the_last_input_arriv
         failure_policy="continue_running_branch",
     )
     async with asyncio.timeout(2):
-        result = await Invocation(workflow, input=0, event_sink=events).run()
+        result = await Invocation(workflow, input=0, **handlers(events)).run()
     assert result.state.status == "failed"
     assert (result.errors[0].node_id, result.errors[0].message) == (
         "bad",
@@ -412,7 +414,7 @@ async def test_map_releases_each_input_at_its_last_consumer(
             map=Map(1, aggregate if aggregate_inputs else None),
         ),
         input=0,
-        event_sink=events,
+        **handlers(events),
     ).run()
     assert result.state.status == "completed", result.errors
     assert result.outputs["work"] == [1, 1]
@@ -488,7 +490,7 @@ async def test_full_event_does_not_keep_accepted_response_after_settlement(
     references = []
 
     class ObserveResponse(DiscardEvents):
-        def append_runtime_event(self, event: RuntimeEvent) -> None:
+        def record_runtime(self, event: RuntimeEvent) -> None:
             if event.event_type == "SuspensionResponded":
                 [response] = event.data.values()
                 references.append(weakref.ref(response))
@@ -501,7 +503,7 @@ async def test_full_event_does_not_keep_accepted_response_after_settlement(
 
     inv = Invocation(
         single(Operator("ask", ask, continuations={"finish": finish})),
-        event_sink=ObserveResponse(),
+        **handlers(ObserveResponse()),
     )
     stopped = await inv.run()
     [key] = stopped.state.suspensions

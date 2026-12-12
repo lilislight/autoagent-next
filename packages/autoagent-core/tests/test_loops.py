@@ -29,12 +29,14 @@ from autoagent.core.runtime import runtime as runtime_module
 from autoagent.core.runtime.state import RuntimeState
 from autoagent.core.scheduler import loop
 
+from .event_helpers import handlers
+
 
 class LoopEvents:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         pytest.fail("User Event collection is disabled.")
 
     runtime_level = "basic"
@@ -42,7 +44,7 @@ class LoopEvents:
     def __init__(self) -> None:
         self.events: list[RuntimeEvent] = []
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.events.append(event)
 
 
@@ -986,7 +988,7 @@ async def test_nested_shared_header_switches_siblings_each_outer_iteration(
     ir = WorkflowCompiler().compile(workflow)
     assert len(ir.loop_regions) == siblings + 1
     sink = LoopEvents()
-    invocation = Invocation(ir, input=0, event_sink=sink)
+    invocation = Invocation(ir, input=0, **handlers(sink))
     result = await invocation.run()
     if suspend_header:
         for value in range(limit):
@@ -1344,7 +1346,7 @@ async def test_mixed_loop_failures_validate_the_same_confirmed_exits_in_either_o
         failure_policy="continue_running_branch",
     )
     sink = LoopEvents()
-    invocation = Invocation(workflow, input=1, event_sink=sink)
+    invocation = Invocation(workflow, input=1, **handlers(sink))
     state = invocation._state
     async with asyncio.timeout(2):
         result = await invocation.run()

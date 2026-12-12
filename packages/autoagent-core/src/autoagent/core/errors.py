@@ -21,8 +21,8 @@ class InvocationControlError(AutoAgentError, RuntimeError):
     """An invocation control is invalid in its current state or event loop."""
 
 
-class SerializationError(AutoAgentError, ValueError):
-    """A value or record cannot be encoded or decoded by the JSON codec."""
+class CheckpointError(AutoAgentError, ValueError):
+    """An invalid checkpoint or a failure to rebuild its execution state."""
 
 
 class LoopControlError(AutoAgentError):

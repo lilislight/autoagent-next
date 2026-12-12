@@ -110,17 +110,17 @@ class OrderResultDTO(BaseModel):
 
 
 class CountingSink:
-    user_event_enabled = False
+    collect_user = False
 
     def __init__(self, runtime_level: str) -> None:
-        self.runtime_event_enabled = True
+        self.collect_runtime = True
         self.runtime_level = runtime_level
         self.counts: Counter[str] = Counter()
 
-    def append_runtime_event(self, event: Any) -> None:
+    def record_runtime(self, event: Any) -> None:
         self.counts[event.event_type] += 1
 
-    def append_user_event(self, event: Any) -> None:
+    def record_user(self, event: Any) -> None:
         raise AssertionError("User Event collection is disabled.")
 
 
@@ -691,7 +691,10 @@ async def run_once(
     if context is not None:
         kwargs["context"] = context
     if sink is not None:
-        kwargs["event_sink"] = sink
+        kwargs.update(
+            runtime_event_handler=sink.record_runtime,
+            runtime_event_level=sink.runtime_level,
+        )
     inv = Invocation(ir, **kwargs)
     result = await inv.run()
     while result.state.status == "suspended":

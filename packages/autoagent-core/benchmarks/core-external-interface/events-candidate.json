@@ -1,0 +1,602 @@
+{
+  "environment": {
+    "source_tree": "d1bc8f290313157269120fd36192443fe9b99ec3",
+    "source_path": "/home/chengqian/projects/autoagent/autoagent-next-core-simplification/packages/autoagent-core/src/autoagent/core/__init__.py",
+    "script_sha256": "9a8d5dc4d3004258f569802ec61fd22324bb89ab0a8465d4f516d208c72f1b83",
+    "reference_script_sha256": "8b4e64a23af2ddd951b5b213f33272af91fb32db449ecf1ac17620e3613870ae",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "logical_cpus": 4,
+    "pydantic": "2.14.4",
+    "command": [
+      "uv",
+      "run",
+      "--no-sync",
+      "python",
+      "packages/autoagent-core/benchmarks/phase4.3-user-event/run_user_events.py",
+      "--quick",
+      "--repeats",
+      "7",
+      "--source-tree",
+      "d1bc8f290313157269120fd36192443fe9b99ec3",
+      "--output",
+      "/tmp/core-external-candidate.hSDHYv/events-candidate.json"
+    ]
+  },
+  "parameters": {
+    "repeats": 7,
+    "warmups": 1,
+    "chain_nodes": 100,
+    "map_units": 500,
+    "map_concurrency": 16,
+    "chunks": 1000,
+    "large_payload_bytes": 1048576,
+    "runtime_level": "standard"
+  },
+  "results": {
+    "sync_chain/off": {
+      "samples_ns": [
+        3334102,
+        3244183,
+        3206757,
+        3877810,
+        3255429,
+        3251560,
+        3227508
+      ],
+      "median_ns": 3251560,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 41909
+      }
+    },
+    "sync_chain/user": {
+      "samples_ns": [
+        3884566,
+        3924690,
+        4034415,
+        3899715,
+        3820128,
+        3965424,
+        3838117
+      ],
+      "median_ns": 3899715,
+      "runtime_events": {},
+      "user_events": {
+        "node_output": 100
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 42117
+      }
+    },
+    "sync_chain/runtime": {
+      "samples_ns": [
+        6008061,
+        5951212,
+        5989856,
+        5926194,
+        6033502,
+        6330911,
+        6324302
+      ],
+      "median_ns": 6008061,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 100,
+        "OperatorCallStarted": 100,
+        "OperatorCallCompleted": 100,
+        "NodeCompleted": 100,
+        "RoutingResolved": 99,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 52557
+      }
+    },
+    "sync_chain/both": {
+      "samples_ns": [
+        6603219,
+        6566493,
+        6511023,
+        6644023,
+        6526724,
+        6592241,
+        6565673
+      ],
+      "median_ns": 6566493,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 100,
+        "OperatorCallStarted": 100,
+        "OperatorCallCompleted": 100,
+        "NodeCompleted": 100,
+        "RoutingResolved": 99,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "node_output": 100
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 52797
+      }
+    },
+    "async_chain/off": {
+      "samples_ns": [
+        3424587,
+        3661342,
+        3612918,
+        3620122,
+        3486528,
+        3447477,
+        3514938
+      ],
+      "median_ns": 3514938,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 41373
+      }
+    },
+    "async_chain/user": {
+      "samples_ns": [
+        4301876,
+        4199980,
+        4183292,
+        4186157,
+        4136446,
+        4129518,
+        4120774
+      ],
+      "median_ns": 4183292,
+      "runtime_events": {},
+      "user_events": {
+        "node_output": 100
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 41901
+      }
+    },
+    "async_chain/runtime": {
+      "samples_ns": [
+        6288105,
+        6242966,
+        6221811,
+        6284451,
+        6291281,
+        6303419,
+        6341253
+      ],
+      "median_ns": 6288105,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 100,
+        "OperatorCallStarted": 100,
+        "OperatorCallCompleted": 100,
+        "NodeCompleted": 100,
+        "RoutingResolved": 99,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 52557
+      }
+    },
+    "async_chain/both": {
+      "samples_ns": [
+        6874984,
+        6862079,
+        6836897,
+        6864874,
+        6854997,
+        6927949,
+        6855243
+      ],
+      "median_ns": 6862079,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 100,
+        "OperatorCallStarted": 100,
+        "OperatorCallCompleted": 100,
+        "NodeCompleted": 100,
+        "RoutingResolved": 99,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "node_output": 100
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 52797
+      }
+    },
+    "map/off": {
+      "samples_ns": [
+        492448,
+        462280,
+        486341,
+        459863,
+        484479,
+        458977,
+        461602
+      ],
+      "median_ns": 462280,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 48017
+      }
+    },
+    "map/user": {
+      "samples_ns": [
+        2617099,
+        2556845,
+        2555656,
+        2542972,
+        2526155,
+        2566973,
+        2649825
+      ],
+      "median_ns": 2556845,
+      "runtime_events": {},
+      "user_events": {
+        "call_output": 500,
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 49593
+      }
+    },
+    "map/runtime": {
+      "samples_ns": [
+        3271695,
+        3309296,
+        3382366,
+        3237296,
+        3240110,
+        3271179,
+        3282332
+      ],
+      "median_ns": 3271695,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 500,
+        "OperatorCallCompleted": 500,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 53261
+      }
+    },
+    "map/both": {
+      "samples_ns": [
+        5387361,
+        5406720,
+        5457963,
+        5424970,
+        5417939,
+        5482319,
+        5351415
+      ],
+      "median_ns": 5417939,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 500,
+        "OperatorCallCompleted": 500,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "call_output": 500,
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 54193
+      }
+    },
+    "stream_node_only/off": {
+      "samples_ns": [
+        776054,
+        821047,
+        839116,
+        787716,
+        823092,
+        762441,
+        781032
+      ],
+      "median_ns": 787716,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 16949
+      }
+    },
+    "stream_node_only/user": {
+      "samples_ns": [
+        847220,
+        835355,
+        816205,
+        946302,
+        890189,
+        958813,
+        926232
+      ],
+      "median_ns": 890189,
+      "runtime_events": {},
+      "user_events": {
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 17621
+      }
+    },
+    "stream_node_only/runtime": {
+      "samples_ns": [
+        940345,
+        929623,
+        934959,
+        923335,
+        937771,
+        894213,
+        897749
+      ],
+      "median_ns": 929623,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 1,
+        "OperatorCallCompleted": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 18981
+      }
+    },
+    "stream_node_only/both": {
+      "samples_ns": [
+        976116,
+        960051,
+        939975,
+        911117,
+        927700,
+        945060,
+        929885
+      ],
+      "median_ns": 939975,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 1,
+        "OperatorCallCompleted": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 19445
+      }
+    },
+    "stream_chunks/off": {
+      "samples_ns": [
+        859126,
+        836577,
+        772320,
+        821702,
+        809470,
+        841329,
+        804904
+      ],
+      "median_ns": 821702,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 16949
+      }
+    },
+    "stream_chunks/user": {
+      "samples_ns": [
+        4564209,
+        4492758,
+        4568002,
+        4653236,
+        4697087,
+        4665177,
+        4773825
+      ],
+      "median_ns": 4653236,
+      "runtime_events": {},
+      "user_events": {
+        "chunk": 1000,
+        "call_output": 1,
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 28117
+      }
+    },
+    "stream_chunks/runtime": {
+      "samples_ns": [
+        965991,
+        932481,
+        944667,
+        894662,
+        911442,
+        949250,
+        903157
+      ],
+      "median_ns": 932481,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 1,
+        "OperatorCallCompleted": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 18981
+      }
+    },
+    "stream_chunks/both": {
+      "samples_ns": [
+        5060960,
+        4652447,
+        4614510,
+        4613769,
+        4633425,
+        4578540,
+        4618000
+      ],
+      "median_ns": 4618000,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 1,
+        "OperatorCallStarted": 1,
+        "OperatorCallCompleted": 1,
+        "NodeCompleted": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "chunk": 1000,
+        "call_output": 1,
+        "node_output": 1
+      },
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 29677
+      }
+    },
+    "large_output/off": {
+      "samples_ns": [
+        468642,
+        133362,
+        122798,
+        116817,
+        116229,
+        171475,
+        118997
+      ],
+      "median_ns": 122798,
+      "runtime_events": {},
+      "user_events": {},
+      "memory": {
+        "current_bytes": 432,
+        "peak_bytes": 1065718
+      }
+    },
+    "large_output/user": {
+      "samples_ns": [
+        254971,
+        200324,
+        216139,
+        183565,
+        163790,
+        167044,
+        160454
+      ],
+      "median_ns": 183565,
+      "runtime_events": {},
+      "user_events": {
+        "node_output": 2
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 1066542
+      }
+    },
+    "large_output/runtime": {
+      "samples_ns": [
+        278742,
+        257442,
+        252155,
+        222747,
+        211028,
+        204555,
+        248396
+      ],
+      "median_ns": 248396,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2,
+        "OperatorCallStarted": 2,
+        "OperatorCallCompleted": 2,
+        "NodeCompleted": 2,
+        "RoutingResolved": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {},
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 1067574
+      }
+    },
+    "large_output/both": {
+      "samples_ns": [
+        322576,
+        356735,
+        254203,
+        252451,
+        234599,
+        230113,
+        225443
+      ],
+      "median_ns": 252451,
+      "runtime_events": {
+        "InvocationCreated": 1,
+        "InvocationStarted": 1,
+        "NodeStarted": 2,
+        "OperatorCallStarted": 2,
+        "OperatorCallCompleted": 2,
+        "NodeCompleted": 2,
+        "RoutingResolved": 1,
+        "InvocationCompleted": 1
+      },
+      "user_events": {
+        "node_output": 2
+      },
+      "memory": {
+        "current_bytes": 592,
+        "peak_bytes": 1068038
+      }
+    }
+  }
+}

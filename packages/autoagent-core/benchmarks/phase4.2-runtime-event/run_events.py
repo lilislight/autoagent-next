@@ -145,8 +145,8 @@ def encode(value: Any) -> Any:
 
 
 class Sink:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
 
     def __init__(self, level: str, mode: str = "count") -> None:
         self.level = self.runtime_level = level
@@ -175,9 +175,9 @@ class Sink:
             if start:
                 self.delivery_ns += perf_counter_ns() - start
 
-    append_runtime_event = append
+    record_runtime = append
 
-    def append_user_event(self, event: Any) -> None:
+    def record_user(self, event: Any) -> None:
         raise AssertionError("User Event collection is disabled.")
 
 
@@ -188,7 +188,11 @@ async def run(
     expected: Any,
     sink: Sink | None,
 ) -> None:
-    kwargs = {} if sink is None else {"event_sink": sink}
+    kwargs = (
+        {}
+        if sink is None
+        else {"runtime_event_handler": sink.append, "runtime_event_level": sink.level}
+    )
     invocation = Invocation(ir, input=value, **kwargs)
     result = await invocation.run()
     assert result.state.status == "completed" and result.outputs == {exit_id: expected}
