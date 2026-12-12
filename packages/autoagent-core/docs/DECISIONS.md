@@ -419,3 +419,13 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 ### 维护验收补充
 
 负责人确认本轮验收并接受 Review 建议：R4 保持现有行为。continue_running_branch 下处于父 Scope 且实际已独立结算的共享 Header 直接边（含 False）保留正常结果；实际失败 Scope 所拥有的出口仍服从其失败结算。没有新增特殊 FailurePolicy 或按 Header 数量判断的规则。R3 复用 loop_failed_entries 的空集合记录已消费的失败入口，按真实父 Scope 生命周期释放；含该记录的新 Checkpoint 不支持旧 reader 降级，旧数据已经丢失的失败事实无法自动恢复，不承诺跨版本迁移。R14b 的原生层 TypeError 分类限制保留并披露。详见 [验收审查](reviews/CORE-CORRECTNESS-FIX-ACCEPTANCE.md)。本次验收不授权分支合并、不启动其他功能。
+
+## DEC-037 — User Event 仅表达开发者自定义业务事件
+
+**状态：已验收（负责人授权审查、验收及合并），源码基线 `518fed6`。**
+
+决策：UserEventSpec 改为 type/data，最终 UserEvent 仅 invocation_id、sequence、timestamp、type、data。不自动附加执行来源字段，不新增 source/details 容器。保留完整 UserEventContext、六种 Mapper 触发、同步 EventSink、独立 Sequence、异常隔离及现有恢复语义。开发者按需将来源信息放入 data；RuntimeEvent 不变。统一 Core Codec 按需编码新事件。
+
+原因：User Event 面向业务/UI，来源信息由应用协议决定；Runtime Event 已承担标准化执行观测。自动附加来源使业务事件契约和运行调试语义不必要耦合。简化不应损失 Mapper 获得真实执行身份的能力。
+
+后果：局部破坏性公开字段变更，直接替换旧 kind/payload 与自动来源字段，不承诺旧 User Event JSON 迁移。保留现有执行语义与 Checkpoint 格式；不引入存储、异步事件或其他功能。部分替代 DEC-024/025 相关最终事件结构，其他决定保持有效。详见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)。

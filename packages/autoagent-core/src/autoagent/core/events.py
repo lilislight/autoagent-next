@@ -241,24 +241,11 @@ class LoggingEventSink:
             return
         self._logger.log(
             self._log_level,
-            "UserEvent invocation_id=%s sequence=%d timestamp_us=%d phase=%s "
-            "node_id=%s scope=%s unit_index=%s attempt=%s segment_index=%s "
-            "handler=%s handler_name=%s suspension_id=%s continuation_name=%s "
-            "kind=%s payload=%r",
+            "UserEvent invocation_id=%s sequence=%d timestamp_us=%d type=%s data=%r",
             event.invocation_id,
             event.sequence,
             event.timestamp,
-            event.phase,
-            event.node_id,
-            event.scope,
-            event.unit_index,
-            event.attempt,
-            event.segment_index,
-            event.handler,
-            event.handler_name,
-            event.suspension_id,
-            event.continuation_name,
-            event.kind,
-            event.payload,
+            event.type,
+            event.data,
             extra={"user_event": event},
         )

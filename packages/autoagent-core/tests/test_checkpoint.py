@@ -735,10 +735,13 @@ async def test_stable_status_does_not_allow_management_during_boundary_or_respon
 async def test_load_changes_event_configuration_and_recovers_segment_and_sequences() -> (
     None
 ):
+    contexts: list[UserEventContext] = []
+
     def again(value: int, response: bool) -> int | Suspension:
         return value if response else ask(value)
 
     def message(ctx: UserEventContext) -> UserEventSpec:
+        contexts.append(ctx)
         return UserEventSpec("progress", ctx.value)
 
     workflow = Workflow(
@@ -757,17 +760,24 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
     inv = Invocation(workflow, input=7)
     [first_id] = (await inv.run()).state.suspensions
     [second_id] = (await inv.resume({first_id: False})).state.suspensions
+    assert not contexts
     off = inv.checkpoint()
     inv.unload()
     first_sink = Sink(user=True)
     inv.load(off, event_sink=first_sink)
     [third_id] = (await inv.resume({second_id: False})).state.suspensions
     assert [event.sequence for event in first_sink.runtime] == list(range(1, 6))
-    assert first_sink.user[0].phase == "responded"
-    assert (first_sink.user[0].segment_index, first_sink.user[0].handler_name) == (
+    assert [(event.sequence, event.type) for event in first_sink.user] == [
+        (1, "progress"),
+        (2, "progress"),
+    ]
+    accepted = contexts[0]
+    assert (accepted.phase, accepted.segment_index, accepted.handler_name) == (
+        "responded",
         2,
         "again",
     )
+    assert accepted.suspension_id == second_id and accepted.value is False
     assert [
         event.payload["segment_index"]
         for event in first_sink.runtime
@@ -778,6 +788,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
     inv.unload()
     inv.load(data)
     inv.respond({third_id: True})
+    assert len(contexts) == 2
     data = inv.checkpoint()
     inv.unload()
     final_sink = Sink(user=True)
@@ -785,7 +796,21 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
     assert (await inv.run()).outputs == {"exit": 7}
     assert final_sink.runtime[0].sequence == first_sink.runtime[-1].sequence + 1
     assert final_sink.user[0].sequence == first_sink.user[-1].sequence + 1
-    assert final_sink.user[0].segment_index == 4
+    [last_event] = final_sink.user
+    assert (last_event.invocation_id, last_event.type, last_event.data) == (
+        inv.id,
+        "progress",
+        7,
+    )
+    assert (
+        contexts[-1].phase,
+        contexts[-1].segment_index,
+        contexts[-1].handler_name,
+    ) == (
+        "call_output",
+        4,
+        "again",
+    )
     assert all(event.event_type != "NodeStarted" for event in final_sink.runtime)
     assert final_sink.runtime[-1].timing.elapsed_ns is None
 

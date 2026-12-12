@@ -20,7 +20,7 @@ def double(value: int) -> int:
 
 
 def result_message(ctx: UserEventContext) -> UserEventSpec:
-    return UserEventSpec("result.ready", {"result": ctx.value})
+    return UserEventSpec(type="result.ready", data={"result": ctx.value})
 
 
 async def main() -> None:

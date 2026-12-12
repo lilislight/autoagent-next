@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 from .codec import _DEFAULT_CODEC, Codec
 from .errors import ErrorInfo, SerializationError
@@ -41,10 +41,10 @@ class UserEventContext:
 
 @dataclass(frozen=True, slots=True)
 class UserEventSpec:
-    """A mapper's requested message. A None payload is valid."""
+    """A mapper's requested message. None is valid data."""
 
-    kind: str
-    payload: Any
+    type: str
+    data: Any
 
 
 UserEventMapper = Callable[[UserEventContext], UserEventSpec | None]
@@ -64,26 +64,16 @@ class UserEvents:
 
 @dataclass(frozen=True, slots=True)
 class UserEvent:
-    """An owned business message. Timestamp is Unix epoch microseconds."""
+    """A business message. Timestamp is Unix epoch microseconds."""
 
     invocation_id: str
     sequence: int
     timestamp: int
-    kind: str
-    payload: Any
-    phase: UserEventPhase
-    node_id: str
-    scope: ExecutionScope
-    unit_index: int | None = None
-    attempt: int | None = None
-    segment_index: int | None = None
-    handler: UserEventHandler | None = None
-    handler_name: str | None = None
-    suspension_id: str | None = None
-    continuation_name: str | None = None
+    type: str
+    data: Any
 
     def to_json(self, *, codec: Codec | None = None) -> str:
-        """Encode this business message and its execution identity."""
+        """Encode this business message with the Core Codec."""
         return (codec or _DEFAULT_CODEC)._dumps("user-event", self, _USER_RECORDS)
 
     @classmethod
@@ -95,14 +85,12 @@ class UserEvent:
             or type(value.invocation_id) is not str
             or type(value.sequence) is not int
             or type(value.timestamp) is not int
-            or type(value.kind) is not str
-            or value.phase not in get_args(UserEventPhase)
-            or type(value.node_id) is not str
-            or type(value.scope) is not tuple
-            or any(type(frame) is not LoopIteration for frame in value.scope)
+            or type(value.type) is not str
+            or not value.type.strip()
         ):
             raise SerializationError("Invalid User Event fields.")
         return value
 
 
+# Mapper data can explicitly contain execution scopes and errors.
 _USER_RECORDS = (UserEvent, LoopIteration, ErrorInfo)
