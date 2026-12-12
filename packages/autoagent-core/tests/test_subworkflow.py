@@ -512,7 +512,10 @@ async def test_nested_and_cross_boundary_loops_match_manual_graph(
         return ctx.output >= 4
 
     def mapped(ctx: UserEventContext) -> UserEventSpec:
-        return UserEventSpec("work", ctx.value)
+        return UserEventSpec(
+            type="work",
+            data={"node_id": ctx.node_id, "scope": ctx.scope, "output": ctx.value},
+        )
 
     work = Node("work", STEP, user_events=UserEvents(node_output=mapped))
     child = Workflow(
@@ -571,7 +574,7 @@ async def test_nested_and_cross_boundary_loops_match_manual_graph(
         assert [
             RuntimeEvent.from_json(event.to_json()) for event in sink.runtime
         ] == sink.runtime
-        assert {event.node_id for event in sink.user} == {"group/work"}
+        assert {event.data["node_id"] for event in sink.user} == {"group/work"}
         results.append(
             (
                 [replace(event, timestamp=0, timing=None) for event in sink.runtime],

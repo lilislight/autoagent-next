@@ -270,7 +270,7 @@ async def test_decorated_event_sink_adapter_is_accepted_without_false_rejection(
     assert res.state.status == "completed"
     assert res.outputs["work"] is box
     assert recorded_runtime
-    assert len(recorded_user) == 1 and recorded_user[0].payload is box
+    assert len(recorded_user) == 1 and recorded_user[0].data is box
 
 
 async def test_stream_return_annotation_resolves_independently_of_unresolved_param() -> (

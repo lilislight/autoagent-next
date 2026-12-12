@@ -119,7 +119,7 @@ async def test_logging_handler_failure_uses_existing_sink_isolation(
 
 
 @pytest.mark.parametrize("runtime_on", [False, True])
-async def test_logging_user_event_has_structured_identity_and_payload(
+async def test_logging_user_event_has_structured_message(
     runtime_on: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     from dataclasses import replace
@@ -127,7 +127,10 @@ async def test_logging_user_event_has_structured_identity_and_payload(
     def double(value: int) -> int:
         return value * 2
 
+    contexts: list[UserEventContext] = []
+
     def mapper(ctx: UserEventContext) -> UserEventSpec:
+        contexts.append(ctx)
         return UserEventSpec("result.ready", {"result": [ctx.value]})
 
     node = Node(
@@ -163,18 +166,21 @@ async def test_logging_user_event_has_structured_identity_and_payload(
     assert len(runtime) == (10 if runtime_on else 0)
     assert all(record.levelno == logging.WARNING for record in records)
     event = user.user_event
-    assert (event.invocation_id, event.sequence, event.payload) == (
+    assert (event.invocation_id, event.sequence, event.type, event.data) == (
         "with-events",
         1,
+        "result.ready",
         {"result": [6]},
     )
-    assert (event.node_id, event.phase, event.attempt, event.unit_index) == (
+    [ctx] = [ctx for ctx in contexts if ctx.invocation_id == "with-events"]
+    assert (ctx.node_id, ctx.phase, ctx.attempt, ctx.unit_index) == (
         "exit",
         "call_output",
         1,
         0,
     )
     message = user.getMessage()
-    assert "kind=result.ready" in message
-    assert "node_id=exit" in message
-    assert "payload={'result': [6]}" in message
+    assert message == (
+        f"UserEvent invocation_id=with-events sequence=1 timestamp_us={event.timestamp} "
+        "type=result.ready data={'result': [6]}"
+    )
