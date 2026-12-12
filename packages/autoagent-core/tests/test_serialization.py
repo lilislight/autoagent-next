@@ -1,5 +1,6 @@
-"""Versioned JSON round trips for values and the existing Event API."""
+"""Versioned JSON round trips for values and the Event API."""
 
+import json
 from datetime import UTC, date, datetime, timedelta, timezone
 from uuid import UUID
 
@@ -7,6 +8,7 @@ import pytest
 
 from autoagent.core import (
     Codec,
+    ErrorInfo,
     Invocation,
     Node,
     Operator,
@@ -114,33 +116,102 @@ def test_event_round_trip_distinguishes_missing_data_and_none() -> None:
         decoded = RuntimeEvent.from_json(event.to_json())
         assert decoded == event
         assert decoded.has_data is event.has_data
-    codec = value_codec()
     event = UserEvent(
-        "inv",
-        4,
-        103,
-        "step",
-        Value((b"bytes", None)),
-        "responded",
-        "node",
-        (LoopIteration("outer", 1),),
-        0,
-        2,
-        3,
-        "continuation",
-        "first",
-        "sid",
-        "next",
+        invocation_id="inv", sequence=4, timestamp=103, type="step", data=None
     )
+    assert UserEvent.from_json(event.to_json()) == event
+
+
+def test_user_event_serializes_registered_and_explicit_core_values() -> None:
+    codec = value_codec()
+    scope = (LoopIteration("outer", 1),)
+    failure = ErrorInfo("ValueError", "business error", "node", "operator", 0)
+    event = UserEvent(
+        invocation_id="inv",
+        sequence=4,
+        timestamp=103,
+        type="step",
+        data={
+            "value": Value((b"bytes", None)),
+            "scope": scope,
+            "error": failure,
+            "continuation_name": "next",
+            "unit_index": 0,
+            "attempt": 2,
+            "segment_index": 3,
+        },
+    )
+    with pytest.raises(SerializationError):
+        event.to_json()
     data = event.to_json(codec=codec)
+    envelope = json.loads(data)
+    assert (envelope["version"], envelope["kind"]) == (1, "user-event")
+    tag, name, field_values = envelope["value"]["$"]
+    assert (tag, name) == ("core", "UserEvent")
+    assert len(field_values) == 5 and field_values[:4] == ["inv", 4, 103, "step"]
     with pytest.raises(SerializationError):
         UserEvent.from_json(data)
     result = UserEvent.from_json(data, codec=codec)
-    assert result.payload.data == (b"bytes", None)
-    assert result.scope == event.scope and result.continuation_name == "next"
-    assert (result.unit_index, result.attempt, result.segment_index) == (0, 2, 3)
+    value = result.data["value"]
+    assert type(value) is Value and value.data == (b"bytes", None)
+    assert result.data == {**event.data, "value": value}
+    assert type(result.data["scope"][0]) is LoopIteration
+    assert type(result.data["error"]) is ErrorInfo
     with pytest.raises(SerializationError):
         RuntimeEvent.from_json(data, codec=codec)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        [42, 4, 103, "step", None],
+        ["inv", True, 103, "step", None],
+        ["inv", 4, "103", "step", None],
+        ["inv", 4, 103, 1, None],
+        ["inv", 4, 103, " \t", None],
+        ["inv", 4, 103, "step"],
+    ],
+)
+def test_user_event_rejects_invalid_fields(fields) -> None:
+    invalid = {
+        "version": 1,
+        "kind": "user-event",
+        "value": {"$": ["core", "UserEvent", fields]},
+    }
+    with pytest.raises(SerializationError):
+        UserEvent.from_json(json.dumps(invalid))
+
+
+def test_user_event_rejects_the_old_record_layout() -> None:
+    old = {
+        "version": 1,
+        "kind": "user-event",
+        "value": {
+            "$": [
+                "core",
+                "UserEvent",
+                [
+                    "inv",
+                    4,
+                    103,
+                    "step",
+                    None,
+                    "responded",
+                    "node",
+                    {"$": ["tuple", []]},
+                    0,
+                    2,
+                    3,
+                    "continuation",
+                    "first",
+                    "sid",
+                    "next",
+                ],
+            ]
+        },
+    }
+    with pytest.raises(SerializationError, match="Invalid field count for UserEvent"):
+        UserEvent.from_json(json.dumps(old))
 
 
 async def test_unsupported_serialization_type_remains_valid_in_execution() -> None:

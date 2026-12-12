@@ -874,7 +874,10 @@ async def test_failure_delivery_only_accepts_responses_for_live_work(
         return UserEventSpec("error", ctx.value.phase)
 
     def response_message(ctx: UserEventContext) -> UserEventSpec:
-        return UserEventSpec("answer", ctx.value)
+        return UserEventSpec(
+            type="answer",
+            data={"suspension_id": ctx.suspension_id, "response": ctx.value},
+        )
 
     class ReentrantSink(Sink):
         runtime_event_enabled = runtime_on
@@ -891,9 +894,9 @@ async def test_failure_delivery_only_accepts_responses_for_live_work(
             probe()
 
         def append_user_event(self, event: UserEvent) -> None:
-            if event.phase == "responded":
-                responded.append(event.suspension_id)
-            if event.phase == "error" and boundary == "user":
+            if event.type == "answer":
+                responded.append(event.data["suspension_id"])
+            if event.type == "error" and boundary == "user":
                 probe()
 
     waiting = Operator("park", ask, continuations={"resume": resume})
