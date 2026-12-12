@@ -4,7 +4,7 @@
 
 Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3e7cc876987bb6`，Core 已验收。整体功能范围见 [DESIGN](DESIGN.md)，决策见 [DECISIONS](DECISIONS.md)。
 
-工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）。本地 worktree、构建和测试结果尚未独立核验。尚无 Host 功能实现。Core DEC-038 已批准，待实现与验收；Host 以新原生数据/独立 Handler 边界继续详细设计，待 Core 合入 main 后同步。详见 DECISIONS HD-004。
+工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）。本地 worktree、构建和测试结果尚未独立核验。尚无 Host 功能实现。Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对合并后的 Core 公共接口及分支包含关系；未在本轮执行测试或构建。Host 以原生 Checkpoint/独立同步 Handler 为当前基线，见 DESIGN §4、DECISIONS HD-004。
 
 本路线图的阶段划分已经负责人确认。下一步进入 Phase 1.1 详细设计；具体功能契约、实现要求和验收标准须在对应阶段开始前确认。路线图本身不授权未确定功能的实现。
 
@@ -39,6 +39,7 @@ Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3
 - 确定复用 Core 类型与 Host 自定义记录的边界，明确原生对象与编码数据的处理方式。
 - 确定读写、查询、分页、过滤、删除、序列化及资源生命周期契约；设计 Host 默认 Codec 的接口、格式、类型支持及扩展边界，不要求 Memory 或其他原生消费路径强制编码。
 - 考虑 Phase 2 的事件交付与批量写入需求，以及产品扩展数据库表和事务的方式；不提前建设复杂的通用数据库抽象。
+- 根据新 Core 接口，优先讨论 Codec 类型与引用语义、记录所有权、独立 Event 序号及索引、Checkpoint 与 Result 的不同契约。内容去重/Artifact 只作为待评估问题，不引入未批准的系统。
 
 ### 1.2 MemoryStorage
 
@@ -58,7 +59,7 @@ Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3
 ### 2.1 Event Handler 与事件分发
 
 - 接入 Core 的独立 runtime_event_handler、user_event_handler 及 runtime_event_level，支持各自配置、Storage 交付及外部消费者；具体分发机制由 Host 实现。
-- 先以 MemoryStorage 验证交付行为，不改变 Core Event 契约。
+- 先以 MemoryStorage 验证交付行为，不改变 Core Event 契约；考虑构造期间 Event、同步 Handler 异常隔离、序号空洞及无 Handler 时不采集。
 
 ### 2.2 Buffer 与数据库 Writer
 
@@ -92,7 +93,7 @@ Host 独立开发分支 `host`，基于 main 提交 `227171c41b5fe71ef22320b78a3
 ### 4.2 恢复与驻留管理
 
 - 实现稳定边界原生 Checkpoint 提取、外部编码保存、读取解码、Load/Unload 及终态 Invocation 对象释放；不经过 Event Handler。
-- 确定恢复、保存和卸载失败的行为，保留历史记录，不产生第二套 RuntimeState。
+- 确定恢复、保存和卸载失败的行为，保留历史记录，不产生第二套 RuntimeState；明确旧 Checkpoint 与既存历史的关系，以及终态结果不使用 Checkpoint。当前 Core 无 Fork API，不在此阶段自行补出该语义。
 - 暂不内置自动卸载、LRU 或定时清理策略。
 
 ### 4.3 Host 生命周期与统一查询
