@@ -40,7 +40,7 @@ assert result.outputs == {"second": 42}
 - **Live Context & atomic patches**: Each invocation maintains a live top-level `str`-keyed Context mapping. Synchronous hooks read the current committed Context; `OutputBinding` returns `ContextPatch(set=..., delete=...)` or `None`, validated and committed atomically before edge conditions run.
 - **Operators, Map & Stream**: Entry handlers accept 0 or 1 positional argument; continuations accept `(output, response)`. Sync handlers run directly, async handlers are awaited, and streams consume sync/async iterables via a per-attempt writable `StreamReducer`. `Map` bounds concurrent units over a `list` and preserves input order. `OperatorContract` records optional calling-protocol and raw Python type metadata.
 - **Control & interaction**: `Invocation` exposes `run()`, `pause()`, `resume(responses)`, `respond(responses)`, `cancel()`, `result`, and `watch()`. Operators suspend explicitly by returning `RuntimeAPI.current().suspend(request=..., output=...)`.
-- **Events**: Optional synchronous `EventSink` supports independent Runtime Events (`basic` / `standard` / `full`) and declarative node-level `UserEvents` mappers, plus a built-in `LoggingEventSink`.
+- **Events and checkpoints (approved maintenance target; implementation pending)**: Independent optional synchronous `runtime_event_handler` and `user_event_handler`, `runtime_event_level` (`basic` / `standard` / `full`), and node-level `UserEvents` mappers. Built-in `log_runtime_event` and `log_user_event` are opt-in. Native checkpoints and event objects are serialized only by external consumers. See [the maintenance requirements](docs/requirements/CORE-EXTERNAL-INTERFACE.md).
 
 ## Development
 

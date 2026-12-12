@@ -211,3 +211,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### User Event Simplification（定向维护）
 
 **状态：已验收，源码基线 `518fed6`，生产源码树 `74e915a661b8d49068db6dc1bf6935be16dd42e0`。** 基于 `3d3dcffc88be571a520f7c4ceed18a9bc721c50d`，面向 Host 与业务 UI 简化 UserEventSpec / UserEvent，保留 Mapper Context、触发及执行语义。范围与验收标准见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)，设计见 DESIGN §12.3、DEC-037。不新设 Phase；保留既有验收记录。实现方报告 Core/workspace 各 819 tests 通过，隔离无 Pydantic 814 passed/5 skipped，含 Pydantic 819 passed；Review 未独立运行测试。两轮 Map/User 耗时降低 15.20%、13.85%，Stream Chunk/User 降低 14.75%、13.73%。详见 [实现报告](reports/REPORT-USER-EVENT-SIMPLIFICATION.md) 和 [验收审查](reviews/USER-EVENT-SIMPLIFICATION-ACCEPTANCE.md)。负责人授权合并 main，Host 与 Agent 仅通过 main 同步已验收 Core 变更。
+
+### Core External Interface Simplification（定向维护）
+
+**状态：设计已确认，待实现、Review 及负责人验收。** 基线 main `e85a0dce73f586b83d3f0740a790d8297c6baae4`；开发分支 `core-external-interface`。删除 Core Codec、EventSink、LoggingEventSink，改为原生 Checkpoint、原生 Event 和独立同步 Handler；不引入新的恢复功能，不改变已验收执行语义。当前契约见 DESIGN §12.2–12.4、DEC-038、[Core External Interface Simplification](requirements/CORE-EXTERNAL-INTERFACE.md)。历史里程碑及测试/性能数据仅描述当时版本，不代表新设计已实现。验收后再经授权合并 main，并由 Host / Agent 分支通过 main 同步。
