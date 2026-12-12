@@ -55,9 +55,9 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ### Phase 4 — Environment & Built-in Tools
 
 - **目标**：补充实际可复用工具，先完成本地文件能力；独立 Environment 暂缓，不预建抽象。使用已有 Tool/ToolSet 与 Core 组合验证。
-- **Phase 4.1 — File Tools**：负责人已撤回首次实现，修订需求后从 `25685f9` 重新实现（AD-012），待统一审查/验收。七个工具（read/write/edit/list/glob/grep/manage_files）、Workspace 绑定、Python 原生文件操作与 regex/pathspec、FileChange/Diff 回调和 Core 事件集成示例。前置 Provider 小增量：Responses 图片工具结果编码及 Chat Completions 非文本结果转文本错误。参见 [正式需求](requirements/PHASE4.1.md)、[历史评审草案](requirements/PHASE4.1-FILE-TOOLS-DRAFT.md)、DESIGN §5.9–5.10/§7–8 与 AD-009–012。
+- **Phase 4.1 — File Tools**：负责人已撤回首次实现，修订需求后从 `25685f9` 重新实现（AD-012），待统一审查/验收。七个工具（read/write/edit/list/glob/grep/manage_files）、Workspace 绑定、Python 原生文件操作与 regex/pathspec、FileChange/Diff 回调和独立使用示例。前置 Provider 小增量：Responses 图片工具结果编码及 Chat Completions 非文本结果转文本错误。参见 [正式需求](requirements/PHASE4.1.md)、[历史评审草案](requirements/PHASE4.1-FILE-TOOLS-DRAFT.md)、DESIGN §5.9–5.10/§7–8 与 AD-009–013。
 - **后续**：File Tools 功能实现与验收后再讨论 Rule Policy、Workspace 授权与递归资源权限；不在 4.1 提前实现。Shell/进程、Web、HTTP、Python、Task 等其他工具按实际需求分阶段设计，编号与契约待定。
-- **状态**：Phase 4.1 重新实现待开始，旧实现/审查保存在 agent-rebuild-filetools-first-attempt，不计入现行验收；其他阶段待设计。
+- **状态**：Phase 4.1 重新实现已提交，待正式审查；旧实现/审查保存在 agent-rebuild-filetools-first-attempt，不计入现行验收；其他阶段待设计。
 
 ### Phase 5 — MCP（待设计）
 
@@ -77,11 +77,11 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ### Phase 8 — Agent Orchestration（暂缓，待设计）
 
 - **目标**：复用 Core 运行能力，将 Provider、Tool、Policy、Context 等组合为实际 Agent Workflow；后续讨论审批、Agent Loop、ReAct、Plan 与多 Agent 交互。
-- **状态**：暂停原编排开发计划，待前序能力推进后再定义范围和接口。基础设施与真实 Core 的集成验证仍持续进行。参见 DESIGN §12。
+- **状态**：暂停原编排开发计划，待前序能力推进后再定义范围和接口。基础组件采用包内测试和独立示例；正式编排完成后再开展真实跨包端到端验证（AD-013）。参见 DESIGN §12。
 
 ## 5. 下一步
 
 1. Phase 1–2 已验收，保持精简 Models 与组合式 Provider；其他协议/模型差异按需适配。
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 实现报告记录 724 项通过，Review Agent 源码审查通过；正式验收仍需负责人明确确认。
-3. 按修订后的 PHASE4.1 从 V2 成熟实现出发重新实现 Provider 前置增量及七个 File Tools，完成回调/Diff、跨模块集成和统一审查；负责人确认后验收，再讨论 Rule Policy。独立 Environment 暂缓。
+3. 按修订后的 PHASE4.1 从 V2 成熟实现出发重新实现 Provider 前置增量及七个 File Tools，完成回调/Diff、包内组合验证和统一审查；负责人确认后验收，再讨论 Rule Policy。独立 Environment 暂缓。
 4. Phase 5–8 依次推进 MCP、Skills、Context Engineering、Agent Orchestration 的具体设计；当前不进入编排实现。
