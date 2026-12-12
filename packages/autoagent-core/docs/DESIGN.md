@@ -314,7 +314,7 @@ FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure �
 ### 11.1 数据与所有权
 
 - 执行层传递原生 Python 对象，包括 Pydantic、TypedDict、容器、标准库类型或自定义对象；不限制业务类型、不递归校验、不自动转换、不强制序列化。资源由开发者/外部 Host 管理，Core 不承诺其持久化、恢复或资源生命周期。
-- Invocation 初始 Input、初始 Context 及已接受 Response，InputMapping/Aggregation/Operator/Continuation 返回的业务值、Suspension request/output、每次 yield 的 Chunk、Reducer finish 结果及 UserEvent payload，在提交/交付成功后归 Core 所有。提供者不得通过旧引用修改对象或共享可变子对象；可转交已由 Core 持有的只读值，无须复制。Context Patch 的新值适用同样规则。控制对象与业务数据区分。
+- Invocation 初始 Input、初始 Context 及已接受 Response，InputMapping/Aggregation/Operator/Continuation 返回的业务值、Suspension request/output、每次 yield 的 Chunk、Reducer finish 结果及 UserEvent data，在提交/交付成功后归 Core 所有。提供者不得通过旧引用修改对象或共享可变子对象；可转交已由 Core 持有的只读值，无须复制。Context Patch 的新值适用同样规则。控制对象与业务数据区分。
 - Operator 输入及 Continuation 参数、Hook 的 Context/Incoming/Input/Output/Chunk 等业务值、公开 Result/Request/Event 均为语义只读；直接共享原生对象，不防御性复制。需要可写数据由用户自行构造或复制。Reducer State 为每次 Attempt 局部可写状态，不得借其间接修改只读业务值。
 - 固定 mapped input 指已经准备完成的逻辑业务值；Retry 复用该值而非重跑 InputMapping，合法执行不修改它。并行消费者可以安全共享。Core 不将自身可写的内部调度列表、槽位或活动 Context 顶层容器直接作为框架生成的稳定结构记录发布；保留必要结构复制，避免内部操作污染合法业务消费者。开发者主动传递 Live Context 视图或其他动态业务对象时，保留对象自身行为，不冻结、不递归扫描；需要稳定业务值由提供者显式构造。不得为了“零复制”删除框架结构隔离。
 - 取消 Frozen Model/List/Map、自定义数据代理和通用 freeze/materialize 路径。结构性 frozen dataclass、tuple、MappingProxyType 等可用于真实框架结构，不用于递归包装普通业务值。
@@ -385,6 +385,8 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 ### 12.3 User Event
 
 User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 Sink 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步重入 respond 时 User Event 可能先生成 responded 后生成 suspended；保留实际生成及即时交付，不承诺同一 Suspension 的额外因果排序，不增设通知队列。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。Phase 4.3.1 替代旧字典及双 Sink 公开接口：EventSink 提供 append_runtime_event 与 append_user_event，两类采集、Recorder 和序号仍独立；只在各自启用时工作。详见 [Phase 4.3.1](requirements/PHASE4.3.1.md)。
+
+**维护调整（DEC-037）**：最终 UserEvent 只包含 invocation_id、sequence、timestamp（Unix epoch 微秒）、type、data；UserEventSpec 仅 type、data，替代 kind/payload。Core 自动提供前三项，业务类型和数据完全由 Mapper 决定，不附加 phase、node_id、scope、Unit/Attempt/Segment、Handler 或 Suspension 等来源字段，也不增设来源容器。UserEventContext 保留现有完整能力，开发者按需将来源信息写入 data。保留六种触发位置、同步交付、独立序号、原生对象语义、异常隔离及恢复行为。统一 Core Codec 继续按需编码新事件。详见 [User Event Simplification](requirements/USER-EVENT-SIMPLIFICATION.md)。历史 Phase 4.3/4.3.1 与本调整冲突的最终事件字段以本需求为准。
 
 ### 12.4 Serialization、Checkpoint 与 Load/Unload（Phase 4.4 已确认设计）
 

@@ -81,14 +81,14 @@ class UserEventRecorder:
                 raise ContractError(
                     "A UserEventMapper must return UserEventSpec or None."
                 )
-            kind, value = spec.kind, spec.payload
+            event_type, data = spec.type, spec.data
         except Exception as exc:  # noqa: BLE001 - A spec may have user-defined accessors.
             self._report(context, "spec", exc)
             return
         try:
-            if not issubclass(type(kind), str) or not str.strip(kind):
-                raise ContractError("A User Event kind must be a non-empty string.")
-            kind = str.__str__(kind)
+            if not issubclass(type(event_type), str) or not str.strip(event_type):
+                raise ContractError("A User Event type must be a non-empty string.")
+            event_type = str.__str__(event_type)
         except ContractError as exc:
             self._report(context, "spec", exc)
             return
@@ -98,18 +98,8 @@ class UserEventRecorder:
             self.invocation_id,
             self.sequence,
             time_ns() // 1_000,
-            kind,
-            value,
-            context.phase,
-            context.node_id,
-            context.scope,
-            context.unit_index,
-            context.attempt,
-            context.segment_index,
-            context.handler,
-            context.handler_name,
-            context.suspension_id,
-            context.continuation_name,
+            event_type,
+            data,
         )
         try:
             call_hook(self.sink.append_user_event, event)

@@ -151,7 +151,7 @@ async def test_pydantic_default_factory_shared_model_is_never_rebuilt_or_mutated
     assert observed["op_b"] is req
     assert observed["user_mapper"] is req
     assert result.outputs["b"] is req
-    assert sink.user_events[0].payload is req
+    assert sink.user_events[0].data is req
     assert req.config is external_shared
     assert id(req.config) == orig_config_id
     assert id(req.config.tags) == orig_tags_id

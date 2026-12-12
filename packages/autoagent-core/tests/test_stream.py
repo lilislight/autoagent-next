@@ -61,12 +61,12 @@ class StreamMessages:
         pytest.fail("Runtime Event collection is disabled.")
 
     def append_user_event(self, event: UserEvent) -> None:
-        if event.phase == "chunk":
-            self.chunks.append((event.attempt, event.payload))
+        if event.type == "chunk":
+            self.chunks.append(event.data)
 
 
 def stream_message(ctx: UserEventContext) -> UserEventSpec:
-    return UserEventSpec(ctx.phase, ctx.value)
+    return UserEventSpec(type=ctx.phase, data=(ctx.attempt, ctx.value))
 
 
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
