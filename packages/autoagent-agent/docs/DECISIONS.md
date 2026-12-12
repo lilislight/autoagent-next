@@ -61,3 +61,21 @@ Policy 返回 ToolDecision 或 None（未匹配）；依次评估全部工具绑
 Agent 规划为 Models、Providers、Tools、Environment、Built-in Tools、MCP、Skills、Context Engineering、Orchestration 九个功能域，保持一个 Package、唯一工作区依赖 Core，重型 SDK 按需可选。先开发实际环境与预定义工具，再规划 MCP、Skills、Context，最后设计 Agent Orchestration。Context 放在编排之前以避免先建立临时 Agent Loop 接口再重构；Phase 4 重新定义为 Environment & Built-in Tools，原 Phase 4/5 尚无实现的编排/上下文分别调整为 Phase 8/7，新增 Phase 5 MCP、Phase 6 Skills。Phase 1–3 的历史编号、需求及验收证据保留。
 
 本次确认架构范围和开发顺序，不批准 Environment 后端抽象、预定义工具清单的具体契约、MCP/Skills/Context/Orchestration API 或立即开发所有模块。Phase 4 首先讨论 Environment 与 Built-in Tools 边界和本地文件、搜索、终端的最小可用范围，不提前创建目录、依赖或抽象；具体要求另行确认后再实现。
+
+## AD-009 — FileTools：原生实现、Workspace 绑定及能力范围（2026-12-13）
+
+负责人确认 Phase 4.1 直接建设可生产使用的本地文件工具，独立 Environment 暂缓（细化 AD-008，不改变其他功能域规划）。FileTools 为普通 class，构造绑定 workspace，复用 FunctionTool 与 Iterable/ToolSet；不恢复 V2 FileService、Backend、ToolGroup、ToolOutput、文件版本、Cursor 或隐式 Context。工作目录是路径基准和后续权限依据，不是沙箱。Rule Policy/OperationResolver、审批及隔离另行设计，本阶段不实现。
+
+评审后的最终工具集为 Read/Write/Edit/List/Glob/Grep/Manage 七项，而非草案十一项或评审六项；低频 stat/mkdir/copy/move/delete 合并为共性参数的 manage_files，不引入每操作独立联合模型，提供基本文件和目录操作，不追求事务性。Read 默认 2000 行，单行截断，取消 column；Edit 保留批量精确匹配、replace_all、合法 no-op（无实际变化不写入）。采用 Python 原生文件 API，明确“不依赖 CLI”不等于“不依赖第三方 Python 库”：直接参考 V2 regex（匹配超时）与 pathspec（Gitignore），不使用标准库 re 的协作超时冒充硬匹配超时。所有磁盘 I/O 通过 to_thread，协作取消、原子写入及跨实例进程内分片锁；不保证跨进程事务。必须借鉴 V2 正确性算法而非其重型架构。正式接口和验收见 DESIGN §7–8 与 PHASE4.1。
+
+## AD-010 — 多模态 Tool Result 的标准协议映射与文本降级（2026-12-13）
+
+负责人确认标准 Chat Completions 的工具结果不支持多模态时无需模拟支持，直接让 LLM 收到文本错误。保持原 tool_call_id 和已有文本内容，明确告知无法传输的多模态类型，不因该原因抛 ProviderProtocolError，不伪造 user 消息，不传 Base64 文本，不改历史 DTO/is_error 或引入可选兼容模式。工具执行成功与协议无法传输是不同事实。
+
+ResponsesAdapter 对纯文本保持原字符串 output，对图片及文本混合结果使用原生 function_call_output 内容数组（input_text/input_image），音视频仍明确不支持。这是所有工具可复用的 Provider 前置增量，不在 FileTools 特判，不修改 Models 或 FunctionTool。细化 AD-003；历史 Phase 2.2/2.3 需求及验收原样保留，当前契约见 DESIGN §5.9.3/§5.10 和 PHASE4.1 §8。
+
+## AD-011 — FileChange 回调分离 LLM 结果与业务变更（2026-12-13）
+
+负责人确认方案 B：FileTools 通过可选同步 on_change(FileChange) 通知实际文件变更，必要时生成有界 Unified Diff；回调在提交成功和释放锁后由 I/O 工作线程调用，异常记录不改变已成功结果；无变化不通知。外部消费者自行记录、聚合和渲染，LLM 仅接收普通工具结果及紧凑有界编辑 Diff。相较完整 Diff 注入模型或恢复通用 ToolOutput/metadata，普通回调无需改变通用工具契约，亦不滥用 Provider native。
+
+上层可使用线程安全队列，或用每次调用独立 ContextVar 收集后经 Operator Output 与 Core UserEvents.call_output 映射 type/data；业务数据可关联 tool_call_id，FileTools 本身不知晓 Core/Session/Invocation。集成仅提供示例和验证，不增加通用 ToolContext、EventBus 或 Agent Loop；不保证取消后 call_output 一定生成、事务一致性、全局顺序或可靠审计。Snapshot、Undo/Redo、Session 聚合及 UI 后续设计。详见 DESIGN §8.3 与 PHASE4.1 §9。
