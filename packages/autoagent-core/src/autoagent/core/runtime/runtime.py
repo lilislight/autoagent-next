@@ -23,26 +23,27 @@ from .._event_recording import (
     seconds_ns,
 )
 from .._user_event_recording import UserEventCall, UserEventRecorder
-from ..codec import Codec
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
 from ..contract import UNSET
 from ..errors import (
+    CheckpointError,
     ContractError,
     ErrorInfo,
     InvocationControlError,
     LoopControlError,
-    SerializationError,
     WorkflowNoOutput,
     WorkflowStalled,
     error_code,
 )
 from ..events import (
     _NO_DATA,
-    EventSink,
+    RuntimeEventHandler,
+    RuntimeEventLevel,
     RuntimeEventTiming,
     RuntimeEventType,
-    _sink_configuration,
+    _check_event_handler,
+    _runtime_level,
 )
 from ..executor.hooks import call_hook
 from ..executor.node import finish_map, prepare_input
@@ -57,6 +58,7 @@ from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
 from ..suspension import _current, _SlotAccess
+from ..user_events import UserEventHandler
 from ..values import (
     prepare_context,
     prepare_context_patch,
@@ -77,7 +79,14 @@ from .result import (
     SuspensionID,
     SuspensionInfo,
 )
-from .state import NodeExecution, Occurrence, RuntimeState, Unit, WaitingSegment
+from .state import (
+    NodeExecution,
+    Occurrence,
+    RuntimeState,
+    Unit,
+    WaitingSegment,
+    retains_suspended_input,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -141,7 +150,9 @@ class Invocation:
         input: Any = UNSET,
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
-        event_sink: EventSink | None = None,
+        runtime_event_handler: RuntimeEventHandler | None = None,
+        user_event_handler: UserEventHandler | None = None,
+        runtime_event_level: RuntimeEventLevel = "standard",
     ) -> None:
         if invocation_id is not None and (
             not isinstance(invocation_id, str) or not invocation_id.strip()
@@ -164,30 +175,39 @@ class Invocation:
         self._active: _Drive | None = None
         self._managing = False
         self._settling = 0
-        if event_sink is None:
+        if runtime_event_handler is None and user_event_handler is None:
             return
         self._settling += 1
         try:
             self._configure_events(
-                event_sink, ir, entry_id, captured_input, captured_context
+                runtime_event_handler,
+                user_event_handler,
+                runtime_event_level,
+                ir,
+                entry_id,
+                captured_input,
+                captured_context,
             )
         finally:
             self._settling -= 1
 
     def _configure_events(
         self,
-        event_sink: EventSink,
+        runtime_event_handler: RuntimeEventHandler | None,
+        user_event_handler: UserEventHandler | None,
+        runtime_event_level: RuntimeEventLevel,
         ir: WorkflowIR,
         entry_id: str,
         captured_input: Any,
         captured_context: dict[str, Any],
     ) -> None:
-        runtime_level, user_enabled = _sink_configuration(event_sink)
-        if user_enabled:
-            self._state.user_events = UserEventRecorder(self.id, event_sink)
-        if runtime_level is not None:
+        if user_event_handler is not None:
+            _check_event_handler(user_event_handler, "user_event_handler")
+            self._state.user_events = UserEventRecorder(self.id, user_event_handler)
+        if runtime_event_handler is not None:
+            _check_event_handler(runtime_event_handler, "runtime_event_handler")
             events = self._state.events = EventRecorder(
-                self.id, event_sink, runtime_level
+                self.id, runtime_event_handler, _runtime_level(runtime_event_level)
             )
             started = monotonic_ns()
             data = _NO_DATA
@@ -218,13 +238,13 @@ class Invocation:
             )
         return InvocationResult(self._id, InvocationState(self._state.observation))
 
-    def checkpoint(self, *, codec: Codec | None = None) -> str:
-        """Encode a stable invocation's current logical state as JSON."""
+    def checkpoint(self) -> dict[str, Any]:
+        """Capture a stable invocation's logical state with native business values."""
         state = self._stable_state("checkpoint")
         self._managing = True
         try:
             now = monotonic() if self._owner is None else self._owner.time()
-            return _checkpoint.capture(state, self._ir, self.id, now, codec)
+            return _checkpoint.capture(state, self._ir, self.id, now)
         finally:
             self._managing = False
 
@@ -238,13 +258,14 @@ class Invocation:
 
     def load(
         self,
-        data: str,
+        checkpoint: dict[str, Any],
         *,
         workflow: Workflow | WorkflowIR | None = None,
-        event_sink: EventSink | None = None,
-        codec: Codec | None = None,
+        runtime_event_handler: RuntimeEventHandler | None = None,
+        user_event_handler: UserEventHandler | None = None,
+        runtime_event_level: RuntimeEventLevel = "standard",
     ) -> Self:
-        """Rebuild this unloaded invocation from a matching JSON checkpoint."""
+        """Rebuild this unloaded invocation from a matching checkpoint."""
         self._check_management("load")
         if self._state is not None or self._terminal is not None:
             raise InvocationControlError(
@@ -252,20 +273,26 @@ class Invocation:
             )
         self._managing = True
         try:
-            value = _checkpoint.read(data, codec)
-            if value.invocation_id != self.id:
-                raise SerializationError(
+            value = _checkpoint.read(checkpoint)
+            if value["invocation_id"] != self.id:
+                raise CheckpointError(
                     "Checkpoint Invocation ID does not match the unloaded invocation."
                 )
-            if (value.workflow_id, value.workflow_version) != (
+            if (value["workflow_id"], value["workflow_version"]) != (
                 self._ir.workflow_id,
                 self._ir.version,
             ):
-                raise SerializationError(
+                raise CheckpointError(
                     "Checkpoint Workflow ID or Version does not match the unloaded invocation."
                 )
             ir = self._ir if workflow is None else _compile(workflow)
-            state = _checkpoint.restore(value, ir, event_sink)
+            state = _checkpoint.restore(
+                value,
+                ir,
+                runtime_event_handler,
+                user_event_handler,
+                runtime_event_level,
+            )
             self._ir, self._state = ir, state
             return self
         finally:
@@ -275,17 +302,20 @@ class Invocation:
     def from_checkpoint(
         cls,
         workflow: Workflow | WorkflowIR,
-        data: str,
+        checkpoint: dict[str, Any],
         *,
-        event_sink: EventSink | None = None,
-        codec: Codec | None = None,
+        runtime_event_handler: RuntimeEventHandler | None = None,
+        user_event_handler: UserEventHandler | None = None,
+        runtime_event_level: RuntimeEventLevel = "standard",
     ) -> Self:
-        """Build a parked invocation from JSON without running its workflow."""
-        value = _checkpoint.read(data, codec)
+        """Build a parked invocation from a checkpoint without running its workflow."""
+        value = _checkpoint.read(checkpoint)
         ir = _compile(workflow)
-        state = _checkpoint.restore(value, ir, event_sink)
+        state = _checkpoint.restore(
+            value, ir, runtime_event_handler, user_event_handler, runtime_event_level
+        )
         result = cls.__new__(cls)
-        result._id = value.invocation_id
+        result._id = value["invocation_id"]
         result._ir = ir
         result._state = state
         result._terminal = result._owner = result._active = None
@@ -1234,14 +1264,8 @@ def _suspend(
     if execution.suspensions is None:
         execution.suspensions = set()
     execution.suspensions.add(suspension_id)
-    definition = node.definition
-    options = definition.map
-    if not (
-        (definition.retry is not None and unit.attempt < definition.retry.max_attempts)
-        or definition.stream is not None
-        or (options is not None and options.aggregate is not None)
-    ):
-        if options is None:
+    if not retains_suspended_input(node, unit.attempt):
+        if node.definition.map is None:
             execution.inputs = UNSET
         else:
             execution.inputs[unit.index] = UNSET

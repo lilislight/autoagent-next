@@ -262,6 +262,8 @@
 
 ## DEC-023 — Runtime Event 是分级、即时交付的独立执行日志
 
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
+
 **状态：已验收（Phase 4.2/4.2.1，`3cded05`）；收敛 DEC-018 的 Event 方向，补充 DEC-020/022。**
 
 决策：在直接执行 Core 上增加可选同步 RuntimeEventSink，Level 为 Basic/Standard/Full，不配置即关闭。Basic 覆盖 Graph 实际运行事实及必要等待；Standard 补充实际调用、Hook 和内部计时；Full 仅补充业务 Data。统一公共身份、timestamp、Timing、非业务 Payload 与直接业务 Data；不增加 Event UUID 或 Call ID。合并 Routing 的实际判断和提交，不逐 Edge 记录正常结果；Call 身份表达 Unit/Attempt/Segment，合并挂起与 Call 终点，整批响应只记录一次；不记录 Ready/Blocked/Skip、独立 Loop/Watch、默认聚合或逐 Chunk。OutputBinding 只记录实际提交的修改。
@@ -283,6 +285,8 @@
 后果：独立可选 Sink，按真实结算边界映射，保留执行控制与数据所有权。同步 Mapper/Sink、阶段名称、公开结果结构及异常处理是本轮落地方案，详见 [Phase 4.3](requirements/PHASE4.3.md)，若有契约冲突先确认。
 
 ## DEC-025 — 统一 EventSink 与类型化 UserEvents 配置
+
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
 
 **状态：已确认并验收（Phase 4.3.1）；替代 DEC-023/024 中双 Sink 公开接口和字典配置形态，不改变事件职责及采集语义。**
 
@@ -322,6 +326,8 @@
 
 ## DEC-029 — 执行、类型元数据与序列化解耦
 
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
+
 **状态：已验收（Phase 4.3.2–4.3.6，`e7389ed`）。**
 
 决策：不限制 Runtime 业务类型，不重复或防御性校验用户数据，不检查上下游业务类型兼容性；保留单业务输入及双参数 Continuation、类型元数据及必要执行协议。移除 ValueContract 及执行层 Codec；UI Schema 外部按需生成；编码/解码归入 State & Recovery，缺少能力时明确失败，不提前禁止普通执行。原生任意对象能执行不等于承诺其可恢复或资源管理。
@@ -332,6 +338,8 @@
 
 ## DEC-030 — Event 原生引用交付与 Sink 的时间点编码职责
 
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
+
 **状态：负责人已确认，Core Simplification 验收对齐（2026-12-10）。**
 
 决策：Runtime Event、User Event 和 Result 的普通业务值直接共享原生语义只读引用。开发者主动将 Live Context 视图、动态 Mapping 等作为业务值传递，保留其本来行为；Core 不负责冻结任意对象，也不保证深度历史快照。Core 自身必要的结构隔离和 Patch 原子性保持不变。需要持久化时间点内容的 Sink 在同步接收时先编码成稳定记录，然后缓冲或异步写入；只消费引用的 Sink 不被要求编码。编码能力、格式和失败处理不提前纳入普通执行层。
@@ -341,6 +349,8 @@
 依据：[最终修复审查 §2](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md)；澄清 DEC-023、025、027、028，不改变已确认的 Event 采集与同步交付协议。
 
 ## DEC-031 — 显式稳定边界 Checkpoint 与 RuntimeState 驻存管理
+
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
 
 **状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）。替代 DEC-026 的本阶段生产范围，不修改旧实验契约。**
 
@@ -353,6 +363,8 @@
 依据：[DESIGN §12.4](DESIGN.md#124-serializationcheckpoint-与-loadunloadphase-44-已确认设计)、[Phase 4.4](requirements/PHASE4.4.md)。
 
 ## DEC-032 — Core 提供统一可扩展 JSON Codec
+
+> 已由 DEC-038 完全替代；原决策保留为历史。
 
 **状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）；延续 DEC-029、030 的执行与持久化分离。**
 
@@ -422,6 +434,8 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-037 — User Event 仅表达开发者自定义业务事件
 
+> 其中 Codec、EventSink/LoggingEventSink 或 JSON Checkpoint 相关公开契约由 DEC-038 替代，其余语义继续有效。
+
 **状态：已验收（负责人授权审查、验收及合并），源码基线 `518fed6`。**
 
 决策：UserEventSpec 改为 type/data，最终 UserEvent 仅 invocation_id、sequence、timestamp、type、data。不自动附加执行来源字段，不新增 source/details 容器。保留完整 UserEventContext、六种 Mapper 触发、同步 EventSink、独立 Sequence、异常隔离及现有恢复语义。开发者按需将来源信息放入 data；RuntimeEvent 不变。统一 Core Codec 按需编码新事件。
@@ -429,3 +443,17 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 原因：User Event 面向业务/UI，来源信息由应用协议决定；Runtime Event 已承担标准化执行观测。自动附加来源使业务事件契约和运行调试语义不必要耦合。简化不应损失 Mapper 获得真实执行身份的能力。
 
 后果：局部破坏性公开字段变更，直接替换旧 kind/payload 与自动来源字段，不承诺旧 User Event JSON 迁移。保留现有执行语义与 Checkpoint 格式；不引入存储、异步事件或其他功能。部分替代 DEC-024/025 相关最终事件结构，其他决定保持有效。详见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)。
+
+## DEC-038 — Core 原生数据边界与独立 Event Handler
+
+状态：2026-12-13 负责人确认设计并最终验收，源码基线 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`。详见 [最终验收](reviews/CORE-EXTERNAL-INTERFACE-ACCEPTANCE.md)。
+
+决策：Core 完全移除 Codec 及所有 JSON 编解码 API，不新增 to_record/from_record、Codec Protocol 或回调。Checkpoint 直接返回公开原生结构化数据，Core 负责自身私有结构转换、结构校验及恢复；Event 在构造时完成必要的私有结构转换，直接交付公开原生对象。业务值不编码、不深拷贝、不验证可序列化性。外部负责序列化、反序列化、持久化及延迟消费隔离。Checkpoint 保留独立结构版本与稳定边界，不增加运行中恢复机制。
+
+决策：移除 EventSink 与 LoggingEventSink，Invocation 构造及恢复采用独立可选同步 runtime_event_handler、user_event_handler，runtime_event_level 独立配置（默认 standard）；缺省 Handler 即关闭对应采集。内置 log_runtime_event、log_user_event 函数保留现有结构化日志能力。保持 Event 语义、异常隔离、合法重入、独立序号与 Timing 连续性。外部自行实现分发、缓冲及存储。
+
+原因：结构提取/恢复属于完整 Runtime，编解码和消费机制不是；两类 Event 的独立 Callable 已足够，不需要复合 Sink Protocol 或内核 EventBus。拒绝 Core 控制编解码回调，以及仅改名但保留序列化依赖的方案。
+
+后果：直接替换旧 API，不保留兼容层或旧 JSON 迁移；历史报告、需求与验收事实保留，旧接口以新需求为准。Host 默认承担统一 Codec，但 Core 不依赖 Host。保留 Phase 4.4 稳定边界及其余执行、恢复和数据所有权语义。
+
+依据：[DESIGN §12.2–12.4](DESIGN.md#122-runtime-event-与-event-handler)、[Core External Interface Simplification](requirements/CORE-EXTERNAL-INTERFACE.md)。

@@ -112,15 +112,29 @@ def compile_cases():
 async def sample(sink: MeasuredSink, cases) -> None:
     interactive, mixed_failure, no_route = cases
     invocation = Invocation(
-        interactive, input=1, context={"last": {"value": 0}}, event_sink=sink
+        interactive,
+        input=1,
+        context={"last": {"value": 0}},
+        runtime_event_handler=sink.record_runtime if sink is not None else None,
+        runtime_event_level="standard" if sink is None else sink.runtime_level,
     )
     result = await invocation.run()
     [key] = result.state.suspensions
     await invocation.pause()
     assert (await invocation.resume({key: 2})).outputs == {"ask": {"sum": 3}}
-    result = await Invocation(mixed_failure, input=1, event_sink=sink).run()
+    result = await Invocation(
+        mixed_failure,
+        input=1,
+        runtime_event_handler=sink.record_runtime if sink is not None else None,
+        runtime_event_level="standard" if sink is None else sink.runtime_level,
+    ).run()
     assert [error.phase for error in result.errors] == ["operator", "condition"]
-    result = await Invocation(no_route, input=1, event_sink=sink).run()
+    result = await Invocation(
+        no_route,
+        input=1,
+        runtime_event_handler=sink.record_runtime if sink is not None else None,
+        runtime_event_level="standard" if sink is None else sink.runtime_level,
+    ).run()
     assert [error.code for error in result.errors] == ["LOOP_NO_ROUTE"]
 
     entered = asyncio.Event()
@@ -131,7 +145,12 @@ async def sample(sink: MeasuredSink, cases) -> None:
         return value
 
     cancel = Workflow("cancel", (Node("hold", Operator("hold", hold)),), ())
-    invocation = Invocation(cancel, input=1, event_sink=sink)
+    invocation = Invocation(
+        cancel,
+        input=1,
+        runtime_event_handler=sink.record_runtime if sink is not None else None,
+        runtime_event_level="standard" if sink is None else sink.runtime_level,
+    )
     async with asyncio.TaskGroup() as group:
         drive = group.create_task(invocation.run())
         await entered.wait()

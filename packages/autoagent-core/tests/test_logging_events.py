@@ -1,12 +1,12 @@
 """Standard logging integration for both event categories."""
 
 import logging
+from functools import partial
 
 import pytest
 
 from autoagent.core import (
     Invocation,
-    LoggingEventSink,
     Node,
     Operator,
     RuntimeEventLevel,
@@ -14,6 +14,8 @@ from autoagent.core import (
     UserEvents,
     UserEventSpec,
     Workflow,
+    log_runtime_event,
+    log_user_event,
 )
 
 
@@ -26,22 +28,23 @@ def workflow() -> Workflow:
 
 
 @pytest.mark.parametrize("level", ["basic", "standard", "full"])
-async def test_logging_sink_writes_selected_events(
+async def test_logging_functions_writes_selected_events(
     level: RuntimeEventLevel,
     workflow: Workflow,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     logger = logging.getLogger("test.autoagent.workflow")
     with caplog.at_level(logging.INFO, logger=logger.name):
-        sink = LoggingEventSink(
-            runtime_level=level, logger=logger, log_level=logging.WARNING
+        on_runtime = partial(
+            log_runtime_event, logger=logger, log_level=logging.WARNING
         )
         result = await Invocation(
             workflow,
             invocation_id="example",
             input=7,
             context={"labels": ["ready"]},
-            event_sink=sink,
+            runtime_event_handler=on_runtime,
+            runtime_event_level=level,
         ).run()
 
     assert result.outputs == {"exit": None}
@@ -70,7 +73,7 @@ async def test_logging_sink_writes_selected_events(
         assert all(" data=" not in record.getMessage() for record in records)
 
 
-async def test_logging_sink_is_opt_in_and_respects_logger_level(
+async def test_logging_functions_is_opt_in_and_respects_logger_level(
     workflow: Workflow, caplog: pytest.LogCaptureFixture
 ) -> None:
     name = "autoagent.core.events.runtime"
@@ -79,18 +82,24 @@ async def test_logging_sink_is_opt_in_and_respects_logger_level(
         await Invocation(
             workflow,
             input=7,
-            event_sink=LoggingEventSink(runtime_level="full", log_level=logging.DEBUG),
+            runtime_event_handler=partial(log_runtime_event, log_level=logging.DEBUG),
+            runtime_event_level="full",
         ).run()
         assert not [record for record in caplog.records if record.name == name]
 
-        await Invocation(workflow, input=7, event_sink=LoggingEventSink()).run()
+        await Invocation(
+            workflow,
+            input=7,
+            runtime_event_handler=log_runtime_event,
+            runtime_event_level="basic",
+        ).run()
     records = [record for record in caplog.records if record.name == name]
     assert len(records) == 5
     assert all(record.levelno == logging.INFO for record in records)
     assert records[0].runtime_event.event_type == "InvocationCreated"
 
 
-async def test_logging_handler_failure_uses_existing_sink_isolation(
+async def test_logging_handler_failure_uses_existing_event_isolation(
     workflow: Workflow, caplog: pytest.LogCaptureFixture
 ) -> None:
     delivered = []
@@ -108,7 +117,10 @@ async def test_logging_handler_failure_uses_existing_sink_isolation(
     try:
         with caplog.at_level(logging.INFO, logger=logger.name):
             result = await Invocation(
-                workflow, input=7, event_sink=LoggingEventSink(logger=logger)
+                workflow,
+                input=7,
+                runtime_event_handler=partial(log_runtime_event, logger=logger),
+                runtime_event_level="basic",
             ).run()
     finally:
         logger.removeHandler(handler)
@@ -140,23 +152,37 @@ async def test_logging_user_event_has_structured_message(
     )
     workflow = Workflow("log-messages", (node,), ())
     logger = logging.getLogger("test.autoagent.messages")
-    sink = LoggingEventSink(
-        logger=logger, runtime_event_enabled=runtime_on, log_level=logging.WARNING
+    on_runtime = (
+        partial(log_runtime_event, logger=logger, log_level=logging.WARNING)
+        if runtime_on
+        else None
     )
+    on_user = partial(log_user_event, logger=logger, log_level=logging.WARNING)
     with caplog.at_level(logging.ERROR, logger=logger.name):
-        await Invocation(workflow, input=2, event_sink=sink).run()
+        await Invocation(
+            workflow,
+            input=2,
+            runtime_event_handler=on_runtime,
+            user_event_handler=on_user,
+            runtime_event_level="basic",
+        ).run()
     assert not [record for record in caplog.records if record.name == logger.name]
 
     with caplog.at_level(logging.INFO, logger=logger.name):
         result = await Invocation(
-            workflow, input=3, invocation_id="with-events", event_sink=sink
+            workflow,
+            input=3,
+            invocation_id="with-events",
+            runtime_event_handler=on_runtime,
+            user_event_handler=on_user,
+            runtime_event_level="basic",
         ).run()
-        sink.user_event_enabled = False
         await Invocation(
             replace(workflow, id="runtime-only"),
             input=4,
             invocation_id="without-user-events",
-            event_sink=sink,
+            runtime_event_handler=on_runtime,
+            runtime_event_level="basic",
         ).run()
 
     assert result.outputs == {"exit": 6}

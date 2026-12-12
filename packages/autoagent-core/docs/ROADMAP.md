@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1、2、3（含 3.1、3.2）、Phase 4.1、4.2（含 4.2.1）、4.3（含 4.3.1–4.3.6）、4.4 及 5 已验收。当前 Core 开发分支为 `core-simplification`，最新源码验收提交 `d4d6da8d9347cac83779e0827a66c98ec0ed2638`，生产源码树 `5bf9bb9b298e30db39e9fcfa7d454edab0098d16`。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及其他历史分支保持不变，不合并、不删除。测试运行来自实现方报告，Review Agent 核对源码差异、测试、Benchmark 脚本和原始数据，未独立重跑全量测试。
+Phase 1–5 及后续维护均已验收。最新源码验收提交 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`，生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`。负责人授权合入 main，并从合并后的 main 创建后续 Core 开发分支 `core-dev`；退役已合入的 core-simplification 与 core-external-interface。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及 Recovery 原型等历史分支保持不变。测试运行来自实现方报告，Review Agent 核对源码差异、测试及 Benchmark 原始数据，未独立重跑。
 
 ## 2. 里程碑总览
 
@@ -211,3 +211,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### User Event Simplification（定向维护）
 
 **状态：已验收，源码基线 `518fed6`，生产源码树 `74e915a661b8d49068db6dc1bf6935be16dd42e0`。** 基于 `3d3dcffc88be571a520f7c4ceed18a9bc721c50d`，面向 Host 与业务 UI 简化 UserEventSpec / UserEvent，保留 Mapper Context、触发及执行语义。范围与验收标准见 [维护需求](requirements/USER-EVENT-SIMPLIFICATION.md)，设计见 DESIGN §12.3、DEC-037。不新设 Phase；保留既有验收记录。实现方报告 Core/workspace 各 819 tests 通过，隔离无 Pydantic 814 passed/5 skipped，含 Pydantic 819 passed；Review 未独立运行测试。两轮 Map/User 耗时降低 15.20%、13.85%，Stream Chunk/User 降低 14.75%、13.73%。详见 [实现报告](reports/REPORT-USER-EVENT-SIMPLIFICATION.md) 和 [验收审查](reviews/USER-EVENT-SIMPLIFICATION-ACCEPTANCE.md)。负责人授权合并 main，Host 与 Agent 仅通过 main 同步已验收 Core 变更。
+
+### Core External Interface Simplification（定向维护）
+
+**状态：已验收（负责人于 2026-12-13 确认）。** 最终源码 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`，生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`。基线 main `e85a0dce73f586b83d3f0740a790d8297c6baae4`；开发分支 `core-external-interface`。删除 Core Codec、EventSink、LoggingEventSink，改为原生 Checkpoint、原生 Event 和独立同步 Handler；不引入新的恢复功能，不改变已验收执行语义。当前契约见 DESIGN §12.2–12.4、DEC-038、[Core External Interface Simplification](requirements/CORE-EXTERNAL-INTERFACE.md)。R1/R2 缺失必要 Input 恢复校验已修复，共享 Runtime 挂起输入保留规则，保持合法释放语义。实现方报告基线复现 17 失败、13 合法对照通过，修复后 30 定向、160 相关回归、Core/workspace 各 826 passed，隔离无 Pydantic 821 passed/5 skipped、含 Pydantic 826 passed，lint、变更文件格式、diff、构建通过；全仓 Markdown 代码块格式差异 9 份。初版 33 项执行相对耗时中位数 +0.63%、Off −0.03%，业务摘要与 Event 数量一致；原生 Checkpoint 与旧 JSON 成本边界不同，最终修复未重新测量。详见 [实现报告](reports/REPORT-CORE-EXTERNAL-INTERFACE.md)、[修复报告](reports/REPORT-CORE-EXTERNAL-INTERFACE-REVIEW-FIX.md)、[最终验收](reviews/CORE-EXTERNAL-INTERFACE-ACCEPTANCE.md)。负责人授权合入 main，后续 Core 在 core-dev 开发，Host / Agent 仍通过 main 同步，不在本次合并内迁移其他包。

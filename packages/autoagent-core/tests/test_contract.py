@@ -33,6 +33,8 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 
+from .event_helpers import handlers
+
 
 def single(node: Node) -> Workflow:
     return Workflow("single", (node,), ())
@@ -236,12 +238,12 @@ async def test_decorated_event_sink_adapter_is_accepted_without_false_rejection(
         return wrapper
 
     class DecoratedSink:
-        runtime_event_enabled = True
-        user_event_enabled = True
+        collect_runtime = True
+        collect_user = True
         runtime_level: RuntimeEventLevel = "basic"
 
-        append_runtime_event = adapt("rt")
-        append_user_event = adapt("user")
+        record_runtime = adapt("rt")
+        record_user = adapt("user")
 
     @dataclass
     class Box:
@@ -265,7 +267,7 @@ async def test_decorated_event_sink_adapter_is_accepted_without_false_rejection(
             )
         ),
         input=box,
-        event_sink=DecoratedSink(),
+        **handlers(DecoratedSink()),
     ).run()
     assert res.state.status == "completed"
     assert res.outputs["work"] is box

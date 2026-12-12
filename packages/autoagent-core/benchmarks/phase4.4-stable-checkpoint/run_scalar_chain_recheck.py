@@ -31,7 +31,7 @@ def main() -> None:
         "scalar_chain_2k",
         "off",
         2000,
-        lambda sink: Invocation(workflow, input=0, event_sink=sink).run(),
+        lambda _: Invocation(workflow, input=0).run(),
         verify,
         warmups=2,
         repeats=10,

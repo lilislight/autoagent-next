@@ -36,11 +36,11 @@ assert result.outputs == {"second": 42}
 ## Execution Model
 
 - **Graphs & IR**: `WorkflowCompiler().compile(workflow)` validates graph topology, reducible nested loops, and handler/hook calling protocols, producing an immutable `WorkflowIR` shared safely across concurrent invocations.
-- **Native data & ownership**: Core passes native Python and Pydantic objects directly without freezing, defensive deep copying, or runtime business-type validation. Inputs, hook views, `InvocationResult`, `RuntimeEvent.data`, and `UserEvent.payload` are semantically read-only; values submitted to Core transfer ownership.
+- **Native data & ownership**: Core passes native Python and Pydantic objects directly without freezing, defensive deep copying, or runtime business-type validation. Inputs, hook views, `InvocationResult`, `RuntimeEvent.data`, and `UserEvent.data` are semantically read-only; values submitted to Core transfer ownership.
 - **Live Context & atomic patches**: Each invocation maintains a live top-level `str`-keyed Context mapping. Synchronous hooks read the current committed Context; `OutputBinding` returns `ContextPatch(set=..., delete=...)` or `None`, validated and committed atomically before edge conditions run.
 - **Operators, Map & Stream**: Entry handlers accept 0 or 1 positional argument; continuations accept `(output, response)`. Sync handlers run directly, async handlers are awaited, and streams consume sync/async iterables via a per-attempt writable `StreamReducer`. `Map` bounds concurrent units over a `list` and preserves input order. `OperatorContract` records optional calling-protocol and raw Python type metadata.
 - **Control & interaction**: `Invocation` exposes `run()`, `pause()`, `resume(responses)`, `respond(responses)`, `cancel()`, `result`, and `watch()`. Operators suspend explicitly by returning `RuntimeAPI.current().suspend(request=..., output=...)`.
-- **Events**: Optional synchronous `EventSink` supports independent Runtime Events (`basic` / `standard` / `full`) and declarative node-level `UserEvents` mappers, plus a built-in `LoggingEventSink`.
+- **Events and checkpoints**: Independent optional synchronous `runtime_event_handler` and `user_event_handler`, `runtime_event_level` (`basic` / `standard` / `full`), and node-level `UserEvents` mappers. Built-in `log_runtime_event` and `log_user_event` are opt-in. Native checkpoints and event objects are serialized only by external consumers. See [the maintenance requirements](docs/requirements/CORE-EXTERNAL-INTERFACE.md).
 
 ## Development
 

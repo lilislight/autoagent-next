@@ -30,17 +30,17 @@ from autoagent.core import (
 
 
 class CountingSink:
-    runtime_event_enabled = True
-    user_event_enabled = False
+    collect_runtime = True
+    collect_user = False
     runtime_level = "full"
 
     def __init__(self) -> None:
         self.events = 0
 
-    def append_runtime_event(self, event: RuntimeEvent) -> None:
+    def record_runtime(self, event: RuntimeEvent) -> None:
         self.events += 1
 
-    def append_user_event(self, event: UserEvent) -> None:
+    def record_user(self, event: UserEvent) -> None:
         raise AssertionError("User Event collection is disabled.")
 
 
@@ -109,7 +109,14 @@ def measure(action: Callable[[], Any], warmups: int, repeats: int) -> dict[str, 
 
 def execute(compiled: WorkflowIR, full: bool) -> tuple[InvocationResult, int]:
     sink = CountingSink() if full else None
-    result = asyncio.run(Invocation(compiled, input=0, event_sink=sink).run())
+    result = asyncio.run(
+        Invocation(
+            compiled,
+            input=0,
+            runtime_event_handler=sink.record_runtime if sink is not None else None,
+            runtime_event_level="standard" if sink is None else sink.runtime_level,
+        ).run()
+    )
     return result, 0 if sink is None else sink.events
 
 
