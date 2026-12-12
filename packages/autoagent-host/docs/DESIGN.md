@@ -29,11 +29,21 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 - Checkpoint 用于恢复，Runtime Event 用于观测，User Event 用于业务交互；不使用事件历史重建 Core RuntimeState。两种事件保留各自 Core 契约。Checkpoint 由 Host 在稳定边界主动提取，不经过 Event Handler。
 - Core 按 DEC-038 直接提供原生 Checkpoint/RuntimeEvent/UserEvent，生成时完成其私有结构转换；不提供 Codec、EventSink 或 record 转换 API。Host 绑定独立同步 Handler 与 runtime_event_level，按需求分发、消费或存储；不需要对 Core 私有状态注册适配器。
 - Host 默认提供通用 Codec，统一承担需要持久化/传输的公开 Core 数据及业务对象的编解码；不要求所有消费路径必须编码。对要求时间点稳定性的记录，Host 在恢复执行或事件同步交付返回前完成编码或必要隔离，再进行延迟写入。延迟消费及业务值类型支持属于 Host/调用方职责，具体 Codec API、格式、注册、MemoryStorage 策略和失败处理待详细设计确认。
-- 上述 Core 接口变更已获负责人确认但尚待实现/验收，见 [Core External Interface Simplification](https://github.com/lilislight/autoagent-next/blob/728febe55853bc23595ccb653a2343b85bac6093/packages/autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)；Host 后续通过 main 同步已验收 Core，不直接合并开发分支。
+- 上述 Core 接口变更已验收，并经 main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 同步至 host（merge `9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。见 [Core External Interface Simplification](../../autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)（同仓 Core 文档位于 `packages/autoagent-core/docs/requirements/`）。
 - Invocation 驻留、待写入数据驻存、历史数据保留是不同问题。Storage 不自行决定何时卸载 Invocation。
 
 待讨论：Memory 事件所有权与编码、数据库 Event 写入与批次模型、缓冲上限及 Backpressure、持久化失败与 flush、实时订阅与历史查询一致性、Checkpoint/Result/Record 的提交边界、数据库连接/事务及扩展方式。未确定具体表结构、接口、默认配置或自动管理策略。
 
-## 4. 上层边界
+## 4. 最新 Core 公共接口约束（2026-12-13 同步基线）
+
+以下记录已验收 Core 的实际契约，不代表新增 Host 实现决策。
+
+- Checkpoint 是带独立结构版本的原生 dict，包含复合 Key、tuple、set、公开 Core 类型以及业务对象；仅在无 active drive 的 created/paused/suspended 稳定边界获取。运行中和终态不支持 Checkpoint；终态结果单独处理。load/from_checkpoint 需要匹配的 Workflow ID/Version，恢复时重新绑定 Handler 与 level。Core 当前不提供 Fork、运行中 Checkpoint、State Operation 或 Event Replay 恢复 API。
+- Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；具体支持范围待 Phase 1.1 确认。
+- RuntimeEvent 与 UserEvent Handler 为独立同步 Callable；不绑定时不生成相应 Event、不调用相应 Mapper、不推进对应序号。两个序号独立，Checkpoint 保留高水位，恢复不补发历史。RuntimeEvent 有 event_type、payload、timing、has_data/data；UserEvent 仅 invocation_id、sequence、timestamp、type、data。两种 timestamp 为 Unix epoch 微秒；Timing duration 为纳秒。普通 Handler 异常被 Core 隔离并记录，不转为业务失败或 Retry。
+- Invocation 构造期间可同步交付 InvocationCreated；Host 接入需考虑 Invocation 尚未登记时的事件。run/resume 可在稳定边界返回而非必然终态；respond 不主动 drive，watch 是当前观察而非历史事件流。Host 应保留 Core 原有控制和 event loop ownership 语义，不能以后台 Task 状态代替 Invocation 状态。
+- 待设计（不视为批准）：事件接收失败的可见性与持久化状态、序号空洞及从旧 Checkpoint 恢复时的历史冲突、Memory 历史隔离、原生与编码记录的边界、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
+
+## 5. 上层边界
 
 本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host 或 Storage，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可嵌入 Host 并自行管理业务数据。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
