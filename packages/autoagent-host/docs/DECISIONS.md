@@ -23,3 +23,13 @@ Memory 对象所有权、Writer/Buffer、异常处理与查询一致性等具体
 **状态：负责人已确认。**
 
 Host 分支从已验收 Core 合入后的 main 创建。各 Package 独立开发并在验收后合并回 main；其他 Package 通过 main 同步已验收能力，不直接合并其他开发分支。Host 的开发基线为 `227171c41b5fe71ef22320b78a3e7cc876987bb6`。本次只初始化工程，不实施未确认的功能。
+
+## HD-004 — 原生 Core 数据与 Host 序列化边界
+
+**状态：边界已确认，Core DEC-038 待实现/验收，Host Codec 详细契约待讨论。**
+
+Core 负责其私有运行结构转换、Checkpoint 提取/重建及原生 Event 生成；Host 默认提供统一 Codec，负责需要的公开 Core 数据和业务数据编解码，独立同步 Runtime/User Event Handler 负责消费入口，Checkpoint 仍由 Host 主动获取。具体 Sink、Buffer、分发、持久化与引用隔离均在 Core 之外；不预设所有路径必须编码，不在本决策选定格式、注册 API 或存储策略。
+
+原因：序列化是存储与传输边界，不属于 Runtime；独立 Callable 允许两种 Event 各自消费而不要求 Core 管理分发。需要历史一致性时在同步交付或稳定边界内编码/隔离，延迟处理责任由外部承担。
+
+依赖：[Core External Interface Simplification](https://github.com/lilislight/autoagent-next/blob/728febe55853bc23595ccb653a2343b85bac6093/packages/autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)；按 HD-003 仅在 Core 验收合入 main 后同步代码与 Core 文档。本次不实现 Host 功能。
