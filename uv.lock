@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 [manifest]
 members = [
     "autoagent-core",
+    "autoagent-host",
     "autoagent-workspace",
 ]
 
@@ -21,6 +22,17 @@ wheels = [
 name = "autoagent-core"
 version = "0.1.0"
 source = { editable = "packages/autoagent-core" }
+
+[[package]]
+name = "autoagent-host"
+version = "0.1.0"
+source = { editable = "packages/autoagent-host" }
+dependencies = [
+    { name = "autoagent-core" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "autoagent-core", editable = "packages/autoagent-core" }]
 
 [[package]]
 name = "autoagent-workspace"
