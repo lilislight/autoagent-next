@@ -1,0 +1,144 @@
+{
+  "revision": "728febe55853bc23595ccb653a2343b85bac6093",
+  "method": "Time the original archived codec calls inside public checkpoint and load.",
+  "warmups": 1,
+  "repeats": 7,
+  "cases": {
+    "map-100-payload-256": {
+      "samples": [
+        {
+          "checkpoint_ns": 1168691,
+          "unload_ns": 15994,
+          "load_ns": 1753978,
+          "json_bytes": 59894,
+          "encode_ns": 1140088,
+          "decode_ns": 1593103
+        },
+        {
+          "checkpoint_ns": 1164218,
+          "unload_ns": 14181,
+          "load_ns": 1767844,
+          "json_bytes": 59894,
+          "encode_ns": 1137136,
+          "decode_ns": 1626771
+        },
+        {
+          "checkpoint_ns": 1217539,
+          "unload_ns": 13848,
+          "load_ns": 1811993,
+          "json_bytes": 59894,
+          "encode_ns": 1187810,
+          "decode_ns": 1669454
+        },
+        {
+          "checkpoint_ns": 1170349,
+          "unload_ns": 14270,
+          "load_ns": 1803528,
+          "json_bytes": 59894,
+          "encode_ns": 1143335,
+          "decode_ns": 1662789
+        },
+        {
+          "checkpoint_ns": 1186494,
+          "unload_ns": 14784,
+          "load_ns": 1826945,
+          "json_bytes": 59894,
+          "encode_ns": 1160590,
+          "decode_ns": 1651599
+        },
+        {
+          "checkpoint_ns": 1170605,
+          "unload_ns": 20018,
+          "load_ns": 1732012,
+          "json_bytes": 59894,
+          "encode_ns": 1144248,
+          "decode_ns": 1593208
+        },
+        {
+          "checkpoint_ns": 1201442,
+          "unload_ns": 15307,
+          "load_ns": 1749757,
+          "json_bytes": 59894,
+          "encode_ns": 1174971,
+          "decode_ns": 1608434
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 1170605,
+        "unload_ns": 14784,
+        "load_ns": 1767844,
+        "json_bytes": 59894,
+        "encode_ns": 1144248,
+        "decode_ns": 1626771
+      }
+    },
+    "map-5000-payload-1024": {
+      "samples": [
+        {
+          "checkpoint_ns": 105164836,
+          "unload_ns": 855934,
+          "load_ns": 118356203,
+          "json_bytes": 8112296,
+          "encode_ns": 104066316,
+          "decode_ns": 112037944
+        },
+        {
+          "checkpoint_ns": 94134937,
+          "unload_ns": 877602,
+          "load_ns": 122881425,
+          "json_bytes": 8112296,
+          "encode_ns": 92966078,
+          "decode_ns": 116084870
+        },
+        {
+          "checkpoint_ns": 97103249,
+          "unload_ns": 824818,
+          "load_ns": 118790451,
+          "json_bytes": 8112296,
+          "encode_ns": 95385908,
+          "decode_ns": 112893499
+        },
+        {
+          "checkpoint_ns": 94845613,
+          "unload_ns": 840775,
+          "load_ns": 117797045,
+          "json_bytes": 8112296,
+          "encode_ns": 93709405,
+          "decode_ns": 111673456
+        },
+        {
+          "checkpoint_ns": 94072345,
+          "unload_ns": 855482,
+          "load_ns": 117877058,
+          "json_bytes": 8112296,
+          "encode_ns": 92940866,
+          "decode_ns": 111825863
+        },
+        {
+          "checkpoint_ns": 93420916,
+          "unload_ns": 851311,
+          "load_ns": 118829025,
+          "json_bytes": 8112296,
+          "encode_ns": 92273806,
+          "decode_ns": 112428819
+        },
+        {
+          "checkpoint_ns": 124159137,
+          "unload_ns": 1235937,
+          "load_ns": 121513215,
+          "json_bytes": 8112296,
+          "encode_ns": 122942269,
+          "decode_ns": 115407209
+        }
+      ],
+      "median": {
+        "checkpoint_ns": 94845613,
+        "unload_ns": 855482,
+        "load_ns": 118790451,
+        "json_bytes": 8112296,
+        "encode_ns": 93709405,
+        "decode_ns": 112428819
+      }
+    }
+  }
+}
