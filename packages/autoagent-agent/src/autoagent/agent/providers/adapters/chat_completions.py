@@ -209,17 +209,39 @@ def _encode_messages(request: LLMRequest) -> list[JsonValue]:
 
         if isinstance(item, LLMToolResult):
             texts: list[str] = []
+            unsupported_types: list[str] = []
             for part in item.content:
-                if not isinstance(part, TextContent):
-                    raise ProviderProtocolError(
-                        "Chat Completions tool results only support text content"
+                if isinstance(part, TextContent):
+                    texts.append(part.text)
+                elif part.type not in unsupported_types:
+                    unsupported_types.append(part.type)
+            content_str = "".join(texts)
+            if unsupported_types:
+                if len(unsupported_types) == 1:
+                    kind = unsupported_types[0]
+                    note = (
+                        f"[Error: {kind.capitalize()} tool results are not supported by "
+                        f"the Chat Completions protocol. The {kind} could not be "
+                        "delivered to the model.]"
                     )
-                texts.append(part.text)
+                else:
+                    kinds = ", ".join(unsupported_types)
+                    note = (
+                        f"[Error: Non-text tool results ({kinds}) are not supported by "
+                        f"the Chat Completions protocol. The {kinds} content could not "
+                        "be delivered to the model.]"
+                    )
+                if not content_str:
+                    content_str = note
+                elif content_str.endswith("\n"):
+                    content_str = f"{content_str}{note}"
+                else:
+                    content_str = f"{content_str}\n{note}"
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": item.call_id,
-                    "content": "".join(texts),
+                    "content": content_str,
                 }
             )
             continue

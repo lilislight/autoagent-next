@@ -59,7 +59,7 @@ class _ChunkCollector:
         raise AssertionError("Runtime events disabled in this test.")
 
     def append_user_event(self, event: UserEvent) -> None:
-        self.events.append((event.kind, event.payload))
+        self.events.append((event.type, event.data))
 
 
 class _LLMResponseReducer:

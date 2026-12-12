@@ -736,7 +736,16 @@ async def test_statuses_incomplete_errors_and_unsupported_boundaries() -> None:
             input=[
                 LLMToolResult(
                     call_id="c1",
-                    content=[ImageContent(data="AA==", mime_type="image/png")],
+                    content=[AudioContent(data="AA==", mime_type="audio/wav")],
+                )
+            ],
+        ),
+        LLMRequest(
+            model="gpt-5",
+            input=[
+                LLMToolResult(
+                    call_id="c2",
+                    content=[VideoContent(data="AA==", mime_type="video/mp4")],
                 )
             ],
         ),
@@ -912,3 +921,62 @@ async def test_concurrent_requests_share_adapter_without_state_crosstalk() -> No
             run_stream("d"),
         )
     assert results == ["out-a", "out-b", "out-c", "out-d"]
+
+
+def test_multimodal_image_tool_results_and_text_preservation() -> None:
+    adapter = ResponsesAdapter()
+    img_b64 = "iVBORw0KGgoAAAANSUhEUg=="
+    text_only = LLMToolResult(
+        call_id="c_txt", name="read_file", content=[TextContent(text="hello")]
+    )
+    empty_res = LLMToolResult(call_id="c_empty", name="noop", content=[])
+    mixed = LLMToolResult(
+        call_id="c_mix",
+        name="read_file",
+        content=[
+            TextContent(text="File: shot.png (image/png, 16 bytes)"),
+            ImageContent(data=img_b64, mime_type="image/png"),
+        ],
+    )
+    pure_img = LLMToolResult(
+        call_id="c_img",
+        name="capture",
+        content=[ImageContent(data=img_b64, mime_type="image/webp")],
+    )
+    orig_mixed = copy.deepcopy(mixed)
+
+    spec = adapter.build_request(
+        LLMRequest(
+            model="gpt-5",
+            input=[text_only, empty_res, mixed, pure_img],
+        ),
+        stream=False,
+    )
+    assert spec.body["input"] == [
+        {"type": "function_call_output", "call_id": "c_txt", "output": "hello"},
+        {"type": "function_call_output", "call_id": "c_empty", "output": ""},
+        {
+            "type": "function_call_output",
+            "call_id": "c_mix",
+            "output": [
+                {"type": "input_text", "text": "File: shot.png (image/png, 16 bytes)"},
+                {
+                    "type": "input_image",
+                    "image_url": f"data:image/png;base64,{img_b64}",
+                    "detail": "auto",
+                },
+            ],
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "c_img",
+            "output": [
+                {
+                    "type": "input_image",
+                    "image_url": f"data:image/webp;base64,{img_b64}",
+                    "detail": "auto",
+                }
+            ],
+        },
+    ]
+    assert mixed == orig_mixed

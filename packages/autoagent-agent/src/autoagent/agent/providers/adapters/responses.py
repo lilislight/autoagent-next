@@ -195,18 +195,37 @@ def _encode_input(items: list[LLMItem]) -> list[JsonValue]:
                         fc[key] = val
             encoded.append(fc)
         elif isinstance(item, LLMToolResult):
-            texts: list[str] = []
+            has_image = False
             for part in item.content:
-                if not isinstance(part, TextContent):
+                if isinstance(part, ImageContent):
+                    has_image = True
+                elif not isinstance(part, TextContent):
                     raise ProviderProtocolError(
-                        "Responses tool results only support text content"
+                        f"Responses tool results do not support {part.type!r} content"
                     )
-                texts.append(part.text)
+            if not has_image:
+                output_value: JsonValue = "".join(
+                    part.text for part in item.content if isinstance(part, TextContent)
+                )
+            else:
+                output_blocks: list[JsonValue] = []
+                for part in item.content:
+                    if isinstance(part, TextContent):
+                        output_blocks.append({"type": "input_text", "text": part.text})
+                    elif isinstance(part, ImageContent):
+                        output_blocks.append(
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:{part.mime_type};base64,{part.data}",
+                                "detail": "auto",
+                            }
+                        )
+                output_value = output_blocks
             encoded.append(
                 {
                     "type": "function_call_output",
                     "call_id": item.call_id,
-                    "output": "".join(texts),
+                    "output": output_value,
                 }
             )
         elif isinstance(item, LLMReasoning):

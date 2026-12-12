@@ -128,8 +128,8 @@ class _DeltaSink:
         raise AssertionError("Runtime events disabled")
 
     def append_user_event(self, event: UserEvent) -> None:
-        if isinstance(event.payload, str):
-            self.deltas.append(event.payload)
+        if isinstance(event.data, str):
+            self.deltas.append(event.data)
 
 
 async def test_http_provider_standard_and_streaming_in_core_workflows() -> None:

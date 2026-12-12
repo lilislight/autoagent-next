@@ -638,15 +638,6 @@ async def test_external_errors_and_unsupported_boundaries() -> None:
                 )
             ],
         ),
-        LLMRequest(
-            model="gpt-4.1",
-            input=[
-                LLMToolResult(
-                    call_id="c1",
-                    content=[ImageContent(data="AA==", mime_type="image/png")],
-                )
-            ],
-        ),
     ]
     for bad_req in unsupported_inputs:
         with pytest.raises(ProviderProtocolError):
@@ -870,3 +861,98 @@ async def test_concurrent_requests_share_adapter_without_state_crosstalk() -> No
             run_stream("d"),
         )
     assert results == ["sync-a", "sync-b", "c-1-2", "d-1-2"]
+
+
+def test_multimodal_tool_results_degrade_to_text_error_without_mutation() -> None:
+    adapter = ChatCompletionsAdapter()
+    img_b64 = "iVBORw0KGgoAAAANSUhEUg=="
+    mixed_res = LLMToolResult(
+        call_id="call_img_1",
+        name="read_file",
+        content=[
+            TextContent(text="File: screenshot.png (image/png, 16 bytes)"),
+            ImageContent(data=img_b64, mime_type="image/png"),
+        ],
+        is_error=False,
+    )
+    pure_img_res = LLMToolResult(
+        call_id="call_img_2",
+        name="snapshot",
+        content=[ImageContent(data=img_b64, mime_type="image/png")],
+        is_error=False,
+    )
+    multi_media_res = LLMToolResult(
+        call_id="call_av",
+        name="capture",
+        content=[
+            TextContent(text="Clip: "),
+            AudioContent(data="AA==", mime_type="audio/wav"),
+            TextContent(text="ready"),
+            VideoContent(data="BB==", mime_type="video/mp4"),
+        ],
+        is_error=False,
+    )
+    plain_empty = LLMToolResult(call_id="call_empty", name="noop", content=[])
+
+    orig_mixed = copy.deepcopy(mixed_res)
+    orig_pure = copy.deepcopy(pure_img_res)
+    orig_multi = copy.deepcopy(multi_media_res)
+
+    spec = adapter.build_request(
+        LLMRequest(
+            model="gpt-4.1",
+            input=[
+                LLMToolCall(call_id="call_img_1", name="read_file", arguments="{}"),
+                LLMToolCall(call_id="call_img_2", name="snapshot", arguments="{}"),
+                LLMToolCall(call_id="call_av", name="capture", arguments="{}"),
+                LLMToolCall(call_id="call_empty", name="noop", arguments="{}"),
+                mixed_res,
+                pure_img_res,
+                multi_media_res,
+                plain_empty,
+            ],
+        ),
+        stream=False,
+    )
+
+    msgs = spec.body["messages"]
+    assert isinstance(msgs, list)
+    # No synthetic user messages injected; 1 assistant message + 4 role="tool" messages.
+    assert [m["role"] for m in msgs] == ["assistant", "tool", "tool", "tool", "tool"]
+
+    assert msgs[1] == {
+        "role": "tool",
+        "tool_call_id": "call_img_1",
+        "content": (
+            "File: screenshot.png (image/png, 16 bytes)\n"
+            "[Error: Image tool results are not supported by the Chat Completions protocol. "
+            "The image could not be delivered to the model.]"
+        ),
+    }
+    assert img_b64 not in msgs[1]["content"]
+
+    assert msgs[2] == {
+        "role": "tool",
+        "tool_call_id": "call_img_2",
+        "content": (
+            "[Error: Image tool results are not supported by the Chat Completions protocol. "
+            "The image could not be delivered to the model.]"
+        ),
+    }
+    assert img_b64 not in msgs[2]["content"]
+
+    assert msgs[3] == {
+        "role": "tool",
+        "tool_call_id": "call_av",
+        "content": (
+            "Clip: ready\n"
+            "[Error: Non-text tool results (audio, video) are not supported by the Chat Completions protocol. "
+            "The audio, video content could not be delivered to the model.]"
+        ),
+    }
+    assert msgs[4] == {"role": "tool", "tool_call_id": "call_empty", "content": ""}
+
+    # Original DTOs and is_error flags remain untouched.
+    assert mixed_res == orig_mixed and mixed_res.is_error is False
+    assert pure_img_res == orig_pure and pure_img_res.is_error is False
+    assert multi_media_res == orig_multi and multi_media_res.is_error is False
