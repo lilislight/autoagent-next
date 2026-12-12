@@ -18,6 +18,7 @@ from .._event_recording import (
 )
 from .._user_event_recording import UserEventRecorder
 from ..compiler import WorkflowIR
+from ..compiler.ir import NodeIR
 from ..contract import UNSET
 from ..errors import CheckpointError
 from ..events import (
@@ -37,7 +38,14 @@ from ..scheduler.models import (
 )
 from ..user_events import UserEventHandler
 from .result import ErrorInfo, SuspensionInfo
-from .state import NodeExecution, Occurrence, RuntimeState, Unit, WaitingSegment
+from .state import (
+    NodeExecution,
+    Occurrence,
+    RuntimeState,
+    Unit,
+    WaitingSegment,
+    retains_suspended_input,
+)
 
 _NS_PER_SECOND = 1_000_000_000
 
@@ -414,19 +422,27 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
                 state.by_scope[scope].add(item.id)
             if item.status in ("ready", "running"):
                 state.active_by_scope[scope] += 1
+    ready = set(value["ready"])
     _require(
-        set(value["ready"])
+        ready
         == {key for key, item in state.occurrences.items() if item.status == "ready"}
-        and len(set(value["ready"])) == len(value["ready"]),
+        and len(ready) == len(value["ready"]),
         "invalid ready queue",
     )
+    if (value["status"] == "created" or (state.entry, ()) in ready) and ir.node(
+        state.entry
+    ).accepts_input:
+        _require(
+            "input" in value, f"missing Invocation input for entry {state.entry!r}"
+        )
     state.ready.extend(value["ready"])
+    saved_executions = value["executions"]
     _require(
-        value["executions"].keys()
+        saved_executions.keys()
         == {key for key, item in state.occurrences.items() if item.status == "running"},
         "invalid active Node set",
     )
-    for key, item in value["executions"].items():
+    for key, item in saved_executions.items():
         node = ir.node(key[0])
         _require(type(item) is dict, "invalid Node progress")
         remaining, next_index, pending = (
@@ -462,7 +478,16 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
                 "invalid completed Map slots",
             )
             if node.definition.map.aggregate is None:
-                inputs = _restore_slots(size, item["input_slots"], missing=UNSET)
+                slots = item["input_slots"]
+                inputs = _restore_slots(size, slots, missing=UNSET)
+                missing = next(
+                    (index for index in range(next_index, size) if index not in slots),
+                    None,
+                )
+                _require(
+                    missing is None,
+                    f"missing Map input slot {missing} for Node {node.id!r}",
+                )
             else:
                 _require(
                     isinstance(inputs, list) and len(inputs) == size,
@@ -485,7 +510,13 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
     occupied = {key: set() for key in state.executions}
     for key, execution in state.executions.items():
         for unit in execution.pending or ():
-            _register_unit(ir, key, execution, unit, occupied[key])
+            _register_unit(
+                ir.node(key[0]),
+                execution,
+                saved_executions[key],
+                unit,
+                occupied[key],
+            )
     for sid, saved in value["waiting"].items():
         _require(type(saved) is dict, "invalid Suspension")
         waiting = WaitingSegment(
@@ -502,7 +533,9 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
         key, unit = waiting.occurrence, waiting.unit
         node = ir.node(key[0])
         execution = state.executions[key]
-        _register_unit(ir, key, execution, unit, occupied[key])
+        _register_unit(
+            node, execution, saved_executions[key], unit, occupied[key], waiting=True
+        )
         _require(
             unit.continuation is None
             and unit.segment >= 2
@@ -533,7 +566,9 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
         )
         retry_orders.add(order)
         execution = state.executions[key]
-        _register_unit(ir, key, execution, unit, occupied[key])
+        _register_unit(
+            ir.node(key[0]), execution, saved_executions[key], unit, occupied[key]
+        )
         _require(
             unit.attempt > 1 and unit.segment == 1 and unit.continuation is None,
             "invalid Retry Unit",
@@ -556,7 +591,7 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
         )
         if execution.outputs is not None:
             _require(
-                occupied[key].isdisjoint(value["executions"][key]["output_slots"]),
+                occupied[key].isdisjoint(saved_executions[key]["output_slots"]),
                 "completed Map slot has a pending Unit",
             )
         # A running slot can claim staged work before the scheduler consumes
@@ -712,11 +747,13 @@ def _check_occurrence(ir: WorkflowIR, key: OccurrenceKey) -> None:
 
 
 def _register_unit(
-    ir: WorkflowIR,
-    key: OccurrenceKey,
+    node: NodeIR,
     execution: NodeExecution,
+    saved: dict[str, Any],
     unit: Unit,
     occupied: set[int],
+    *,
+    waiting: bool = False,
 ) -> None:
     _require(
         type(unit) is Unit
@@ -738,9 +775,21 @@ def _register_unit(
             unit.segment >= 2
             and type(unit.continuation) is tuple
             and len(unit.continuation) == 3
-            and unit.continuation[0] in ir.node(key[0]).continuations,
+            and unit.continuation[0] in node.continuations,
             "invalid pending Continuation",
         )
+    pending_entry = not waiting and unit.continuation is None
+    if node.accepts_input and (
+        pending_entry or retains_suspended_input(node, unit.attempt)
+    ):
+        options = node.definition.map
+        if options is None:
+            _require("input" in saved, f"missing Node input for {node.id!r}")
+        elif options.aggregate is None:
+            _require(
+                unit.index in saved["input_slots"],
+                f"missing Map input slot {unit.index} for Node {node.id!r}",
+            )
     occupied.add(unit.index)
 
 

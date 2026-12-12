@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._event_recording import EventRecorder
 from .._user_event_recording import UserEventRecorder
-from ..compiler.ir import WorkflowIR
+from ..compiler.ir import NodeIR, WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
 from ..scheduler.models import (
@@ -36,6 +36,16 @@ if TYPE_CHECKING:
 OccurrenceStatus = Literal[
     "ready", "running", "completed", "skipped", "failed", "cancelled"
 ]
+
+
+def retains_suspended_input(node: NodeIR, attempt: int) -> bool:
+    """Whether work after suspension can still consume the fixed input."""
+    spec = node.definition
+    return (
+        (spec.retry is not None and attempt < spec.retry.max_attempts)
+        or spec.stream is not None
+        or (spec.map is not None and spec.map.aggregate is not None)
+    )
 
 
 @dataclass(slots=True)

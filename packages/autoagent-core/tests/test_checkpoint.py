@@ -314,8 +314,14 @@ async def test_checkpoint_preserves_native_map_input_subclass(mapped: bool) -> N
         original_inputs = inv._state.executions["exit", ()].inputs
         if reload:
             saved = inv.checkpoint()
-            assert saved["executions"]["exit", ()]["input"] is original_inputs
+            key = ("exit", ())
+            saved_node = saved["executions"][key]
+            assert saved_node["input"] is original_inputs
+            damaged_node = saved_node.copy()
+            del damaged_node["input"]
             inv.unload()
+            with pytest.raises(CheckpointError, match="invalid mapped input"):
+                inv.load({**saved, "executions": {key: damaged_node}})
             inv.load(saved)
         inputs = inv._state.executions["exit", ()].inputs
         assert (

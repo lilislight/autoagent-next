@@ -79,7 +79,14 @@ from .result import (
     SuspensionID,
     SuspensionInfo,
 )
-from .state import NodeExecution, Occurrence, RuntimeState, Unit, WaitingSegment
+from .state import (
+    NodeExecution,
+    Occurrence,
+    RuntimeState,
+    Unit,
+    WaitingSegment,
+    retains_suspended_input,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -1257,14 +1264,8 @@ def _suspend(
     if execution.suspensions is None:
         execution.suspensions = set()
     execution.suspensions.add(suspension_id)
-    definition = node.definition
-    options = definition.map
-    if not (
-        (definition.retry is not None and unit.attempt < definition.retry.max_attempts)
-        or definition.stream is not None
-        or (options is not None and options.aggregate is not None)
-    ):
-        if options is None:
+    if not retains_suspended_input(node, unit.attempt):
+        if node.definition.map is None:
             execution.inputs = UNSET
         else:
             execution.inputs[unit.index] = UNSET
