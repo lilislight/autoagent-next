@@ -23,14 +23,14 @@
 | Models (`models`) | 统一 LLM / Embedding / 多模态 / 流式 / 结构化输出契约 |
 | Providers (`providers`) | 统一模型调用、传输及协议适配、错误处理 |
 | Tools (`tools`) | 工具定义、参数解析与执行、ToolSet、函数式 Policy |
-| Environment (`environment`) | 实际文件、工作目录、进程、环境变量等执行环境能力 |
+| Environment（暂缓独立模块） | 工具实际操作的工作目录、文件系统、进程等资源；当前由具体组件绑定 |
 | Built-in Tools (`builtins`) | 文件、搜索、终端、网络、代码执行、任务等可复用预定义工具 |
 | MCP (`mcp`) | MCP 客户端与能力接入，复用现有 Tools 和 Context |
 | Skills (`skills`) | 技能发现、元数据、指令及资源按需加载 |
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Environment/Built-in Tools 至 Orchestration 的具体接口及子阶段尚未确认；下文 §7–12 只确定功能边界与方向，不构成实现要求。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 已确认 File Tools 的具体设计，独立 Environment 暂缓；其他预定义工具及 MCP 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -394,7 +394,7 @@ provider_options 浅层覆盖普通协议字段，允许原生 messages/tools/re
 
 按输入顺序转换。system/developer/user/assistant 保留 role；instructions 前置 system。文本内容按实际顺序编码；用户图片使用 data:<mime_type>;base64,<data> 形式的 image_url，直接使用已有 data，不下载或处理媒体。工具结果为 role=tool、tool_call_id 与文本 content；不把 is_error 编造成非标准协议字段。
 
-连续属于一个生成轮次的 Assistant Message 和 LLMToolCall 合并为一条 assistant message（tool_calls 为 function 类型，原始 arguments 字符串不解析）。仅工具调用可使用 content=null。连续 ToolCall 可组成无文本的 assistant message。遇到非 assistant/ToolCall Item 或新的 Assistant Message 时结束当前分组；保留连续独立 assistant 消息，不按同 role 全局合并。解码统一使用 Message（有文本时）后接 ToolCall 的顺序，下一次请求可自然恢复通常的工具调用历史。不增加 group_id、合成 Message ID 或 Native 分组机制。对不能由本阶段标准子集表达的内容（如 LLMReasoning 输入、音视频、非文本 ToolResult）明确报告未支持；不静默丢弃，不限制 Models 本身，调用者仍可通过原生 messages 覆盖。
+连续属于一个生成轮次的 Assistant Message 和 LLMToolCall 合并为一条 assistant message（tool_calls 为 function 类型，原始 arguments 字符串不解析）。仅工具调用可使用 content=null。连续 ToolCall 可组成无文本的 assistant message。遇到非 assistant/ToolCall Item 或新的 Assistant Message 时结束当前分组；保留连续独立 assistant 消息，不按同 role 全局合并。解码统一使用 Message（有文本时）后接 ToolCall 的顺序，下一次请求可自然恢复通常的工具调用历史。不增加 group_id、合成 Message ID 或 Native 分组机制。对不能由标准子集表达的非工具结果输入（如 LLMReasoning 输入、音视频 Message）保持原明确错误契约，不限制 Models 本身，调用者仍可通过原生 messages 覆盖。Phase 4.1 增量：标准 role=tool 仅支持文本，LLMToolResult 含非文本内容时保留原 TextContent 顺序并附加明确的文本错误，告知模型哪些多模态内容无法传输；纯非文本结果也生成错误文本。保留 tool_call_id、消息顺序及原始 DTO/is_error，不因非文本工具结果本身抛 ProviderProtocolError，不伪造 user Message、不传 Base64 文本、不新增模式。此为通用 Adapter 行为，不针对 FileTools 特判；其他协议错误不变。
 
 #### 5.9.4 Response
 
@@ -417,7 +417,7 @@ Usage 映射 prompt_tokens → input_tokens、completion_tokens → output_token
 延续 AD-003，新增 `providers/adapters/responses.py`，由 adapters/__init__.py 公开 `ResponsesAdapter(*, path="responses")`，遵循现有 LLMAdapter 三个方法。使用 HTTPX POST JSON/SSE，不持有 Client 或单次调用状态，不修改 ChatCompletionsAdapter、Models、Provider 基础设施和 Core。标准必要子集：文本、user 图片、Function Tool Calling、标准 Reasoning Item 往返、Usage、JSON Schema、Streaming。不覆盖所有模型或兼容服务。
 
 - Request：model/input/instructions/tools/temperature/top_p/max_output_tokens 直接映射；Function Tool 采用平铺结构；output_schema 映射 text.format.json_schema（type=json_schema、name=response、schema 原样传递），不自动改写 Schema、不启用 strict。Function Tool 显式 strict=false，避免服务端默认严格参数模式改变普通 Schema 语义。provider_options 浅层覆盖，原生 input/tools/text 覆盖时跳过对应通用转换，stream 由调用方法决定。不自动添加 store、include、reasoning、previous_response_id、conversation 或其他服务端会话配置。
-- Items：保持输入输出原始顺序，message/function_call/function_call_output/reasoning 分别对应 LLMMessage/LLMToolCall/LLMToolResult/LLMReasoning，无需 Chat Assistant 分组。图片用 input_image data URL；工具参数原始字符串不解析，工具结果用文本 output，call_id 与原生 item id 分离。
+- Items：保持输入输出原始顺序，message/function_call/function_call_output/reasoning 分别对应 LLMMessage/LLMToolCall/LLMToolResult/LLMReasoning，无需 Chat Assistant 分组。图片用 input_image data URL；工具参数原始字符串不解析，工具结果的 call_id 与原生 item id 分离。Phase 4.1 增量：纯 TextContent 保持既有字符串 output；含 ImageContent 时 function_call_output.output 使用按原顺序的内容数组（input_text、input_image；data:<mime_type>;base64,<data>、detail=auto），支持纯图片和混合结果。音频/视频仍明确报 ProviderProtocolError，不伪造消息、不修改 DTO。此为所有工具的通用编码能力，详见 [PHASE4.1.md](requirements/PHASE4.1.md) §8。
 - Native：标准 Responses reasoning 是原生协议 Item，不是厂商兼容扩展。完整原始 reasoning item 保存在 LLMReasoning.native（协议标识 openai.responses 与 data 字典），同协议历史按原样回传，保留 id、summary、encrypted_content 等，不伪造加密数据或 reasoning item。可见 summary 转成 text（没有则 None）。Message/ToolCall 仅保留实际回放所需的原生 id/status、标准 message phase 等字段；正常 DTO 的 text/name/arguments/call_id 权威，不被旧 native 覆盖。拒答转为可见 TextContent，必要时保留原生类型以正确回放。无通用 native 框架、连接身份检查或跨协议历史转换。
 - Response：直接按 output 顺序解码。completed 有 Function ToolCall → tool_calls，否则 stop；incomplete 按 reason 映射 max_output_tokens→length、content_filter→content_filter、未知原因原值（缺失则 incomplete），保留可表达的部分结果及原始 status/incomplete_details。failed/cancelled 或远端 error 为 ProviderAPIError；普通非终态响应不视为成功，不实现后台轮询。标准 Usage 直接映射，缺失保持 None。
 - Streaming：按标准事件输出文本、拒答、推理 summary、工具参数 Delta 与 output_item.done 的完整 Item；item_key 使用协议 item_id，内容索引保持对应。response.completed / response.incomplete 的完整 response 为最终权威结果，复用 parse_response，不从 delta 重建完整 Response，不要求 [DONE]；如果终态前缺失某些 Item done 事件，可从最终 output 补发未产生的 Item，不重复发已发 Item。response.failed/error 或截断无终态不伪造 Completed。保留最终 reasoning 数据，不使用可能不完整的 output_item.added 原生数据作历史。
@@ -666,20 +666,49 @@ Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py�
 
 ## 7. 执行环境（Environment）
 
-*状态：功能范围已确认，具体设计待定（Phase 4）。*
+*状态：独立 Environment 抽象暂缓（AD-009）；具体工具自行绑定必要资源。*
 
-- 提供 Agent 工具实际操作的环境能力，包括 Workspace/工作目录与路径解析、文件系统、进程与命令、环境变量等。执行环境属于可复用 SDK 能力；产品侧的 Workspace 创建/列表/持久化、多租户分配、凭证与资源治理不属于本包。
-- 第一批优先讨论本地环境。远程主机、Docker、Sandbox 等是真实的后续扩展方向，但不提前要求统一后端 Protocol、环境管理器或覆盖所有执行环境。
-- Environment 与 Built-in Tools 的边界、是否需要独立抽象、资源所有权及生命周期、跨平台行为、实际安全隔离等，在 Phase 4 设计中确认；不把 Policy 判断等同于沙箱或资源隔离。
+- Workspace、文件系统、命令/进程、环境变量等是工具操作的资源，不要求当前存在统一 Environment、Backend、Service 或环境管理器。FileTools 构造时绑定本地 workspace；未来 Shell 等组件也可独立绑定所需资源。
+- Workspace 是路径解析及未来权限判断的基准，不是沙箱；相对路径以其为基准，不改变全局 cwd，支持显式外部路径。产品侧的资源分配、Workspace 管理、远程主机/Docker、安全隔离等另行按真实需求设计。
+- 目前不预建 environment 模块、统一后端 Protocol 或跨资源生命周期框架。
 
 ## 8. 预定义工具（Built-in Tools）
 
-*状态：功能范围已确认，具体设计待定（Phase 4）。*
+### 8.1 公共原则
 
-- 在现有 Tools 基础上提供可直接复用、组合的具体工具；运行期与 Custom Tool 使用同一契约，不新增 BuiltinTool 基类、专用 ToolSet 或执行协议。可根据实际资源需要采用普通函数、工厂或持有资源的组件。
-- 第一批优先讨论文件读取/写入/编辑、目录及文件操作、Glob/Grep 等搜索、Shell 命令执行与长时间进程交互。后续按需求考虑 Web Fetch/Search、HTTP、Python 执行与任务/Todo 工具；具体清单、参数、输出形式及生命周期不在此阶段预定。
-- 可提供与实际操作对应的 OperationResolver，允许调用方复用现有函数式 Policy；不内置统一产品权限规则。授权与实际执行目标一致性、外部输入校验和真实资源隔离须由对应实现保证。
-- 通过真实工具验证现有 Tool、ToolSet、Policy 与 Core 的组合，而不是为具体工具重复创建框架。文件、搜索、终端等子阶段在 Environment 边界确认后确定。
+具体工具复用 Tool/FunctionTool/ToolSet，不新增 BuiltinTool 基类、专用集合、执行协议或通用 ToolOutput。允许普通 class、函数或工厂持有所需资源。文件工具首先使用 Python 原生文件 API 和必要第三方库（regex、pathspec），不依赖 Shell/CLI；未来可在不改变工具语义时替换实现。Shell、进程、Web/HTTP、Python、Task 等工具后续单独设计。
+
+### 8.2 FileTools（Phase 4.1）
+
+公开 autoagent.agent.builtins.files 与 builtins 中的 FileTools、FileEdit、FileChange。FileTools(workspace, *, max_output_bytes=50*1024, ignore_directories=..., on_change=None) 是普通 class，构造期绑定存在的规范化目录；公开稳定只读 workspace 属性、七个稳定 FunctionTool 属性和 Iterable[Tool]，可直接 ToolSet(files) 或选择部分工具。不同实例绑定独立 workspace；不继承 ToolSet、不增加 FileService/Backend/ToolGroup。
+
+| Tool | 参数 | 语义 |
+| --- | --- | --- |
+| read_file | path, offset=1, limit=2000 | 1-based 行号、流式 UTF-8/BOM/UTF-16 BOM 文本；图片返回 TextContent + ImageContent |
+| write_file | path, content | UTF-8 创建/完整覆盖，自动创建父目录 |
+| edit_file | path, edits | 原文批量非重叠精确替换，FileEdit(old_text,new_text,replace_all=False)，允许 no-op，返回摘要及紧凑有界 diff |
+| list_directory | path=".", limit=200 | 直接子项、类型、大小、链接 |
+| glob | pattern, path=".", limit=200 | 路径 Glob，支持 **，不跟随递归链接 |
+| grep | pattern, path=".", include=None, regex=True, ignore_case=False, context=0, limit=100 | regex 库正则超时或字面匹配，输出匹配行和上下文 |
+| manage_files | operation, path, destination=None, overwrite=False, recursive=False | 合并 stat/mkdir/copy/move/delete，支持文件及目录，共性参数，无 discriminated union |
+
+- 关键参数通过 Annotated/Field 描述，FileEdit 禁止未知字段。文本输出默认 50 KiB，Read 默认 2000 行、单行展示 2000 字符，截断明确提示（无 column）；有界流式读取、扫描/遍历预算，不把完整 Edit/Write 文件大小限制误用于流式 Read 或管理大文件。搜索支持 pathspec 嵌套 Gitignore 及默认可覆盖的忽略目录，不默认忽略所有隐藏项。部分结果如实标注，不能把未完整扫描宣称为无匹配。
+- 内容操作跟随显式有效文件链接，原子写入在真实目标目录完成，保留链接；管理操作针对末级链接本身。递归不跟随发现的链接/junction。Edit 保留原编码、BOM、未修改区域及换行；所有 edit 基于同一原文验证，区间不得重叠。no-op 合法，不写入、不发变更通知。管理工具默认不覆盖、删除非空目录需显式 recursive，目标为完整路径，不做目录事务或回滚。
+- 所有磁盘 I/O 经 asyncio.to_thread，不改 FunctionTool 的通用同步执行语义；每调用独立 threading.Event 协作取消。进程内共享固定分片锁协调同真实目标 Write/Edit；锁等待及提交前检查取消，Edit 复核原始字节，原子替换后不回滚。无跨进程事务、硬超时或安全隔离保证。
+- FileTools 不感知 Provider；多模态工具结果由通用 Adapter 处理，见 §5.9.3、§5.10。普通错误复用 FunctionTool 的 LLMToolResult，不恢复 V2 结果 DTO 或 metadata。
+- 具体参数、默认预算、路径/链接、匹配、编码及验收以 [PHASE4.1.md](requirements/PHASE4.1.md) 为准。
+
+### 8.3 文件变更通知与 Diff
+
+FileTools 构造时可选 on_change: Callable[[FileChange], None]，普通同步回调，不新建 EventBus/ToolContext 或改变 ToolResult。FileChange 为本模块业务 DTO：operation（create/modify/delete/move/copy）、绝对 path、可选 destination、is_directory、可选 diff（Unified Diff）、diff_truncated、可选 additions/deletions。目录/二进制/超预算可无文本 Diff。计算与输出均有界，UI Diff 预算与 LLM 输出独立；不绑定回调时无须额外 UI Diff。Edit 的模型侧紧凑 diff 与 UI 变更数据分离。
+
+成功提交实际变化后、释放文件锁后，在 I/O 工作线程同步通知；无变化或未提交失败不发虚假通知，目录操作只通知目录级变化。回调可并发，普通异常记日志而不改变已成功的文件操作结果；消费者负责线程安全、记录、聚合、渲染。取消后已发生的副作用不回滚，通知尽可能反映实际变更；不保证全局顺序、持久化、exactly-once 或事务一致性。
+
+上层可直接用线程安全队列收集，或在 Tool Execution Operator 中用每次调用独立 ContextVar 收集变化，正常返回 result 与 file_changes，OutputBinding 只提取 result 进入 Conversation；Core UserEvents.call_output mapper 以当前 UserEventSpec(type, data) 生成 file.changed 事件并关联 tool_call_id。Core 当前信封仅 invocation_id/sequence/timestamp/type/data；额外执行位置按业务需要由 mapper 写入 data。FileTools 不依赖 Core，不知道 Session/Invocation/Tool Call；集成示例不是新的 SDK 公开编排契约。Operator 取消可能无 call_output；若需即时记录已提交的外部副作用，直接连接独立消费者。UI、Session 级聚合、Snapshot/Undo/Redo 后续设计。详见正式需求 §9。
+
+### 8.4 后续权限
+
+Phase 4.1 不实现 Rule Policy、OperationResolver、审批或安全隔离，不绑定默认 Policy。保留 workspace/path 与集中路径处理供未来使用；递归子路径授权、审批窗口 TOCTOU、未创建路径归属及 OS 隔离留待独立设计。仍复用 §6.8 的函数式 Policy 基础，不将当前文件工具宣称为安全授权系统。
 
 ## 9. MCP
 
