@@ -45,12 +45,12 @@ def inspect_callable(
     if not callable(handler):
         raise ContractError("Expected a callable.")
     target = handler
-    if not (inspect.isroutine(handler) or inspect.isclass(handler)):
-        # functools.partial signatures already account for their bound arguments.
-        target = (
-            handler.func if isinstance(handler, functools.partial) else handler.__call__
-        )
+    while isinstance(target, functools.partial):
+        target = target.func
+    if not (inspect.isroutine(target) or inspect.isclass(target)):
+        target = target.__call__
     try:
+        # The original partial's signature accounts for its bound arguments.
         signature = inspect.signature(handler)
     except (TypeError, ValueError) as exc:
         raise ContractError(f"Cannot inspect callable signature: {exc}") from exc

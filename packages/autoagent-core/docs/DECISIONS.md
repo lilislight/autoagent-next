@@ -202,7 +202,7 @@
 
 ## DEC-018 — 分阶段扩展恢复能力，暂不承诺 V2 的具体机制
 
-**状态：方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，其余 Phase 4 与 Phase 5 具体设计仍待确认。**
+**状态：历史阶段方向已确认；Phase 3.2 交互范围由 DEC-019–021 确认，Phase 4.2 Runtime Event 由 DEC-023 确认，Phase 4.4 生产范围由 DEC-031–032 确认并验收；后续开发范围由 DEC-033 收敛。**
 
 决策：先完成可靠、可安全停驻的内存执行模型；再设计跨 Invocation 交互与事件、Checkpoint、恢复、Fork、Load/Unload。Core 不直接管理存储及远程设施。动态 Resolver/Binding 与 SubWorkflow 后续独立讨论。
 
@@ -294,7 +294,7 @@
 
 ## DEC-026 — 统一 Operator Segment 粒度的 Invocation 逻辑提交
 
-**状态：基本语义已确认（2026-12-09），具体实现与记录策略待原型验证。**
+**状态：历史原型决策（2026-12-09）；2026-12-11 起生产 Phase 4.4 范围由 DEC-031 替代。统一 Commit Point、运行中记录及增量方案暂缓；最小可恢复逻辑状态和 Segment 级执行进度原则保留。**
 
 决策：Recovery、Checkpoint、Fork 使用同一组合法 Commit Point，最小业务执行粒度沿用 Pause/Suspension 的 Operator Segment；状态范围是整个 Invocation，而非当前完成的 Node。并行分支不需要全局停驻；未提交在途工作恢复为逻辑待执行工作，已提交事实不重复执行。只保存继续正确执行所需的状态及累计公开结果，能够无损重建的派生数据不保存。原子响应批次、真实结算及必要生命周期边界同样属于提交；普通同步 Hook/Prepare/Chunk 不强制各自产生提交。允许独立的必要结算提交，不改变已有执行顺序。
 
@@ -302,7 +302,7 @@
 
 后果：逻辑 Commit 与 Snapshot 频率、物理写入批次分离。Recovery 不依赖 Event 日志或全量历史，Core 不承担外部存储及跨 Invocation 管理；不承诺外部副作用 exactly-once。记录方式不预选，先用真实 Core 原型对照 Full Snapshot、State Operation、Hybrid；实验分支不直接合入 core，待报告、审查、负责人选择后再决定合并/移植范围。Timeout、Backoff、记录失败、版本及 Event 序号等细节仍待确认，不因原型假设而成为正式契约。
 
-依据：[DESIGN §12.4](DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。
+依据：[历史 DESIGN §12.4](https://github.com/lilislight/autoagent-next/blob/e258d21e9dcab59b0a739887627935ba439ac93c/packages/autoagent-core/docs/DESIGN.md#124-state--recovery已确认设计方向待原型验证)、[Phase 4.4.0](requirements/PHASE4.4.0.md)。
 
 ## DEC-027 — Native Data、语义只读与所有权转移
 
@@ -339,3 +339,83 @@
 原因：避免为了历史记录重新建立已删除的业务复制、冻结及序列化体系；时间点记录由真正需要它的外部消费者负责。
 
 依据：[最终修复审查 §2](reviews/CORE-SIMPLIFICATION-REVIEW-FIX.md)、[综合报告](reports/REPORT-CORE-SIMPLIFICATION.md)；澄清 DEC-023、025、027、028，不改变已确认的 Event 采集与同步交付协议。
+
+## DEC-031 — 显式稳定边界 Checkpoint 与 RuntimeState 驻存管理
+
+**状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）。替代 DEC-026 的本阶段生产范围，不修改旧实验契约。**
+
+决策：Phase 4.4 只实现外部主动的 checkpoint/unload/load。Checkpoint 仅在 created、paused、suspended 完整稳定边界生成，保存整个 Invocation 的最小可恢复逻辑状态并自动完成 JSON 编码。三种操作独立；Unload 释放全部 Core 运行状态，不等同销毁外部持有的 Invocation，不缓存 Checkpoint、不 Cancel；Load 恢复原身份、状态和进度，不自动 drive。终态不支持 Checkpoint，保留现有结果与自动清理。Workflow 兼容性仅采用开发者管理的 ID + Version，不引入 Revision、图指纹或迁移。保持 Event Sequence、Attempt/Segment 身份及计时语义，Backoff 跨卸载继续经过、Timeout 预算不消耗；不新增管理 Event。
+
+原因：近期实际需求是主动保存及释放长时间停驻的 Invocation，而非每次执行状态记录或自动容灾。现有 Pause/Suspension 已提供稳定结算边界；先复用，避免为未来历史 Fork 承担持续采集、镜像及序列化开销。
+
+后果：State Operation、StateCommitted、Commit Point/Sequence、Hybrid、运行中 Checkpoint、Replay/Fork 和自动故障恢复全部延后。旧 Recovery 原型作为独立历史证据保留，不合并或直接移植。存储、调用协调、重复加载和恢复策略由外部管理，不承诺 exactly-once。
+
+依据：[DESIGN §12.4](DESIGN.md#124-serializationcheckpoint-与-loadunloadphase-44-已确认设计)、[Phase 4.4](requirements/PHASE4.4.md)。
+
+## DEC-032 — Core 提供统一可扩展 JSON Codec
+
+**状态：负责人已确认并验收（2026-12-11，Phase 4.4，`de6b4dc`）；延续 DEC-029、030 的执行与持久化分离。**
+
+决策：Core 显式转换自身结构，提供零第三方依赖的统一 JSON Codec，内置常用可安全往返的 Python 类型；自定义对象通过显式 type_id 与 encode/decode 注册，不自动猜测对象类型、不动态导入。Checkpoint 创建时自动编码；Runtime Event、User Event 仍原生交付，由消费者按需调用同一 Codec。保留数据类型和缺失值语义，不能正确编解码时报错；默认不保证业务对象身份或共享引用、拒绝循环引用。JSON 格式版本不等同于 Workflow Revision。
+
+原因：外部不应理解 Core 私有数据结构或重复实现 Event/Checkpoint 编码；同时不能将业务类型系统、编码成本和持久化策略重新引入普通执行。
+
+后果：不增加 Runtime 类型限制，不要求所有 Event Sink 持久化，不修改现有同步交付与异常隔离。自定义类型的双向转换由开发者负责；不支持的普通业务值仍可执行。未来其他格式或增量记录按实际需求扩展。
+
+依据：[Phase 4.4](requirements/PHASE4.4.md)。
+
+## DEC-033 — 收敛 Core 后续开发范围，完成两项扩展后转入维护
+
+**状态：历史规划决策（2026-12-11）；当前收尾范围由 DEC-034 进一步收敛，动态 Operator 延期。**
+
+决策：Phase 4.4 已验收，当前 Core 最后一轮计划内功能开发仅保留动态 Operator Resolver/Binding 与编译期 SubWorkflow。前者由 Core 定义必要接口及执行集成，外部实现解析与选择策略，不引入 Capability、Provider、Registry 等应用层概念；后者服务定义层复用，Compiler 展开为同一 WorkflowIR 的普通 Node/Edge，不在 Runtime 创建独立 Invocation 或特殊执行类型。Spawn/Await Workflow 与跨 Invocation/Worker 协调仍由外部模块组合。
+
+原因：现有 Core 已具备独立执行、控制、观测和稳定状态保存恢复的基础能力；动态执行选择需要与既有执行契约协作，静态 SubWorkflow 具有实际定义复用与易用性价值。优先完成这两个明确需求，而非继续为假想的历史恢复和基础设施需求建设通用抽象。
+
+后果：State Operation、运行中 Checkpoint、Commit Point、Replay/Fork、自动故障恢复及节点级远程执行延期；原 Phase 4.5 不启动，4.6 不作为独立开发阶段，必要稳定性和组合验证并入 Phase 5 最终验收。两项功能分别确定详细需求，完成实现、审查和负责人验收后，暂时结束主动 Core 架构设计，转向其他模块开发；Core 继续接受基于真实缺陷与需求的修复和扩展。此决策不提前确认 Resolver 名称/签名、解析边界、绑定恢复格式、SubWorkflow 公开契约或展开细节，也不授权在详细需求确认前编码。
+
+依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；延续 DEC-021 的外部组合边界和 DEC-031–032 的显式恢复与序列化契约。
+
+## DEC-034 — 暂缓动态 Operator，仅以编译期 SubWorkflow 完成 Core 收尾
+
+**状态：负责人已确认（2026-12-11）；SubWorkflow 具体契约由 DEC-035 确认。**
+
+决策：动态 Operator Resolver/Binding 移出当前开发里程碑，暂不提供相关 Core API。此前关于动态引用、解析粒度、失败反馈、绑定恢复等讨论均未形成已批准契约，不预建接口或内部结构。仅保留静态 SubWorkflow，原 Phase 5.2 简化为 Phase 5。普通 Operator 内部的业务选择不受影响。
+
+原因：动态解析需处理 Attempt、Continuation、Retry/Timeout、失败反馈和跨进程绑定恢复等复杂契约；当前不优先支持此类高级能力，优先完成具有直接定义层复用价值的 SubWorkflow，尽快转入其他模块开发。
+
+后果：SubWorkflow 仍为编译期展开，不引入独立 Invocation、专用 Runtime 状态或 Spawn/Await 语义。完成其详细设计、实现、审查和负责人验收后，Core 暂时进入维护阶段。其余延期能力及外部组合边界保持 DEC-033 的原则；只有实际需求明确时再评估动态 Operator。本决策不提前锁定 SubWorkflow 的接口、连接规则或编译算法。
+
+依据：[ROADMAP Phase 5](ROADMAP.md)、[DESIGN §14](DESIGN.md)；部分替代 DEC-033 的计划内功能范围。
+
+## DEC-035 — 继承 V2 的编译期 SubWorkflow 组合语义
+
+**状态：负责人已确认并验收（2026-12-11，Phase 5）。实现基线 `1aaedb1`。**
+
+决策：以 V2 固定提交 `a3e776207c0e676488ca5a00feb29d950860b45e` 的 [展开实现](https://github.com/lilislight/AutoAgent/blob/a3e776207c0e676488ca5a00feb29d950860b45e/autoagent/core/compiler/expansion.py) 和测试为参考。SubWorkflow 直接引用 Workflow，按嵌入实例递归展开；单入口/出口自动选择，多候选显式选择；先按入口结构可达范围裁剪，再选择对外连接出口，保留其他可达出口。使用 `/` 路径形成唯一真实 Node/Edge ID，重写父边，普通编译器重新分析完整图。
+
+原因：V2 已验证定义层组合、复用、嵌套和边界选择，不需要重新构造执行抽象。现有 Core 已移除全局历史输出访问及物理业务值包装，只需适配 InputMapping 的局部 Edge ID 和 Condition 的作者源 Node ID；真实运行/观测/恢复身份仍用展开 ID。
+
+后果：SubWorkflow 不是新执行类型，不产生独立 Invocation、Context、Scope、Retry/Timeout/Map/Stream、Policy 或事件；共享外层 Context、FailurePolicy 与既有执行/恢复机制。嵌入入口遵守当前 incoming 和 invocation_input 契约，不迁移 V2 的数据查找、Capability、Pydantic、Registry 或 Revision。通过必要的编译、运行、恢复与性能测试后结束 Core 计划内功能开发。动态 Operator 继续延期，Spawn/Await 继续由外部实现。
+
+依据：[DESIGN §4.3](DESIGN.md)、[Phase 5](requirements/PHASE5.md)；延续 DEC-034 的收尾边界。具体内部字段与算法由实现决定；遇到未明确的实际契约冲突提交负责人确认，不通过扩大功能或限制合法图来解决。
+
+### Phase 5 验收补充
+
+负责人在实现讨论中确定：若一个 Node 的结构入边作者局部 ID 存在重复，该 Node 的 incoming 在编译期统一确定为全局 Edge ID；其余 Node 仍使用局部 ID。该选择避免值覆盖及动态命名切换，不新增 RuntimeState 或公开 API。详见 [PHASE5 §4](requirements/PHASE5.md)。2026-12-11 负责人确认验收，Core 结束计划内功能开发，进入稳定维护；例子补充属于使用层工作。验收依据及端点回退的待明确边界见 [Phase 5 Review](reviews/PHASE5-REVIEW.md)。
+
+## DEC-036 — 全模块正确性维护：FailurePolicy 优先与保留简单执行边界
+
+**状态：负责人已确认并验收（2026-12-11），源码基线 `d4d6da8`。**
+
+依据 [原始审查](reviews/CORE-FULL-MODULE-REVIEW.md) 与 [复现报告](reports/REPORT-CORE-FULL-MODULE-REPRODUCTION.md)（`1072988`，生产源码树 `8525090d5a7994060d4585c8ec86a4d31ae374a7`），修复 R1/R2/R3/R8/R9/R10b/R11/R14a/R14b/R15。R4 按已确认 FailurePolicy 和实际 Scope/依赖归属处理；不因 Header 失败新设策略，也不直接把所有 False 改为失败。具体存在争议的 continue_running_branch 图的 Join 结果须以现有契约核实，无法唯一确定时报告。R3 允许后续健康 Scope 合法再次进入兄弟循环，按策略与实际依赖准入，不复活同一已失败结算的下游逻辑实例、不永久封禁 Region。
+
+R7 选择简单的现有同步即时事件交付：不为重入情况下 User Event 顺序引入队列/额外保证。R13 保留 Segment/Task 级 RuntimeAPI 可见性及流式禁止 Suspend 的规则，不增加逐 Chunk 权限切换。R5、R6、R10a/c、R12、R16 保持现状，不借缺陷修复引入无关优化或新约束。Examples 暂不补充。
+
+原因：实际复现支持明确正确性维护，但不支持把所有静态推演和优化建议当成缺陷；应遵循已有策略、逻辑执行身份和 SDK 信任边界。
+
+后果：Core 仍处于维护，不新增开发 Phase 或功能。必要状态仅按实际生命周期保留，若涉及恢复须同步保持 Checkpoint 正确性。按 [维护需求](requirements/CORE-CORRECTNESS-FIX.md) 实现、验证及 Review 后由负责人验收。
+
+### 维护验收补充
+
+负责人确认本轮验收并接受 Review 建议：R4 保持现有行为。continue_running_branch 下处于父 Scope 且实际已独立结算的共享 Header 直接边（含 False）保留正常结果；实际失败 Scope 所拥有的出口仍服从其失败结算。没有新增特殊 FailurePolicy 或按 Header 数量判断的规则。R3 复用 loop_failed_entries 的空集合记录已消费的失败入口，按真实父 Scope 生命周期释放；含该记录的新 Checkpoint 不支持旧 reader 降级，旧数据已经丢失的失败事实无法自动恢复，不承诺跨版本迁移。R14b 的原生层 TypeError 分类限制保留并披露。详见 [验收审查](reviews/CORE-CORRECTNESS-FIX-ACCEPTANCE.md)。本次验收不授权分支合并、不启动其他功能。

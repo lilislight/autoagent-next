@@ -15,7 +15,7 @@ from ..errors import ContractError, ErrorInfo, UnitTimeoutError, error_code
 from ..scheduler.models import OccurrenceKey
 from ..suspension import RuntimeAPI, Suspension, _RuntimeAPIError, _SlotAccess
 from ..workflow import StreamContext
-from .hooks import call_hook
+from .hooks import HookResultError, call_hook
 
 
 class ExecutionFailure(Exception):
@@ -31,8 +31,10 @@ class ExecutionFailure(Exception):
     ) -> None:
         super().__init__(str(cause))
         self.phase = phase
-        self.cause_type = type(cause)
-        self.error_type = type(cause).__name__
+        self.cause_type = (
+            ContractError if type(cause) is HookResultError else type(cause)
+        )
+        self.error_type = self.cause_type.__name__
         self.error_code = error_code(cause)
         self.unit_index = unit_index
         self.edge_id = edge_id
@@ -132,8 +134,10 @@ async def execute_segment(
                     raise
                 raise _timed_out() from exc
             except ExecutionFailure as exc:
-                if exc.phase not in ("operator", "stream_reducer") or (
-                    not timer.expired() and clock() < deadline
+                if (
+                    exc.phase not in ("operator", "stream_reducer")
+                    or type(exc.__cause__) is HookResultError
+                    or (not timer.expired() and clock() < deadline)
                 ):
                     raise
                 raise _timed_out() from exc
@@ -206,13 +210,18 @@ async def _invoke(
     if (kind := handler.stream_kind) is not None:
         try:
             stream = aiter(result) if kind == "async" else iter(result)
-        except TypeError as exc:
-            await _close_stream(result, suppress=True)
-            raise ExecutionFailure(
-                "operator_contract", ContractError(str(exc))
-            ) from exc
         except Exception as exc:
+            await _close_stream(result, kind, suppress=True)
+            # A traceback from inside initialization distinguishes a Python
+            # method's business error from a rejection by iter/aiter itself.
+            if isinstance(exc, TypeError) and exc.__traceback__.tb_next is None:
+                raise ExecutionFailure(
+                    "operator_contract", ContractError(str(exc))
+                ) from exc
             raise _handler_failure(exc) from exc
+        except asyncio.CancelledError:
+            await _close_stream(result, kind, suppress=True)
+            raise
         del result
         return await _reduce(
             node, kind, stream, input_value, context, deadline, call, on_chunk
@@ -233,7 +242,7 @@ async def _invoke(
             or inspect.isasyncgen(result)
         )
     ):
-        await _close_stream(result, suppress=True)
+        await _close_stream(result, None, suppress=True)
         raise ExecutionFailure(
             "operator_contract",
             ContractError("Operator returned an undeclared awaitable or stream."),
@@ -296,7 +305,7 @@ async def _reduce(
         failed = False
         return result
     finally:
-        await _close_stream(source, suppress=failed)
+        await _close_stream(source, kind, suppress=failed)
 
 
 async def _consume_mapped(
@@ -326,9 +335,11 @@ async def _consume_mapped(
         del chunk
 
 
-async def _close_stream(source: Any, *, suppress: bool) -> None:
+async def _close_stream(
+    source: Any, kind: StreamKind | None, *, suppress: bool
+) -> None:
     try:
-        if (aclose := getattr(source, "aclose", None)) is not None:
+        if kind != "sync" and (aclose := getattr(source, "aclose", None)) is not None:
             await aclose()
         elif (close := getattr(source, "close", None)) is not None:
             close()

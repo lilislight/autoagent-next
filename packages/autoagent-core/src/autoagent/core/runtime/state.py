@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
 from time import monotonic_ns
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .._event_recording import EventRecorder
-from .._user_event_recording import UserEventCall, UserEventRecorder
+from .._user_event_recording import UserEventRecorder
 from ..compiler.ir import WorkflowIR
 from ..contract import UNSET
 from ..executor.unit import ExecutionFailure
@@ -28,6 +29,9 @@ from ..scheduler.models import (
 )
 from ..values import EMPTY_CONTEXT
 from .result import Observation, SuspensionID
+
+if TYPE_CHECKING:
+    from .checkpoint import EventProgress
 
 OccurrenceStatus = Literal[
     "ready", "running", "completed", "skipped", "failed", "cancelled"
@@ -52,7 +56,7 @@ class Unit:
     attempt: int = 1
     continuation: tuple[str, Any, Any] | None = None
     budget: float | None = None
-    user_segment: int = 1
+    segment: int = 1
 
 
 @dataclass(slots=True)
@@ -89,7 +93,7 @@ class WaitingSegment:
     unit: Unit
     continuation: str
     output: Any
-    user_call: UserEventCall | None = None
+    handler_name: str | None = None
 
 
 class RuntimeState:
@@ -102,6 +106,10 @@ class RuntimeState:
     ) -> None:
         self.events: EventRecorder | None = None
         self.user_events: UserEventRecorder | None = None
+        self.event_sequences = (0, 0)
+        self.parked_events: EventProgress | None = None
+        self.parked_events_at_ns = 0
+        self.retry_clock: bool = False
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
@@ -120,6 +128,8 @@ class RuntimeState:
         self.dag_inputs: Counter[str] = Counter()
         self.dag_failed_inputs: dict[str, int] = {}
         self.loop_inputs: Counter[OccurrenceKey] = Counter()
+        # An empty set records a failed entry with no outstanding inputs.
+        # Its parent Scope still owns any subsequent resolution of that entry.
         self.loop_failed_entries: dict[OccurrenceKey, frozenset[str]] = {}
         self.boundaries: dict[BoundaryKey, LoopBoundaryResolution] = {}
         self.by_scope: dict[ExecutionScope, set[OccurrenceKey]] = defaultdict(set)
@@ -159,7 +169,16 @@ class RuntimeState:
             execution.enqueue(unit)
             self.runnable[key] = None
 
-    def incoming(self, occurrence: Occurrence) -> dict[str, Any]:
+    def incoming(
+        self, occurrence: Occurrence, edge_ids: Mapping[str, str] | None = None
+    ) -> dict[str, Any]:
+        if edge_ids is not None:
+            return {
+                edge_ids.get(item.edge_id, item.edge_id): self.outputs[
+                    item.source_occurrence_id
+                ]
+                for item in occurrence.activations
+            }
         return {
             item.edge_id: self.outputs[item.source_occurrence_id]
             for item in occurrence.activations
@@ -181,6 +200,8 @@ class RuntimeState:
         if occurrence.scope:
             self._leave_scope(occurrence.scope)
         key = occurrence.id
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(key)
         is_exit = occurrence.node_id in self.exit_ids
         if is_exit:
             self.observation.outputs[occurrence.node_id] = output
@@ -200,6 +221,8 @@ class RuntimeState:
     def settle_failed_route(
         self, occurrence: Occurrence, delta: SchedulerDelta | None
     ) -> None:
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(occurrence.id)
         self._leave_scope(occurrence.scope)
         if delta is None:
             del self.occurrences[occurrence.id]
@@ -216,6 +239,8 @@ class RuntimeState:
     def cancel_ready(self) -> None:
         while self.ready:
             self.cancel(self.occurrences[self.ready.popleft()])
+        if (parked := self.parked_events) is not None:
+            parked.ready.clear()
         if self.events is not None and self.events.ready is not None:
             self.events.ready.clear()
 
@@ -239,6 +264,8 @@ class RuntimeState:
             heapify(self.retries)
             execution.delayed = 0
         execution.abandon()
+        if (parked := self.parked_events) is not None:
+            parked.finish_node(key)
         if self.events is not None:
             self.events.nodes[key].progress = None
         if suspensions:
@@ -251,6 +278,7 @@ class RuntimeState:
         self.observation.suspensions.clear()
 
     def discard_execution(self) -> None:
+        self.parked_events = None
         self.cancel_ready()
         for key, execution in self.executions.items():
             self.cancel(self.occurrences[key])
@@ -327,11 +355,7 @@ class RuntimeState:
                     self.dag_failed_inputs[target] = remaining
                 else:
                     self.dag_failed_inputs.pop(target, None)
-            for key, remaining_edges in failure.loop_failed_entries:
-                if remaining_edges:
-                    self.loop_failed_entries[key] = remaining_edges
-                else:
-                    self.loop_failed_entries.pop(key, None)
+            self.loop_failed_entries.update(failure.loop_failed_entries)
         for item in delta.boundary_resolutions:
             if item.loop_scope not in self.failed_scopes:
                 self._retain(item.activation)

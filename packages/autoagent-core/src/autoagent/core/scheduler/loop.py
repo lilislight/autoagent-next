@@ -77,7 +77,6 @@ class _FailureEdits:
     discarded_boundaries: list[BoundaryKey] = field(default_factory=list)
     pending: dict[OccurrenceKey, _FailureSource] = field(default_factory=dict)
     entries: dict[OccurrenceKey, frozenset[str]] = field(default_factory=dict)
-    entered_scopes: tuple[ExecutionScope, ...] = ()
     direct_source_edges: set[str] = field(default_factory=set)
     boundary_choices: dict[ExecutionScope, _FailedBoundaryChoices] = field(
         default_factory=dict
@@ -202,8 +201,6 @@ class _LoopPlanner:
             if failed_edge_ids and self.workflow.header_loops(source_node_id)
             else None
         )
-        if failure is not None:
-            failure.entered_scopes = tuple(entered_at_header)
         for edge in outgoing:
             selected = edge.id in selected_edge_ids
             failed = failed_edge_ids is not None and edge.id in failed_edge_ids
@@ -403,9 +400,10 @@ class _LoopPlanner:
                 else self.state.loop_failed_entries.get(target)
             )
             if remaining is not None:
-                if failure == "condition" and edge.id in remaining:
-                    self._record_condition_failure_in_failed_scope(target_scope)
-                self._failure_edits().entries[target] = remaining - {edge.id}
+                if edge.id in remaining:
+                    if failure == "condition":
+                        self._record_condition_failure_in_failed_scope(target_scope)
+                    self._failure_edits().entries[target] = remaining - {edge.id}
                 return
         if (
             edits is not None
@@ -490,11 +488,12 @@ class _LoopPlanner:
             )
             if (
                 scope
-                and len(arrived) < len(expected)
                 and self.workflow.header_loops(node_id)
+                and (len(arrived) < len(expected) or scope[-1].iteration == 1)
             ):
-                # A failed entry can close the scope before another entry
-                # predecessor completes. Discard that predecessor's late result.
+                # Closing a failed entry releases the child Scope. An entry
+                # edge can still resolve again in the same parent Scope when
+                # a healthy sibling takes a different route on a later round.
                 edits.entries[occurrence_id] = frozenset(expected).difference(
                     edge_id for edge_id, _ in arrived
                 )
@@ -552,7 +551,12 @@ class _LoopPlanner:
             )
         ordered_groups = sorted(
             groups,
-            key=lambda value: (len(value[1]), value[0]),
+            key=lambda value: (
+                len(value[1]),
+                value[1] in self.state.failed_scopes
+                or (self.failure is not None and value[1] in self.failure.scopes),
+                value[0],
+            ),
             reverse=True,
         )
         for region_id, loop_scope in ordered_groups:
@@ -617,14 +621,7 @@ class _LoopPlanner:
         siblings = self._siblings(region)
         family = region.node_ids.union(*(sibling.node_ids for sibling in siblings))
         edits = self.failure
-        independent_sibling = self._has_open_sibling(region, loop_scope) or (
-            edits is not None
-            and any(
-                scope[:-1] == parent_scope
-                and any(scope[-1].loop_region_id == sibling.id for sibling in siblings)
-                for scope in edits.entered_scopes
-            )
-        )
+        independent_sibling = self._has_open_sibling(region, loop_scope)
         if independent_sibling:
             # An independent sibling selected at the shared Header owns its
             # own boundaries, including the decisions for dormant alternatives.
