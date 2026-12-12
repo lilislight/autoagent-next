@@ -676,7 +676,7 @@ Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py�
 
 ### 8.1 公共原则
 
-具体工具复用 Tool/FunctionTool/ToolSet，不新增 BuiltinTool 基类、专用集合、执行协议或通用 ToolOutput。允许普通 class、函数或工厂持有所需资源。文件工具首先使用 Python 原生文件 API 和必要第三方库（regex、pathspec），不依赖 Shell/CLI；未来可在不改变工具语义时替换实现。Shell、进程、Web/HTTP、Python、Task 等工具后续单独设计。
+具体工具复用 Tool/FunctionTool/ToolSet，不新增 BuiltinTool 基类、专用集合、执行协议或通用 ToolOutput。Phase 4.1 重新实现以 V2 约千行文件工具为起点，直接复用成熟算法并删除旧层，优先标准库及现有依赖；不自研完整 Glob、Diff、文件复制/删除引擎，不按 LOC 硬性验收，详见 AD-012。允许普通 class、函数或工厂持有所需资源。文件工具首先使用 Python 原生文件 API 和必要第三方库（regex、pathspec），不依赖 Shell/CLI；未来可在不改变工具语义时替换实现。Shell、进程、Web/HTTP、Python、Task 等工具后续单独设计。
 
 ### 8.2 FileTools（Phase 4.1）
 
@@ -686,21 +686,21 @@ Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py�
 | --- | --- | --- |
 | read_file | path, offset=1, limit=2000 | 1-based 行号、流式 UTF-8/BOM/UTF-16 BOM 文本；图片返回 TextContent + ImageContent |
 | write_file | path, content | UTF-8 创建/完整覆盖，自动创建父目录 |
-| edit_file | path, edits | 原文批量非重叠精确替换，FileEdit(old_text,new_text,replace_all=False)，允许 no-op，返回摘要及紧凑有界 diff |
+| edit_file | path, edits | 原文批量非重叠精确替换，FileEdit(old_text,new_text,replace_all=False)，允许 no-op，返回摘要及预算允许时的紧凑有界 diff |
 | list_directory | path=".", limit=200 | 直接子项、类型、大小、链接 |
 | glob | pattern, path=".", limit=200 | 路径 Glob，支持 **，不跟随递归链接 |
 | grep | pattern, path=".", include=None, regex=True, ignore_case=False, context=0, limit=100 | regex 库正则超时或字面匹配，输出匹配行和上下文 |
 | manage_files | operation, path, destination=None, overwrite=False, recursive=False | 合并 stat/mkdir/copy/move/delete，支持文件及目录，共性参数，无 discriminated union |
 
-- 关键参数通过 Annotated/Field 描述，FileEdit 禁止未知字段。文本输出默认 50 KiB，Read 默认 2000 行、单行展示 2000 字符，截断明确提示（无 column）；有界流式读取、扫描/遍历预算，不把完整 Edit/Write 文件大小限制误用于流式 Read 或管理大文件。搜索支持 pathspec 嵌套 Gitignore 及默认可覆盖的忽略目录，不默认忽略所有隐藏项。部分结果如实标注，不能把未完整扫描宣称为无匹配。
-- 内容操作跟随显式有效文件链接，原子写入在真实目标目录完成，保留链接；管理操作针对末级链接本身。递归不跟随发现的链接/junction。Edit 保留原编码、BOM、未修改区域及换行；所有 edit 基于同一原文验证，区间不得重叠。no-op 合法，不写入、不发变更通知。管理工具默认不覆盖、删除非空目录需显式 recursive，目标为完整路径，不做目录事务或回滚。
-- 所有磁盘 I/O 经 asyncio.to_thread，不改 FunctionTool 的通用同步执行语义；每调用独立 threading.Event 协作取消。进程内共享固定分片锁协调同真实目标 Write/Edit；锁等待及提交前检查取消，Edit 复核原始字节，原子替换后不回滚。无跨进程事务、硬超时或安全隔离保证。
+- 关键参数通过 Annotated/Field 描述，FileEdit 禁止未知字段。文本输出默认 50 KiB，Read 默认 2000 行、单行展示 2000 字符，截断明确提示（无 column）；有界按需读取、扫描/遍历预算（可复用 V2 有界读取与标准库 I/O，不强制自研流式状态机），不把完整 Edit/Write 文件大小限制误用于流式 Read 或管理大文件。搜索支持 pathspec 嵌套 Gitignore 及默认可覆盖的忽略目录，不默认忽略所有隐藏项。部分结果如实标注，不能把未完整扫描宣称为无匹配。
+- 内容操作跟随显式有效文件链接，原子写入在真实目标目录完成，保留链接；管理操作针对末级链接本身。递归不跟随发现的链接/junction。Edit 保留原编码、BOM、未修改区域及换行；所有 edit 基于同一原文验证，区间不得重叠。巨大扩张预先校验预算，高密度合法替换不得构造过量中间对象。no-op 合法，不写入、不发变更通知。管理工具默认不覆盖、删除非空目录需显式 recursive，目标为完整路径，不做目录事务或回滚。
+- 所有磁盘 I/O 经 asyncio.to_thread，不改 FunctionTool 的通用同步执行语义；长循环、锁等待和原子提交前协作检查取消。进程内共享路径锁（可复用 V2 或固定分片）协调同真实目标 Write/Edit；Edit 复核原始字节，提交后不回滚。标准库批量复制/删除等操作可在调用边界检查取消，已开始的操作可能继续完成；不为细粒度取消重写成熟文件操作。无跨进程事务、硬超时或安全隔离保证。
 - FileTools 不感知 Provider；多模态工具结果由通用 Adapter 处理，见 §5.9.3、§5.10。普通错误复用 FunctionTool 的 LLMToolResult，不恢复 V2 结果 DTO 或 metadata。
 - 具体参数、默认预算、路径/链接、匹配、编码及验收以 [PHASE4.1.md](requirements/PHASE4.1.md) 为准。
 
 ### 8.3 文件变更通知与 Diff
 
-FileTools 构造时可选 on_change: Callable[[FileChange], None]，普通同步回调，不新建 EventBus/ToolContext 或改变 ToolResult。FileChange 为本模块业务 DTO：operation（create/modify/delete/move/copy）、绝对 path、可选 destination、is_directory、可选 diff（Unified Diff）、diff_truncated、可选 additions/deletions。目录/二进制/超预算可无文本 Diff。计算与输出均有界，UI Diff 预算与 LLM 输出独立；不绑定回调时无须额外 UI Diff。Edit 的模型侧紧凑 diff 与 UI 变更数据分离。
+FileTools 构造时可选 on_change: Callable[[FileChange], None]，普通同步回调，不新建 EventBus/ToolContext 或改变 ToolResult。FileChange 为本模块业务 DTO：operation（create/modify/delete/move/copy）、绝对 path、可选 destination、is_directory、可选 diff（Unified Diff）、diff_truncated、可选 additions/deletions。目录/二进制/超预算可无文本 Diff。计算与输出均有界，UI Diff 预算与 LLM 输出独立；不绑定回调时无须额外 UI Diff。优先复用 V2 difflib，普通小文本生成标准 diff，复杂或大规模比较可明确省略/截断并返回摘要；无需两套自定义算法。Edit 的模型侧紧凑 diff 与 UI 变更数据分离，Diff 无法生成不影响合法文件操作。
 
 成功提交实际变化后、释放文件锁后，在 I/O 工作线程同步通知；无变化或未提交失败不发虚假通知，目录操作只通知目录级变化。回调可并发，普通异常记日志而不改变已成功的文件操作结果；消费者负责线程安全、记录、聚合、渲染。取消后已发生的副作用不回滚，通知尽可能反映实际变更；不保证全局顺序、持久化、exactly-once 或事务一致性。
 
