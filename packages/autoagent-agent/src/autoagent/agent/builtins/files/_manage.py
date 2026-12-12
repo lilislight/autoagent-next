@@ -1,8 +1,8 @@
 """File management operations merged into a single manage_files tool."""
 
 import errno
+import logging
 import os
-import shutil
 import stat
 import threading
 from datetime import UTC, datetime
@@ -11,16 +11,22 @@ from typing import Literal
 from uuid import uuid4
 
 from autoagent.agent.builtins.files._common import (
+    OperationCancelledError,
     acquire_path_locks,
     build_text_diff,
     check_cancelled,
     decode_strict_text,
+    enforce_output_budget,
     format_display_path,
+    is_junction_entry,
+    is_junction_path,
     is_link_path,
     read_bounded_bytes,
     resolve_entry_path,
 )
 from autoagent.agent.builtins.files.models import FileChange
+
+logger = logging.getLogger(__name__)
 
 _COPY_CHUNK_BYTES = 64 * 1024
 
@@ -49,6 +55,24 @@ def _describe_mode(mode: int) -> str:
     if stat.S_ISBLK(mode) or stat.S_ISCHR(mode):
         return "device"
     return "other"
+
+
+def _classify_path(path: Path, st: os.stat_result) -> str:
+    """Classify an entry path, distinguishing symlinks and Windows junctions from real dirs."""
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if is_junction_path(path):
+        return "junction"
+    return _describe_mode(st.st_mode)
+
+
+def _classify_dir_entry(entry: os.DirEntry[str], st: os.stat_result) -> str:
+    """Classify an ``os.DirEntry`` without following symlinks or Windows junctions."""
+    if entry.is_symlink():
+        return "symlink"
+    if is_junction_entry(entry):
+        return "junction"
+    return _describe_mode(st.st_mode)
 
 
 def _stream_copy_regular_file(
@@ -116,7 +140,7 @@ def _copy_directory_tree(
     *,
     cancel_event: threading.Event | None,
 ) -> int:
-    """Copy a directory tree lazily, preserving symlinks and rejecting special files."""
+    """Copy a directory tree lazily, preserving symlinks and rejecting junctions/special files."""
     copied_entries = 0
     created_root = False
     try:
@@ -134,26 +158,32 @@ def _copy_directory_tree(
                     child_src = Path(entry.path)
                     child_dst = cur_dst / entry.name
                     st = entry.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(st.st_mode):
+                    kind = _classify_dir_entry(entry, st)
+                    if kind == "symlink":
                         os.symlink(os.readlink(child_src), child_dst)
                         copied_entries += 1
-                    elif stat.S_ISDIR(st.st_mode):
+                    elif kind == "junction":
+                        raise ValueError(
+                            f"Cannot reliably copy directory junction {child_src}"
+                        )
+                    elif kind == "directory":
                         os.mkdir(child_dst, stat.S_IMODE(st.st_mode))
                         stack.append((child_src, child_dst))
                         copied_entries += 1
-                    elif stat.S_ISREG(st.st_mode):
+                    elif kind == "file":
                         _stream_copy_regular_file(
                             child_src, child_dst, cancel_event=cancel_event
                         )
                         copied_entries += 1
                     else:
-                        kind = _describe_mode(st.st_mode)
                         raise ValueError(
                             f"Cannot copy unsupported {kind} entry {child_src}"
                         )
         return copied_entries
-    except BaseException as exc:
-        if created_root and copied_entries > 0 and isinstance(exc, Exception):
+    except OperationCancelledError:
+        raise
+    except Exception as exc:
+        if created_root and copied_entries > 0:
             raise RuntimeError(
                 f"Directory copy failed after copying {copied_entries} entry(ies) into {dst_root}; "
                 f"partial destination files may remain ({exc})."
@@ -162,10 +192,9 @@ def _copy_directory_tree(
 
 
 def _delete_directory_tree(root: Path, *, cancel_event: threading.Event | None) -> int:
-    """Recursively delete a directory without following symlinks, reporting partial failures."""
+    """Recursively delete a directory without following symlinks or Windows junctions."""
     removed = 0
     try:
-        # Post-order traversal without following symlinks.
         stack: list[tuple[Path, bool]] = [(root, False)]
         while stack:
             check_cancelled(cancel_event)
@@ -179,14 +208,22 @@ def _delete_directory_tree(root: Path, *, cancel_event: threading.Event | None) 
                 for entry in scan:
                     check_cancelled(cancel_event)
                     child = Path(entry.path)
-                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    kind = _classify_dir_entry(entry, st)
+                    if kind == "junction":
+                        # Remove the junction reparse point itself; never traverse into its target.
+                        os.rmdir(child)
+                        removed += 1
+                    elif kind == "directory":
+                        stack.append((child, False))
+                    else:
                         os.unlink(child)
                         removed += 1
-                    else:
-                        stack.append((child, False))
         return removed
-    except BaseException as exc:
-        if removed > 0 and isinstance(exc, Exception):
+    except OperationCancelledError:
+        raise
+    except Exception as exc:
+        if removed > 0:
             raise RuntimeError(
                 f"Recursive delete failed after removing {removed} entry(ies) under {root}; "
                 f"partial deletion occurred ({exc})."
@@ -203,6 +240,7 @@ def manage_files_sync(
     overwrite: bool = False,
     recursive: bool = False,
     max_file_bytes: int,
+    max_output_bytes: int,
     max_diff_bytes: int,
     need_change: bool,
     cancel_event: threading.Event | None = None,
@@ -210,7 +248,6 @@ def manage_files_sync(
     """Execute one file management operation (stat/mkdir/copy/move/delete)."""
     check_cancelled(cancel_event)
 
-    # Reject meaningless non-default parameter combinations explicitly.
     if operation in {"stat", "mkdir"}:
         if destination is not None or overwrite or recursive:
             raise ValueError(
@@ -238,7 +275,7 @@ def manage_files_sync(
             st = os.lstat(src_entry)
         except FileNotFoundError:
             raise FileNotFoundError(f"Path not found: {src_display}") from None
-        kind = _describe_mode(st.st_mode)
+        kind = _classify_path(src_entry, st)
         mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC).isoformat()
         mode_str = oct(stat.S_IMODE(st.st_mode))
         lines = [
@@ -248,7 +285,7 @@ def manage_files_sync(
             f"Modified: {mtime}",
             f"Mode: {mode_str}",
         ]
-        if kind == "symlink":
+        if kind in {"symlink", "junction"}:
             try:
                 raw_target = os.readlink(src_entry)
                 lines.append(f"Link target: {raw_target}")
@@ -262,7 +299,12 @@ def manage_files_sync(
                 )
             except OSError:
                 lines.append("Resolved target: dangling")
-        return "\n".join(lines), None
+        return (
+            enforce_output_budget(
+                "\n".join(lines), max_output_bytes, tool_name="manage_files"
+            ),
+            None,
+        )
 
     if operation == "mkdir":
         with acquire_path_locks([src_entry], cancel_event=cancel_event):
@@ -270,15 +312,24 @@ def manage_files_sync(
             if src_entry.exists() or is_link_path(src_entry):
                 if not is_link_path(src_entry) and src_entry.is_dir():
                     return (
-                        f"Directory already exists: {src_display} (no changes).",
+                        enforce_output_budget(
+                            f"Directory already exists: {src_display} (no changes).",
+                            max_output_bytes,
+                            tool_name="manage_files",
+                        ),
                         None,
                     )
                 raise FileExistsError(
                     f"Path already exists and is not a directory: {src_display}"
                 )
+            msg = enforce_output_budget(
+                f"Created directory: {src_display}",
+                max_output_bytes,
+                tool_name="manage_files",
+            )
             src_entry.mkdir(parents=True, exist_ok=True)
         return (
-            f"Created directory: {src_display}",
+            msg,
             FileChange(operation="create", path=str(src_entry), is_directory=True)
             if need_change
             else None,
@@ -315,9 +366,8 @@ def manage_files_sync(
                     f"Source and destination refer to the same file: {src_display}"
                 )
 
-            src_is_dir = stat.S_ISDIR(src_st.st_mode)
-            src_is_link = stat.S_ISLNK(src_st.st_mode)
-            src_is_reg = stat.S_ISREG(src_st.st_mode)
+            src_kind = _classify_path(src_entry, src_st)
+            src_is_dir = src_kind == "directory"
 
             if src_is_dir and dst_entry.is_relative_to(src_entry):
                 raise ValueError(
@@ -327,10 +377,11 @@ def manage_files_sync(
             dst_exists = dst_entry.exists() or is_link_path(dst_entry)
             if dst_exists:
                 dst_st = os.lstat(dst_entry)
-                if stat.S_ISDIR(dst_st.st_mode):
+                dst_kind = _classify_path(dst_entry, dst_st)
+                if dst_kind == "directory":
                     raise FileExistsError(
                         f"Destination {dst_display} is an existing directory; "
-                        f"provide the full target path (directory merge/overwrite is not supported)."
+                        "provide the full target path (directory merge/overwrite is not supported)."
                     )
                 if src_is_dir:
                     raise FileExistsError(
@@ -341,28 +392,43 @@ def manage_files_sync(
                         f"Destination already exists: {dst_display}. Pass overwrite=True to replace a file."
                     )
 
+            kind_prefix = (
+                "directory "
+                if src_is_dir
+                else f"{src_kind} "
+                if src_kind in {"symlink", "junction"}
+                else ""
+            )
+            verb = "Copied" if operation == "copy" else "Moved"
+            summary = enforce_output_budget(
+                f"{verb} {kind_prefix}{src_display} -> {dst_display}",
+                max_output_bytes,
+                tool_name="manage_files",
+            )
+
             if operation == "copy":
-                if src_is_dir:
+                if src_kind == "directory":
                     _copy_directory_tree(
                         src_entry, dst_entry, cancel_event=cancel_event
                     )
-                    summary = f"Copied directory {src_display} -> {dst_display}"
-                elif src_is_link:
+                elif src_kind == "symlink":
                     _copy_symlink_entry(
                         src_entry,
                         dst_entry,
                         overwrite=overwrite,
                         cancel_event=cancel_event,
                     )
-                    summary = f"Copied symlink {src_display} -> {dst_display}"
-                elif src_is_reg:
+                elif src_kind == "junction":
+                    raise ValueError(
+                        f"Cannot reliably copy directory junction: {src_display}"
+                    )
+                elif src_kind == "file":
                     _stream_copy_regular_file(
                         src_entry, dst_entry, cancel_event=cancel_event
                     )
-                    summary = f"Copied {src_display} -> {dst_display}"
                 else:
                     raise ValueError(
-                        f"Cannot copy unsupported {_describe_mode(src_st.st_mode)}: {src_display}"
+                        f"Cannot copy unsupported {src_kind}: {src_display}"
                     )
             else:
                 dst_entry.parent.mkdir(parents=True, exist_ok=True)
@@ -372,13 +438,20 @@ def manage_files_sync(
                 except OSError as exc:
                     if exc.errno != errno.EXDEV:
                         raise
-                    # Cross-filesystem fallback.
-                    if src_is_dir:
+                    if src_kind == "directory":
                         _copy_directory_tree(
                             src_entry, dst_entry, cancel_event=cancel_event
                         )
-                        shutil.rmtree(src_entry)
-                    elif src_is_link:
+                        try:
+                            _delete_directory_tree(src_entry, cancel_event=cancel_event)
+                        except BaseException as cleanup_exc:
+                            if isinstance(cleanup_exc, OperationCancelledError):
+                                raise
+                            raise RuntimeError(
+                                f"Cross-filesystem move copied {src_display} to {dst_display}, "
+                                f"but failed to clean up source directory ({cleanup_exc})."
+                            ) from cleanup_exc
+                    elif src_kind == "symlink":
                         _copy_symlink_entry(
                             src_entry,
                             dst_entry,
@@ -386,19 +459,19 @@ def manage_files_sync(
                             cancel_event=cancel_event,
                         )
                         os.unlink(src_entry)
-                    elif src_is_reg:
+                    elif src_kind == "junction":
+                        raise ValueError(
+                            f"Cannot reliably move directory junction across filesystems: {src_display}"
+                        ) from None
+                    elif src_kind == "file":
                         _stream_copy_regular_file(
                             src_entry, dst_entry, cancel_event=cancel_event
                         )
                         os.unlink(src_entry)
                     else:
                         raise ValueError(
-                            f"Cannot move unsupported {_describe_mode(src_st.st_mode)} across filesystems: {src_display}"
+                            f"Cannot move unsupported {src_kind} across filesystems: {src_display}"
                         ) from None
-                kind_label = (
-                    "directory " if src_is_dir else "symlink " if src_is_link else ""
-                )
-                summary = f"Moved {kind_label}{src_display} -> {dst_display}"
 
         change = (
             FileChange(
@@ -421,7 +494,25 @@ def manage_files_sync(
         except FileNotFoundError:
             raise FileNotFoundError(f"Path not found: {src_display}") from None
 
-        if stat.S_ISDIR(src_st.st_mode):
+        src_kind = _classify_path(src_entry, src_st)
+
+        if src_kind == "junction":
+            msg = enforce_output_budget(
+                f"Deleted junction: {src_display}",
+                max_output_bytes,
+                tool_name="manage_files",
+            )
+            check_cancelled(cancel_event)
+            # Remove only the junction entry itself; never traverse into its target.
+            os.rmdir(src_entry)
+            change = (
+                FileChange(operation="delete", path=str(src_entry), is_directory=False)
+                if need_change
+                else None
+            )
+            return msg, change
+
+        if src_kind == "directory":
             with os.scandir(src_entry) as scan:
                 is_non_empty = next(scan, None) is not None
             if is_non_empty and not recursive:
@@ -429,6 +520,11 @@ def manage_files_sync(
                     errno.ENOTEMPTY,
                     f"Directory {src_display} is not empty. Set recursive=True to delete it and its contents.",
                 )
+            msg = enforce_output_budget(
+                f"Deleted directory: {src_display}",
+                max_output_bytes,
+                tool_name="manage_files",
+            )
             check_cancelled(cancel_event)
             if is_non_empty:
                 _delete_directory_tree(src_entry, cancel_event=cancel_event)
@@ -439,24 +535,35 @@ def manage_files_sync(
                 if need_change
                 else None
             )
-            return f"Deleted directory: {src_display}", change
+            return msg, change
 
-        # Regular file, symlink, or other non-directory entry (never follows final symlink).
+        label = "symlink" if src_kind == "symlink" else "file"
+        msg = enforce_output_budget(
+            f"Deleted {label}: {src_display}",
+            max_output_bytes,
+            tool_name="manage_files",
+        )
+
         diff_res = None
-        if (
-            need_change
-            and stat.S_ISREG(src_st.st_mode)
-            and src_st.st_size <= max_file_bytes
-        ):
+        if need_change and src_kind == "file" and src_st.st_size <= max_file_bytes:
             try:
                 old_bytes, _ = read_bounded_bytes(
                     src_entry, src_display, max_file_bytes, cancel_event=cancel_event
                 )
                 old_text, _, _ = decode_strict_text(old_bytes, src_display)
                 diff_res = build_text_diff(
-                    old_text, "", str(src_entry), max_bytes=max_diff_bytes
+                    old_text,
+                    "",
+                    str(src_entry),
+                    max_bytes=max_diff_bytes,
+                    cancel_event=cancel_event,
                 )
-            except (OSError, ValueError):
+            except OperationCancelledError:
+                raise
+            except Exception:
+                logger.exception(
+                    "Optional UI diff generation failed for manage_files delete"
+                )
                 diff_res = None
 
         check_cancelled(cancel_event)
@@ -474,5 +581,4 @@ def manage_files_sync(
             if need_change
             else None
         )
-        label = "symlink" if stat.S_ISLNK(src_st.st_mode) else "file"
-        return f"Deleted {label}: {src_display}", change
+        return msg, change

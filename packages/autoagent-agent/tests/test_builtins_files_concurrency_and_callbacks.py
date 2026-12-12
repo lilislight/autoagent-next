@@ -91,7 +91,7 @@ async def test_file_change_callbacks_diffs_lock_order_and_error_isolation(
     assert c2.operation == "modify"
     assert c2.diff_truncated is True
     assert c2.diff is not None and len(c2.diff.encode("utf-8")) <= 200
-    assert c2.additions == 20 and c2.deletions == 1
+    assert c2.additions is None and c2.deletions is None
 
     # 4. Directory mkdir (idempotent second call does NOT emit), copy, move, delete (directory-level only).
     await _call(ft.manage_files, {"operation": "mkdir", "path": "folder"})

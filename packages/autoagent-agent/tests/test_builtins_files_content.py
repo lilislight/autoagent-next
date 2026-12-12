@@ -249,14 +249,15 @@ async def test_read_file_text_encodings_streaming_truncation_and_images(
     assert "2: second" in r_long
 
     # Output byte budget stops before dropping the next line and gives exact next offset.
-    ft_small_out = FileTools(ws, max_output_bytes=320)
+    ft_small_out = FileTools(ws, max_output_bytes=200)
     r_small = _text(await _call(ft_small_out.read_file, {"path": "many.txt"}))
-    assert len(r_small.encode("utf-8")) <= 320
+    assert len(r_small.encode("utf-8")) <= 200
     assert "output byte budget" in r_small and "offset=" in r_small
 
     # First line exceeding output byte budget truncates safely on UTF-8 boundary.
+    ft_wide_out = FileTools(ws, max_output_bytes=320)
     (ws / "wide_utf8.txt").write_text("中" * 400 + "\nnext\n", encoding="utf-8")
-    r_wide = _text(await _call(ft_small_out.read_file, {"path": "wide_utf8.txt"}))
+    r_wide = _text(await _call(ft_wide_out.read_file, {"path": "wide_utf8.txt"}))
     assert len(r_wide.encode("utf-8")) <= 320
     assert "truncated due to output byte budget" in r_wide
     assert "offset=2" in r_wide

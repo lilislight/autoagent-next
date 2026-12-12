@@ -1,7 +1,6 @@
 """Discovery and search operations: list_directory, glob, and grep."""
 
 import os
-import re
 import stat
 import threading
 import time
@@ -9,13 +8,16 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import regex as regex_lib
 from pathspec import GitIgnoreSpec
 
 from autoagent.agent.builtins.files._common import (
+    abbreviate_preview,
     check_cancelled,
     decode_strict_text,
+    enforce_output_budget,
     format_display_path,
     is_link_entry,
     is_link_path,
@@ -34,42 +36,114 @@ _MAX_DIAGNOSTIC_SAMPLES = 10
 _MAX_GITIGNORE_BYTES = 1024 * 1024
 
 
-def _compile_segment_regex(segment: str) -> re.Pattern[str]:
-    """Compile one POSIX glob path segment (no '/') into an anchored case-sensitive regex."""
-    out: list[str] = ["^"]
-    i = 0
-    n = len(segment)
-    while i < n:
-        ch = segment[i]
-        if ch == "*":
-            out.append("[^/]*")
-            i += 1
-        elif ch == "?":
-            out.append("[^/]")
-            i += 1
-        elif ch == "[":
-            j = i + 1
-            if j < n and segment[j] in ("!", "^"):
-                j += 1
-            if j < n and segment[j] == "]":
-                j += 1
-            while j < n and segment[j] != "]":
-                j += 1
-            if j >= n:
-                out.append(re.escape(ch))
+@dataclass(frozen=True)
+class _CharClass:
+    """Single-character POSIX glob bracket expression (case-sensitive)."""
+
+    negated: bool
+    chars: frozenset[str]
+    ranges: tuple[tuple[str, str], ...]
+
+    def matches(self, ch: str) -> bool:
+        if ch == "/":
+            return False
+        hit = ch in self.chars or any(lo <= ch <= hi for lo, hi in self.ranges)
+        return not hit if self.negated else hit
+
+
+@dataclass(frozen=True)
+class _SegmentMatcher:
+    """Non-backtracking O(P*S) case-sensitive POSIX glob matcher for one path segment."""
+
+    tokens: tuple[tuple[str, Any], ...]
+
+    @classmethod
+    def compile(cls, segment: str) -> "_SegmentMatcher":
+        tokens: list[tuple[str, Any]] = []
+        i = 0
+        n = len(segment)
+        while i < n:
+            ch = segment[i]
+            if ch == "*":
+                if not tokens or tokens[-1][0] != "*":
+                    tokens.append(("*", None))
                 i += 1
+            elif ch == "?":
+                tokens.append(("?", None))
+                i += 1
+            elif ch == "[":
+                j = i + 1
+                negated = False
+                if j < n and segment[j] in ("!", "^"):
+                    negated = True
+                    j += 1
+                start_body = j
+                if j < n and segment[j] == "]":
+                    j += 1
+                while j < n and segment[j] != "]":
+                    j += 1
+                if j >= n:
+                    tokens.append(("lit", ch))
+                    i += 1
+                else:
+                    body = segment[start_body:j]
+                    chars: set[str] = set()
+                    ranges: list[tuple[str, str]] = []
+                    k = 0
+                    m = len(body)
+                    while k < m:
+                        if k + 2 < m and body[k + 1] == "-":
+                            lo, hi = body[k], body[k + 2]
+                            if lo <= hi:
+                                ranges.append((lo, hi))
+                            k += 3
+                        else:
+                            chars.add(body[k])
+                            k += 1
+                    tokens.append(
+                        ("cls", _CharClass(negated, frozenset(chars), tuple(ranges)))
+                    )
+                    i = j + 1
             else:
-                inner = segment[i + 1 : j]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                # Never match '/' inside a single path segment character class.
-                out.append(f"(?!/)[{inner}]")
-                i = j + 1
-        else:
-            out.append(re.escape(ch))
-            i += 1
-    out.append("$")
-    return re.compile("".join(out))
+                tokens.append(("lit", ch))
+                i += 1
+        return cls(tokens=tuple(tokens))
+
+    def matches(self, name: str) -> bool:
+        """Exact full-segment match using iterative two-pointer scan (no regex backtracking)."""
+        tokens = self.tokens
+        t_len = len(tokens)
+        n_len = len(name)
+        ti = 0
+        ni = 0
+        star_ti = -1
+        star_ni = 0
+        while ni < n_len:
+            if ti < t_len and tokens[ti][0] == "*":
+                star_ti = ti
+                star_ni = ni
+                ti += 1
+            elif ti < t_len and _segment_token_matches(tokens[ti], name[ni]):
+                ti += 1
+                ni += 1
+            elif star_ti != -1:
+                star_ni += 1
+                ni = star_ni
+                ti = star_ti + 1
+            else:
+                return False
+        while ti < t_len and tokens[ti][0] == "*":
+            ti += 1
+        return ti == t_len
+
+
+def _segment_token_matches(token: tuple[str, Any], ch: str) -> bool:
+    kind, payload = token
+    if kind == "?":
+        return ch != "/"
+    if kind == "lit":
+        return ch == payload
+    return bool(payload.matches(ch))
 
 
 @dataclass(frozen=True)
@@ -77,7 +151,7 @@ class _GlobMatcher:
     """Case-sensitive POSIX path glob matcher with ``**`` support and prefix pruning."""
 
     segments: tuple[str, ...]
-    regexes: tuple[re.Pattern[str] | None, ...]
+    matchers: tuple[_SegmentMatcher | None, ...]
 
     @classmethod
     def compile(cls, pattern: str) -> "_GlobMatcher":
@@ -108,10 +182,11 @@ class _GlobMatcher:
             if part == "**" and collapsed and collapsed[-1] == "**":
                 continue
             collapsed.append(part)
-        regexes = tuple(
-            None if part == "**" else _compile_segment_regex(part) for part in collapsed
+        matchers = tuple(
+            None if part == "**" else _SegmentMatcher.compile(part)
+            for part in collapsed
         )
-        return cls(segments=tuple(collapsed), regexes=regexes)
+        return cls(segments=tuple(collapsed), matchers=matchers)
 
     def matches(self, parts: tuple[str, ...]) -> bool:
         """Return True if relative path segments ``parts`` match the glob pattern."""
@@ -121,7 +196,7 @@ class _GlobMatcher:
         dp[0] = True
         for pi in range(p_len):
             seg = self.segments[pi]
-            rx = self.regexes[pi]
+            seg_matcher = self.matchers[pi]
             new_dp = [False] * (s_len + 1)
             if seg == "**":
                 seen = False
@@ -130,9 +205,9 @@ class _GlobMatcher:
                         seen = True
                     new_dp[si] = seen
             else:
-                assert rx is not None
+                assert seg_matcher is not None
                 for si in range(s_len):
-                    if dp[si] and rx.match(parts[si]) is not None:
+                    if dp[si] and seg_matcher.matches(parts[si]):
                         new_dp[si + 1] = True
             dp = new_dp
         return dp[s_len]
@@ -140,8 +215,6 @@ class _GlobMatcher:
     def can_match_descendant(self, dir_parts: tuple[str, ...]) -> bool:
         """Return True if any path strictly below ``dir_parts`` could match this pattern."""
         p_len = len(self.segments)
-        # Track reachable pattern indices after consuming all directory segments.
-        # reachable[pi] = True means self.segments[:pi] can match dir_parts[:si].
         dp = [False] * (p_len + 1)
         dp[0] = True
         for pi in range(p_len):
@@ -157,18 +230,15 @@ class _GlobMatcher:
                     next_dp[pi] = True
                     next_dp[pi + 1] = True
                 else:
-                    rx = self.regexes[pi]
-                    assert rx is not None
-                    if rx.match(seg_name) is not None:
+                    seg_matcher = self.matchers[pi]
+                    assert seg_matcher is not None
+                    if seg_matcher.matches(seg_name):
                         next_dp[pi + 1] = True
-            # Propagate zero-length '**' transitions after consuming seg_name.
             for pi in range(p_len):
                 if next_dp[pi] and self.segments[pi] == "**":
                     next_dp[pi + 1] = True
             dp = next_dp
 
-        # Any descendant has at least 1 more segment, so we need at least one reachable
-        # state pi < p_len (either a '**' still active or another pattern segment left).
         return any(dp[pi] for pi in range(p_len))
 
 
@@ -238,11 +308,10 @@ def _load_gitignore(
         )
         bytes_counter[0] += len(raw)
         text, _, _ = decode_strict_text(raw, display)
+        return GitIgnoreSpec.from_lines(text.splitlines())
     except (OSError, ValueError) as exc:
-        state.note_diagnostic(f"{display}: failed to read .gitignore ({exc})")
+        state.note_diagnostic(f"{display}: failed to read/parse .gitignore ({exc})")
         return None
-
-    return GitIgnoreSpec.from_lines(text.splitlines())
 
 
 def _strip_explicit_root_blocks(
@@ -421,6 +490,23 @@ def _iter_tree(
     yield from visit(search_root, (), inherited)
 
 
+def _fit_diagnostics(
+    build_text: Callable[[list[str]], str],
+    diagnostics: list[str],
+    max_output_bytes: int,
+    *,
+    tool_name: str,
+) -> str:
+    """Fit text with as many diagnostic samples as budget allows, never dropping the notice."""
+    for keep in range(len(diagnostics), -1, -1):
+        candidate = build_text(diagnostics[:keep])
+        if len(candidate.encode("utf-8")) <= max_output_bytes:
+            return candidate
+    raise ValueError(
+        f"max_output_bytes={max_output_bytes} is too small to format a valid {tool_name} response."
+    )
+
+
 def list_directory_sync(
     workspace: Path,
     path: str = ".",
@@ -437,16 +523,18 @@ def list_directory_sync(
     deadline = time.monotonic() + timeout_seconds
 
     header = f"Directory: {display_root}\n"
-    footer_reserve = 180
-    body_budget = max(
-        32, max_output_bytes - len(header.encode("utf-8")) - footer_reserve
-    )
+    footer_reserve = 96
+    body_budget = max_output_bytes - len(header.encode("utf-8")) - footer_reserve
+    if body_budget <= 0:
+        # Allow empty directory or small header+footer only if it truly fits later.
+        body_budget = max(0, max_output_bytes - len(header.encode("utf-8")))
 
     lines: list[str] = []
     used_bytes = 0
     checked = 0
     stop_reason: str | None = None
     diagnostics = 0
+    saw_unfitted_entry = False
 
     with os.scandir(target) as scan:
         for entry in scan:
@@ -484,32 +572,47 @@ def list_directory_sync(
 
             row_bytes = len(row.encode("utf-8"))
             if used_bytes + row_bytes > body_budget:
-                if not lines:
-                    piece, _ = truncate_utf8_chars(row, body_budget)
-                    if piece:
-                        lines.append(piece if piece.endswith("\n") else piece + "\n")
+                # Never emit a half-truncated entry path.
+                saw_unfitted_entry = True
                 stop_reason = "output_bytes"
                 break
             lines.append(row)
             used_bytes += row_bytes
 
     if not lines and stop_reason is None and diagnostics == 0:
-        return f"Directory: {display_root} (empty)"
+        return enforce_output_budget(
+            f"Directory: {display_root} (empty)",
+            max_output_bytes,
+            tool_name="list_directory",
+        )
 
-    if stop_reason is not None or diagnostics > 0:
-        parts = [f"Listed {len(lines)} entry(ies) (checked {checked})"]
-        if stop_reason is not None:
-            parts.append(f"truncated: {stop_reason}")
-        if diagnostics > 0:
-            parts.append(f"{diagnostics} entry(ies) could not be stated")
-        footer = "[" + "; ".join(parts) + ".]"
-    else:
-        footer = f"[Listed {len(lines)} entry(ies).]"
+    def _build_list_footer(shown: int, reason: str | None) -> str:
+        if reason is not None or diagnostics > 0:
+            parts = [f"Listed {shown} entry(ies) (checked {checked})"]
+            if reason is not None:
+                parts.append(f"truncated: {reason}")
+            if diagnostics > 0:
+                parts.append(f"{diagnostics} entry(ies) could not be stated")
+            return "[" + "; ".join(parts) + ".]"
+        return f"[Listed {shown} entry(ies).]"
 
-    result = header + "".join(lines) + footer
-    if len(result.encode("utf-8")) > max_output_bytes:
-        result, _ = truncate_utf8_chars(result, max_output_bytes)
-    return result
+    while True:
+        footer = _build_list_footer(len(lines), stop_reason)
+        result = header + "".join(lines) + footer
+        if len(result.encode("utf-8")) <= max_output_bytes:
+            if not lines and saw_unfitted_entry:
+                raise ValueError(
+                    f"max_output_bytes={max_output_bytes} is too small to list any entry in {display_root}."
+                )
+            return result
+        if lines:
+            lines.pop()
+            saw_unfitted_entry = True
+            stop_reason = "output_bytes"
+            continue
+        raise ValueError(
+            f"max_output_bytes={max_output_bytes} is too small to format list_directory output for {display_root}."
+        )
 
 
 def glob_sync(
@@ -533,18 +636,18 @@ def glob_sync(
 
     state = _TraversalState()
     bytes_counter = [0]
-    header = f"Glob {pattern!r} in {display_root}\n"
-    footer_reserve = 260
+    pat_preview = abbreviate_preview(pattern, min(48, max(8, max_output_bytes // 4)))
+    header = f"Glob {pat_preview!r} in {display_root}\n"
+    footer_reserve = 140
     body_budget = max(
-        32, max_output_bytes - len(header.encode("utf-8")) - footer_reserve
+        0, max_output_bytes - len(header.encode("utf-8")) - footer_reserve
     )
 
     matched_lines: list[str] = []
     used_bytes = 0
     local_stop: str | None = None
+    saw_unfitted_match = False
 
-    # Use display_root as base for formatting returned paths when search_root was reached
-    # through an explicit symlink vs direct path; format_display_path ensures reusability.
     walk_iter = _iter_tree(
         workspace,
         search_root,
@@ -568,12 +671,8 @@ def glob_sync(
         line = f"{display}{suffix}\n"
         line_bytes = len(line.encode("utf-8"))
         if used_bytes + line_bytes > body_budget:
-            if not matched_lines:
-                piece, _ = truncate_utf8_chars(line, body_budget)
-                if piece:
-                    matched_lines.append(
-                        piece if piece.endswith("\n") else piece + "\n"
-                    )
+            # Never emit a half-truncated path pretending to be usable.
+            saw_unfitted_match = True
             local_stop = "output_bytes"
             break
         matched_lines.append(line)
@@ -583,49 +682,74 @@ def glob_sync(
     incomplete = stop_reason is not None or state.skipped_count > 0
 
     if not matched_lines:
+        if saw_unfitted_match:
+            raise ValueError(
+                f"max_output_bytes={max_output_bytes} is too small to return a matching path for glob."
+            )
         if incomplete:
             notes = [f"checked {state.entries_checked} entry(ies)"]
             if stop_reason is not None:
                 notes.append(f"stopped due to {stop_reason}")
             if state.skipped_count > 0:
                 notes.append(f"{state.skipped_count} diagnostic warning(s)")
-            diag_text = (
-                "\nDiagnostics: " + "; ".join(state.diagnostics)
-                if state.diagnostics
-                else ""
+
+            def _build_zero_incomplete(diags: list[str]) -> str:
+                diag_text = "\nDiagnostics: " + "; ".join(diags) if diags else ""
+                return (
+                    f"Glob {pat_preview!r} in {display_root}: no matches found before scan stopped "
+                    f"(incomplete scan: {', '.join(notes)}).{diag_text}"
+                )
+
+            return _fit_diagnostics(
+                _build_zero_incomplete,
+                state.diagnostics,
+                max_output_bytes,
+                tool_name="glob",
             )
-            return (
-                f"Glob {pattern!r} in {display_root}: no matches found before scan stopped "
-                f"(incomplete scan: {', '.join(notes)}).{diag_text}"
-            )
-        return (
-            f"Glob {pattern!r} in {display_root}: 0 matches "
-            f"(checked {state.entries_checked} entry(ies))."
+        return enforce_output_budget(
+            f"Glob {pat_preview!r} in {display_root}: 0 matches (checked {state.entries_checked} entry(ies)).",
+            max_output_bytes,
+            tool_name="glob",
         )
 
-    summary_parts = [
-        f"Returned {len(matched_lines)} match(es)",
-        f"checked {state.entries_checked} entry(ies)",
-    ]
-    if stop_reason is not None:
-        summary_parts.append(
-            f"truncated ({stop_reason}; narrow path/pattern or adjust limit)"
-        )
-    if state.skipped_count > 0:
-        summary_parts.append(
-            f"incomplete ({state.skipped_count} skipped/unreadable: {'; '.join(state.diagnostics)})"
-        )
-    footer = "[" + "; ".join(summary_parts) + ".]"
+    def _build_glob_result(
+        lines_slice: list[str], reason: str | None, diags: list[str]
+    ) -> str:
+        summary_parts = [
+            f"Returned {len(lines_slice)} match(es)",
+            f"checked {state.entries_checked} entry(ies)",
+        ]
+        if reason is not None:
+            summary_parts.append(
+                f"truncated ({reason}; narrow path/pattern or adjust limit)"
+            )
+        if state.skipped_count > 0:
+            diag_tail = f": {'; '.join(diags)}" if diags else ""
+            summary_parts.append(
+                f"incomplete ({state.skipped_count} skipped/unreadable{diag_tail})"
+            )
+        footer = "[" + "; ".join(summary_parts) + ".]"
+        return header + "".join(lines_slice) + footer
 
-    result = header + "".join(matched_lines) + footer
-    if len(result.encode("utf-8")) > max_output_bytes:
-        result, _ = truncate_utf8_chars(result, max_output_bytes)
-    return result
+    while True:
+        for keep in range(len(state.diagnostics), -1, -1):
+            candidate = _build_glob_result(
+                matched_lines, stop_reason, state.diagnostics[:keep]
+            )
+            if len(candidate.encode("utf-8")) <= max_output_bytes:
+                return candidate
+        if len(matched_lines) > 1:
+            matched_lines.pop()
+            stop_reason = "output_bytes"
+            continue
+        raise ValueError(
+            f"max_output_bytes={max_output_bytes} is too small to format glob output with full paths and summary."
+        )
 
 
 def _compile_include_filter(
     include: str | None,
-) -> tuple[re.Pattern[str] | None, _GlobMatcher | None]:
+) -> tuple[_SegmentMatcher | None, _GlobMatcher | None]:
     if include is None:
         return None, None
     if not isinstance(include, str) or not include or "\x00" in include:
@@ -637,7 +761,7 @@ def _compile_include_filter(
     if "/" not in include:
         if include == "..":
             raise ValueError("include pattern cannot be '..'.")
-        return _compile_segment_regex(include), None
+        return _SegmentMatcher.compile(include), None
     return None, _GlobMatcher.compile(include)
 
 
@@ -677,7 +801,7 @@ def grep_sync(
     elif ignore_case:
         literal_folded = pattern.casefold()
 
-    include_name_rx, include_path_matcher = _compile_include_filter(include)
+    include_name_matcher, include_path_matcher = _compile_include_filter(include)
 
     entry = resolve_entry_path(workspace, path)
     try:
@@ -700,29 +824,45 @@ def grep_sync(
     files_scanned = 0
     overlong_lines_skipped = 0
 
-    header = f"Grep {pattern!r} in {display_root}\n"
-    footer_reserve = 320
+    pat_preview = abbreviate_preview(pattern, min(48, max(8, max_output_bytes // 4)))
+    header = f"Grep {pat_preview!r} in {display_root}\n"
+    footer_reserve = 180
     body_budget = max(
-        32, max_output_bytes - len(header.encode("utf-8")) - footer_reserve
+        0, max_output_bytes - len(header.encode("utf-8")) - footer_reserve
     )
 
-    output_lines: list[str] = []
+    output_lines: list[tuple[bool, str]] = []  # (is_match_line, formatted_text)
     used_bytes = 0
     match_count = 0
     local_stop: str | None = None
     regex_timeout_detail: str | None = None
+    saw_unfitted_output = False
 
-    def _append_output(text: str) -> bool:
-        nonlocal used_bytes, local_stop
+    def _append_output(text: str, *, is_match: bool) -> bool:
+        nonlocal used_bytes, local_stop, saw_unfitted_output
         size = len(text.encode("utf-8"))
         if used_bytes + size > body_budget:
-            if not output_lines:
-                piece, _ = truncate_utf8_chars(text, body_budget)
-                if piece:
-                    output_lines.append(piece if piece.endswith("\n") else piece + "\n")
+            if not output_lines and body_budget > 0:
+                # Truncate only the matched text portion after ': ' / '- ', never the file:line prefix.
+                sep_idx = text.find(": ") if is_match else text.find("- ")
+                if sep_idx > 0:
+                    prefix = text[: sep_idx + 2]
+                    suffix = " [line truncated]\n"
+                    avail = body_budget - len((prefix + suffix).encode("utf-8"))
+                    if avail > 0:
+                        piece, _ = truncate_utf8_chars(
+                            text[sep_idx + 2 :].rstrip("\n"), avail
+                        )
+                        if piece:
+                            row = f"{prefix}{piece}{suffix}"
+                            output_lines.append((is_match, row))
+                            used_bytes += len(row.encode("utf-8"))
+                            local_stop = "output_bytes"
+                            return False
+            saw_unfitted_output = True
             local_stop = "output_bytes"
             return False
-        output_lines.append(text)
+        output_lines.append((is_match, text))
         used_bytes += size
         return True
 
@@ -816,7 +956,7 @@ def grep_sync(
                                 formatted = _format_grep_line(
                                     file_label, ctx_no, "-", ctx_text, ctx_trunc
                                 )
-                                if not _append_output(formatted):
+                                if not _append_output(formatted, is_match=False):
                                     return
                                 last_emitted_line = ctx_no
                         before_buf.clear()
@@ -824,7 +964,9 @@ def grep_sync(
                         formatted = _format_grep_line(
                             file_label, item.number, ":", item.text, item.truncated
                         )
-                        if not _append_output(formatted):
+                        if not _append_output(formatted, is_match=True):
+                            if output_lines and output_lines[-1][0]:
+                                match_count += 1
                             return
                         last_emitted_line = item.number
                         match_count += 1
@@ -834,7 +976,7 @@ def grep_sync(
                             formatted = _format_grep_line(
                                 file_label, item.number, "-", item.text, item.truncated
                             )
-                            if not _append_output(formatted):
+                            if not _append_output(formatted, is_match=False):
                                 return
                             last_emitted_line = item.number
                             after_remaining -= 1
@@ -867,8 +1009,8 @@ def grep_sync(
         ):
             if item.kind != "file":
                 continue
-            if include_name_rx is not None:
-                if include_name_rx.match(item.rel_parts[-1]) is None:
+            if include_name_matcher is not None:
+                if not include_name_matcher.matches(item.rel_parts[-1]):
                     continue
             elif include_path_matcher is not None and not include_path_matcher.matches(
                 item.rel_parts
@@ -890,43 +1032,72 @@ def grep_sync(
     )
 
     if match_count == 0:
+        if saw_unfitted_output:
+            raise ValueError(
+                f"max_output_bytes={max_output_bytes} is too small to return a grep match."
+            )
         if incomplete:
             reasons: list[str] = []
             if stop_reason is not None:
                 reasons.append(f"stopped due to {stop_reason}")
             if state.skipped_count > 0:
                 reasons.append(f"{state.skipped_count} skipped/unreadable item(s)")
-            diag_text = (
-                "\nDiagnostics: " + "; ".join(state.diagnostics)
-                if state.diagnostics
-                else ""
+
+            def _build_grep_zero_incomplete(diags: list[str]) -> str:
+                diag_text = "\nDiagnostics: " + "; ".join(diags) if diags else ""
+                return (
+                    f"Grep {pat_preview!r} in {display_root}: 0 matches found in scanned portion "
+                    f"(incomplete scan: {', '.join(reasons)}; scanned {files_scanned} file(s), "
+                    f"{bytes_counter[0]} bytes).{diag_text}"
+                )
+
+            return _fit_diagnostics(
+                _build_grep_zero_incomplete,
+                state.diagnostics,
+                max_output_bytes,
+                tool_name="grep",
             )
-            return (
-                f"Grep {pattern!r} in {display_root}: 0 matches found in scanned portion "
-                f"(incomplete scan: {', '.join(reasons)}; scanned {files_scanned} file(s), "
-                f"{bytes_counter[0]} bytes).{diag_text}"
-            )
-        return (
-            f"Grep {pattern!r} in {display_root}: 0 matches "
-            f"(scanned {files_scanned} file(s), {bytes_counter[0]} bytes)."
+        return enforce_output_budget(
+            (
+                f"Grep {pat_preview!r} in {display_root}: 0 matches "
+                f"(scanned {files_scanned} file(s), {bytes_counter[0]} bytes)."
+            ),
+            max_output_bytes,
+            tool_name="grep",
         )
 
-    summary_parts = [
-        f"Matched {match_count} line(s)",
-        f"scanned {files_scanned} file(s), {bytes_counter[0]} bytes",
-    ]
-    if stop_reason is not None:
-        extra = f": {regex_timeout_detail}" if regex_timeout_detail else ""
-        summary_parts.append(
-            f"truncated ({stop_reason}{extra}; narrow path/include or adjust limit)"
-        )
-    if state.skipped_count > 0:
-        summary_parts.append(
-            f"incomplete ({state.skipped_count} skipped: {'; '.join(state.diagnostics)})"
-        )
-    footer = "[" + "; ".join(summary_parts) + ".]"
+    def _build_grep_result(
+        rows: list[tuple[bool, str]], reason: str | None, diags: list[str]
+    ) -> str:
+        shown_matches = sum(1 for is_m, _ in rows if is_m)
+        summary_parts = [
+            f"Matched {shown_matches} line(s)",
+            f"scanned {files_scanned} file(s), {bytes_counter[0]} bytes",
+        ]
+        if reason is not None:
+            extra = f": {regex_timeout_detail}" if regex_timeout_detail else ""
+            summary_parts.append(
+                f"truncated ({reason}{extra}; narrow path/include or adjust limit)"
+            )
+        if state.skipped_count > 0:
+            diag_tail = f": {'; '.join(diags)}" if diags else ""
+            summary_parts.append(
+                f"incomplete ({state.skipped_count} skipped{diag_tail})"
+            )
+        footer = "[" + "; ".join(summary_parts) + ".]"
+        return header + "".join(txt for _, txt in rows) + footer
 
-    result = header + "".join(output_lines) + footer
-    if len(result.encode("utf-8")) > max_output_bytes:
-        result, _ = truncate_utf8_chars(result, max_output_bytes)
-    return result
+    while True:
+        for keep in range(len(state.diagnostics), -1, -1):
+            candidate = _build_grep_result(
+                output_lines, stop_reason, state.diagnostics[:keep]
+            )
+            if len(candidate.encode("utf-8")) <= max_output_bytes:
+                return candidate
+        if len(output_lines) > 1:
+            output_lines.pop()
+            stop_reason = "output_bytes"
+            continue
+        raise ValueError(
+            f"max_output_bytes={max_output_bytes} is too small to format grep output with summary."
+        )

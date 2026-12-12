@@ -4,11 +4,12 @@ import bisect
 import codecs
 import difflib
 import os
+import re
 import stat
 import threading
 import time
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,20 +61,26 @@ def acquire_path_locks(
             lock.release()
 
 
-def is_link_path(path: Path) -> bool:
-    """Return True if ``path`` itself is a symlink or Windows junction."""
-    if path.is_symlink():
-        return True
+def is_junction_path(path: Path) -> bool:
+    """Return True if ``path`` itself is a Windows directory junction."""
     is_junction = getattr(path, "is_junction", None)
     return bool(is_junction is not None and is_junction())
 
 
-def is_link_entry(entry: os.DirEntry[str]) -> bool:
-    """Return True if ``entry`` itself is a symlink or Windows junction."""
-    if entry.is_symlink():
-        return True
+def is_junction_entry(entry: os.DirEntry[str]) -> bool:
+    """Return True if ``entry`` itself is a Windows directory junction."""
     is_junction = getattr(entry, "is_junction", None)
     return bool(is_junction is not None and is_junction())
+
+
+def is_link_path(path: Path) -> bool:
+    """Return True if ``path`` itself is a symlink or Windows junction."""
+    return path.is_symlink() or is_junction_path(path)
+
+
+def is_link_entry(entry: os.DirEntry[str]) -> bool:
+    """Return True if ``entry`` itself is a symlink or Windows junction."""
+    return entry.is_symlink() or is_junction_entry(entry)
 
 
 def resolve_entry_path(workspace: Path, raw_path: str) -> Path:
@@ -441,6 +448,34 @@ def truncate_utf8_chars(text: str, max_bytes: int) -> tuple[str, bool]:
     return "", True
 
 
+def abbreviate_preview(text: str, max_bytes: int) -> str:
+    """Shorten an echoed pattern or label safely to at most ``max_bytes`` UTF-8 bytes."""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        piece, _ = truncate_utf8_chars(text, max_bytes)
+        return piece
+    piece, _ = truncate_utf8_chars(text, max_bytes - 3)
+    return f"{piece}..."
+
+
+def enforce_output_budget(
+    text: str,
+    max_output_bytes: int,
+    *,
+    tool_name: str,
+    fallback: str | None = None,
+) -> str:
+    """Ensure ``text`` fits within ``max_output_bytes`` without silently corrupting output."""
+    if len(text.encode("utf-8")) <= max_output_bytes:
+        return text
+    if fallback is not None and len(fallback.encode("utf-8")) <= max_output_bytes:
+        return fallback
+    raise ValueError(
+        f"max_output_bytes={max_output_bytes} is too small to format a valid {tool_name} response."
+    )
+
+
 def atomic_write_bytes(
     target: Path,
     data: bytes,
@@ -498,6 +533,40 @@ def atomic_write_bytes(
         raise
 
 
+_EOL_RE = re.compile(r"\r\n|\r|\n")
+_NO_NEWLINE_MARKER = "\\ No newline at end of file\n"
+
+
+def split_eol_lines(text: str) -> list[str]:
+    """Split ``text`` into logical lines on CRLF, CR, or LF only, preserving endings."""
+    if not text:
+        return []
+    lines: list[str] = []
+    pos = 0
+    for match in _EOL_RE.finditer(text):
+        end = match.end()
+        lines.append(text[pos:end])
+        pos = end
+    if pos < len(text):
+        lines.append(text[pos:])
+    return lines
+
+
+def _format_diff_line(prefix: str, line: str) -> Iterator[str]:
+    """Emit standard unified diff text line(s), including no-trailing-newline marker."""
+    if line.endswith("\n"):
+        yield f"{prefix}{line}"
+    elif line.endswith("\r"):
+        yield f"{prefix}{line[:-1]}\n"
+    else:
+        yield f"{prefix}{line}\n"
+        yield _NO_NEWLINE_MARKER
+
+
+def _has_bare_cr(lines: Sequence[str]) -> bool:
+    return any(line.endswith("\r") for line in lines)
+
+
 @dataclass
 class DiffResult:
     """Bounded unified diff output with line counts."""
@@ -508,25 +577,23 @@ class DiffResult:
     deletions: int | None
 
 
-def _ensure_nl(line: str) -> str:
-    return line if line.endswith("\n") else f"{line}\n"
-
-
-def _emit_bounded_lines(lines: Iterable[str], max_bytes: int) -> tuple[str, bool]:
-    """Collect diff lines up to ``max_bytes`` UTF-8 bytes without unbounded buffering."""
+def _emit_bounded_lines(
+    lines: Iterable[str],
+    max_bytes: int,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, bool]:
+    """Collect diff lines lazily up to ``max_bytes`` UTF-8 bytes without full pre-materialization."""
     if max_bytes <= 0:
         return "", True
     out: list[str] = []
     used = 0
     truncated = False
-    for line in lines:
+    for idx, line in enumerate(lines):
+        if idx & 511 == 0:
+            check_cancelled(cancel_event)
         encoded_len = len(line.encode("utf-8"))
         if used + encoded_len > max_bytes:
-            remaining = max_bytes - used
-            if remaining > 0 and not out:
-                piece, _ = truncate_utf8_chars(line, remaining)
-                if piece:
-                    out.append(piece)
             truncated = True
             break
         out.append(line)
@@ -541,43 +608,64 @@ def build_text_diff(
     *,
     max_bytes: int,
     context_lines: int = 3,
+    cancel_event: threading.Event | None = None,
 ) -> DiffResult:
-    """Build a bounded unified diff between ``old_text`` and ``new_text``."""
+    """Build a bounded standard unified diff between ``old_text`` and ``new_text``."""
+    check_cancelled(cancel_event)
     if old_text == new_text:
         return DiffResult(diff=None, truncated=False, additions=0, deletions=0)
+    if max_bytes <= 0:
+        return DiffResult(diff=None, truncated=True, additions=None, deletions=None)
 
-    old_lines = old_text.splitlines(keepends=True) if old_text else []
-    new_lines = new_text.splitlines(keepends=True) if new_text else []
+    old_lines = split_eol_lines(old_text)
+    new_lines = split_eol_lines(new_text)
+    bare_cr = _has_bare_cr(old_lines) or _has_bare_cr(new_lines)
 
-    header = [f"--- {path_label}\n", f"+++ {path_label}\n"]
+    header = (f"--- {path_label}\n", f"+++ {path_label}\n")
+    header_bytes = sum(len(h.encode("utf-8")) for h in header)
+    if header_bytes >= max_bytes:
+        return DiffResult(
+            diff=None,
+            truncated=True,
+            additions=len(new_lines) if not old_lines else None,
+            deletions=len(old_lines) if not new_lines else None,
+        )
 
-    # Fast O(N) path for pure create or pure delete.
+    # Fast O(N) streaming path for pure create or pure delete (never materializes full list).
     if not old_lines:
         additions = len(new_lines)
-        hunk_lines = [
-            *header,
-            f"@@ -0,0 +1,{additions} @@\n",
-            *(f"+{_ensure_nl(line)}" for line in new_lines),
-        ]
-        rendered, truncated = _emit_bounded_lines(hunk_lines, max_bytes)
+
+        def _create_gen() -> Iterator[str]:
+            yield from header
+            yield f"@@ -0,0 +1,{additions} @@\n"
+            for line in new_lines:
+                yield from _format_diff_line("+", line)
+
+        rendered, truncated = _emit_bounded_lines(
+            _create_gen(), max_bytes, cancel_event=cancel_event
+        )
         return DiffResult(
-            diff=rendered or None,
-            truncated=truncated,
+            diff=rendered if len(rendered.encode("utf-8")) > header_bytes else None,
+            truncated=truncated or bare_cr,
             additions=additions,
             deletions=0,
         )
 
     if not new_lines:
         deletions = len(old_lines)
-        hunk_lines = [
-            *header,
-            f"@@ -1,{deletions} +0,0 @@\n",
-            *(f"-{_ensure_nl(line)}" for line in old_lines),
-        ]
-        rendered, truncated = _emit_bounded_lines(hunk_lines, max_bytes)
+
+        def _delete_gen() -> Iterator[str]:
+            yield from header
+            yield f"@@ -1,{deletions} +0,0 @@\n"
+            for line in old_lines:
+                yield from _format_diff_line("-", line)
+
+        rendered, truncated = _emit_bounded_lines(
+            _delete_gen(), max_bytes, cancel_event=cancel_event
+        )
         return DiffResult(
-            diff=rendered or None,
-            truncated=truncated,
+            diff=rendered if len(rendered.encode("utf-8")) > header_bytes else None,
+            truncated=truncated or bare_cr,
             additions=0,
             deletions=deletions,
         )
@@ -586,6 +674,8 @@ def build_text_diff(
     prefix = 0
     min_len = min(len(old_lines), len(new_lines))
     while prefix < min_len and old_lines[prefix] == new_lines[prefix]:
+        if prefix & 4095 == 0:
+            check_cancelled(cancel_event)
         prefix += 1
 
     suffix = 0
@@ -594,6 +684,8 @@ def build_text_diff(
         and old_lines[len(old_lines) - 1 - suffix]
         == new_lines[len(new_lines) - 1 - suffix]
     ):
+        if suffix & 4095 == 0:
+            check_cancelled(cancel_event)
         suffix += 1
 
     old_mid_end = len(old_lines) - suffix
@@ -601,73 +693,80 @@ def build_text_diff(
     old_mid_count = old_mid_end - prefix
     new_mid_count = new_mid_end - prefix
 
+    ctx_start = max(0, prefix - context_lines)
+    old_ctx_end = min(len(old_lines), old_mid_end + context_lines)
+    new_ctx_end = min(len(new_lines), new_mid_end + context_lines)
+
     # Use difflib on moderate change windows; fall back to direct O(N) hunk for huge rewrites.
     if old_mid_count + new_mid_count <= 2000:
-        ctx_start = max(0, prefix - context_lines)
-        old_ctx_end = min(len(old_lines), old_mid_end + context_lines)
-        new_ctx_end = min(len(new_lines), new_mid_end + context_lines)
         old_slice = old_lines[ctx_start:old_ctx_end]
         new_slice = new_lines[ctx_start:new_ctx_end]
-
         matcher = difflib.SequenceMatcher(None, old_slice, new_slice, autojunk=False)
+        op_groups = list(matcher.get_grouped_opcodes(context_lines))
         additions = 0
         deletions = 0
-        diff_chunks: list[str] = list(header)
-        for group in matcher.get_grouped_opcodes(context_lines):
-            first, last = group[0], group[-1]
-            a_start = ctx_start + first[1] + 1
-            a_len = last[2] - first[1]
-            b_start = ctx_start + first[3] + 1
-            b_len = last[4] - first[3]
-            if a_len == 0:
-                a_start -= 1
-            if b_len == 0:
-                b_start -= 1
-            diff_chunks.append(f"@@ -{a_start},{a_len} +{b_start},{b_len} @@\n")
+        for group in op_groups:
             for tag, i1, i2, j1, j2 in group:
-                if tag == "equal":
-                    for line in old_slice[i1:i2]:
-                        diff_chunks.append(f" {_ensure_nl(line)}")
                 if tag in ("replace", "delete"):
                     deletions += i2 - i1
-                    for line in old_slice[i1:i2]:
-                        diff_chunks.append(f"-{_ensure_nl(line)}")
                 if tag in ("replace", "insert"):
                     additions += j2 - j1
-                    for line in new_slice[j1:j2]:
-                        diff_chunks.append(f"+{_ensure_nl(line)}")
 
-        rendered, truncated = _emit_bounded_lines(diff_chunks, max_bytes)
+        def _mod_gen() -> Iterator[str]:
+            yield from header
+            for group in op_groups:
+                first, last = group[0], group[-1]
+                a_start = ctx_start + first[1] + 1
+                a_len = last[2] - first[1]
+                b_start = ctx_start + first[3] + 1
+                b_len = last[4] - first[3]
+                if a_len == 0:
+                    a_start -= 1
+                if b_len == 0:
+                    b_start -= 1
+                yield f"@@ -{a_start},{a_len} +{b_start},{b_len} @@\n"
+                for tag, i1, i2, j1, j2 in group:
+                    if tag == "equal":
+                        for line in old_slice[i1:i2]:
+                            yield from _format_diff_line(" ", line)
+                    if tag in ("replace", "delete"):
+                        for line in old_slice[i1:i2]:
+                            yield from _format_diff_line("-", line)
+                    if tag in ("replace", "insert"):
+                        for line in new_slice[j1:j2]:
+                            yield from _format_diff_line("+", line)
+
+        rendered, truncated = _emit_bounded_lines(
+            _mod_gen(), max_bytes, cancel_event=cancel_event
+        )
         return DiffResult(
-            diff=rendered or None,
-            truncated=truncated,
+            diff=rendered if len(rendered.encode("utf-8")) > header_bytes else None,
+            truncated=truncated or bare_cr,
             additions=additions,
             deletions=deletions,
         )
 
-    # Large rewrite: linear-time bounded hunk with surrounding context.
-    ctx_start = max(0, prefix - context_lines)
-    old_ctx_end = min(len(old_lines), old_mid_end + context_lines)
-    new_ctx_end = min(len(new_lines), new_mid_end + context_lines)
     a_len = old_ctx_end - ctx_start
     b_len = new_ctx_end - ctx_start
 
-    def _gen() -> Iterator[str]:
+    def _large_gen() -> Iterator[str]:
         yield from header
         yield f"@@ -{ctx_start + 1},{a_len} +{ctx_start + 1},{b_len} @@\n"
         for line in old_lines[ctx_start:prefix]:
-            yield f" {_ensure_nl(line)}"
+            yield from _format_diff_line(" ", line)
         for line in old_lines[prefix:old_mid_end]:
-            yield f"-{_ensure_nl(line)}"
+            yield from _format_diff_line("-", line)
         for line in new_lines[prefix:new_mid_end]:
-            yield f"+{_ensure_nl(line)}"
+            yield from _format_diff_line("+", line)
         for line in old_lines[old_mid_end:old_ctx_end]:
-            yield f" {_ensure_nl(line)}"
+            yield from _format_diff_line(" ", line)
 
-    rendered, truncated = _emit_bounded_lines(_gen(), max_bytes)
+    rendered, truncated = _emit_bounded_lines(
+        _large_gen(), max_bytes, cancel_event=cancel_event
+    )
     return DiffResult(
-        diff=rendered or None,
-        truncated=truncated,
+        diff=rendered if len(rendered.encode("utf-8")) > header_bytes else None,
+        truncated=truncated or bare_cr,
         additions=new_mid_count,
         deletions=old_mid_count,
     )
@@ -684,23 +783,35 @@ class AppliedSpan:
 
 def build_edit_diff(
     orig_text: str,
-    spans: list[AppliedSpan],
+    spans: Sequence[AppliedSpan],
     path_label: str,
     *,
     max_bytes: int,
     context_lines: int = 3,
+    cancel_event: threading.Event | None = None,
 ) -> DiffResult:
-    """Build a bounded unified diff directly from known edited character spans in O(N)."""
+    """Build a bounded standard unified diff directly from sorted edit spans in O(N)."""
+    check_cancelled(cancel_event)
     if not spans:
         return DiffResult(diff=None, truncated=False, additions=0, deletions=0)
+    if max_bytes <= 0:
+        return DiffResult(diff=None, truncated=True, additions=None, deletions=None)
 
-    # Compute 0-based line start offsets for orig_text.
-    orig_lines = orig_text.splitlines(keepends=True)
+    header = [f"--- {path_label}\n", f"+++ {path_label}\n"]
+    header_bytes = sum(len(h.encode("utf-8")) for h in header)
+    if header_bytes >= max_bytes:
+        return DiffResult(diff=None, truncated=True, additions=None, deletions=None)
+
+    # Compute 0-based line start offsets using strict EOL splitting (CRLF/CR/LF only).
+    orig_lines = split_eol_lines(orig_text)
     if not orig_lines:
         orig_lines = [""]
+    bare_cr = _has_bare_cr(orig_lines)
     line_starts: list[int] = []
     pos = 0
-    for line in orig_lines:
+    for idx, line in enumerate(orig_lines):
+        if idx & 4095 == 0:
+            check_cancelled(cancel_event)
         line_starts.append(pos)
         pos += len(line)
     total_orig_lines = len(orig_lines)
@@ -709,44 +820,65 @@ def build_edit_diff(
         idx = bisect.bisect_right(line_starts, char_idx) - 1
         return max(0, min(idx, total_orig_lines - 1))
 
-    # Map each span to affected [start_line, end_line_exclusive] in orig_lines.
-    span_ranges: list[tuple[int, int, AppliedSpan]] = []
-    for sp in spans:
+    # Group spans whose context windows overlap in O(K) with in-place list append (no copying!).
+    groups: list[
+        list[object]
+    ] = []  # [win_start: int, win_end: int, spans: list[AppliedSpan]]
+    for idx, sp in enumerate(spans):
+        if idx & 1023 == 0:
+            check_cancelled(cancel_event)
         s_line = _char_to_line(sp.start)
         e_char = sp.end - 1 if sp.end > sp.start else sp.start
         e_line = _char_to_line(e_char) + 1
-        span_ranges.append((s_line, e_line, sp))
-
-    # Merge spans whose context windows overlap.
-    groups: list[tuple[int, int, list[AppliedSpan]]] = []
-    for s_line, e_line, sp in span_ranges:
         win_start = max(0, s_line - context_lines)
         win_end = min(total_orig_lines, e_line + context_lines)
-        if groups and win_start <= groups[-1][1]:
-            prev_start, prev_end, prev_spans = groups[-1]
-            groups[-1] = (prev_start, max(prev_end, win_end), [*prev_spans, sp])
+        if groups and win_start <= int(groups[-1][1]):  # type: ignore[arg-type]
+            if win_end > int(groups[-1][1]):  # type: ignore[arg-type]
+                groups[-1][1] = win_end
+            grp_list = groups[-1][2]
+            assert isinstance(grp_list, list)
+            grp_list.append(sp)
         else:
-            groups.append((win_start, win_end, [sp]))
+            groups.append([win_start, win_end, [sp]])
 
     additions = 0
     deletions = 0
-    out_parts: list[str] = [f"--- {path_label}\n", f"+++ {path_label}\n"]
-    used_bytes = sum(len(p.encode("utf-8")) for p in out_parts)
+    out_parts: list[str] = list(header)
+    used_bytes = header_bytes
     truncated = False
+    stopped_early = False
     line_delta = 0
 
-    def _append(line: str) -> None:
+    def _emit_str(text_line: str) -> bool:
         nonlocal used_bytes, truncated
         if truncated:
-            return
-        size = len(line.encode("utf-8"))
+            return False
+        size = len(text_line.encode("utf-8"))
         if used_bytes + size > max_bytes:
             truncated = True
-            return
-        out_parts.append(line)
+            return False
+        out_parts.append(text_line)
         used_bytes += size
+        return True
 
-    for win_start, win_end, grp_spans in groups:
+    def _emit_diff_line(prefix: str, line: str) -> bool:
+        for formatted in _format_diff_line(prefix, line):
+            if not _emit_str(formatted):
+                return False
+        return True
+
+    for grp in groups:
+        check_cancelled(cancel_event)
+        if truncated:
+            stopped_early = True
+            break
+
+        win_start = grp[0]
+        win_end = grp[1]
+        grp_spans = grp[2]
+        assert isinstance(win_start, int) and isinstance(win_end, int)
+        assert isinstance(grp_spans, list)
+
         chunk_char_start = line_starts[win_start]
         chunk_char_end = (
             line_starts[win_end] if win_end < total_orig_lines else len(orig_text)
@@ -754,15 +886,19 @@ def build_edit_diff(
         old_chunk = orig_text[chunk_char_start:chunk_char_end]
         pieces: list[str] = []
         cursor = chunk_char_start
-        for sp in grp_spans:
+        for sp_idx, sp in enumerate(grp_spans):
+            if sp_idx & 1023 == 0:
+                check_cancelled(cancel_event)
             pieces.append(orig_text[cursor : sp.start])
             pieces.append(sp.replacement)
             cursor = sp.end
         pieces.append(orig_text[cursor:chunk_char_end])
         new_chunk = "".join(pieces)
 
-        old_slice = old_chunk.splitlines(keepends=True)
-        new_slice = new_chunk.splitlines(keepends=True)
+        old_slice = split_eol_lines(old_chunk)
+        new_slice = split_eol_lines(new_chunk)
+        if not bare_cr and _has_bare_cr(new_slice):
+            bare_cr = True
 
         if len(old_slice) + len(new_slice) <= 400:
             matcher = difflib.SequenceMatcher(
@@ -778,24 +914,42 @@ def build_edit_diff(
                     a_start -= 1
                 if b_len == 0:
                     b_start -= 1
-                _append(f"@@ -{a_start},{a_len} +{b_start},{b_len} @@\n")
+                if not _emit_str(f"@@ -{a_start},{a_len} +{b_start},{b_len} @@\n"):
+                    stopped_early = True
+                    break
                 for tag, i1, i2, j1, j2 in op_group:
                     if tag == "equal":
                         for line in old_slice[i1:i2]:
-                            _append(f" {_ensure_nl(line)}")
+                            if not _emit_diff_line(" ", line):
+                                stopped_early = True
+                                break
+                    if stopped_early:
+                        break
                     if tag in ("replace", "delete"):
                         deletions += i2 - i1
                         for line in old_slice[i1:i2]:
-                            _append(f"-{_ensure_nl(line)}")
+                            if not _emit_diff_line("-", line):
+                                stopped_early = True
+                                break
+                    if stopped_early:
+                        break
                     if tag in ("replace", "insert"):
                         additions += j2 - j1
                         for line in new_slice[j1:j2]:
-                            _append(f"+{_ensure_nl(line)}")
+                            if not _emit_diff_line("+", line):
+                                stopped_early = True
+                                break
+                    if stopped_early:
+                        break
+                if stopped_early:
+                    break
         else:
-            # Trim shared prefix/suffix in O(N) for huge hunks.
+            # Trim shared prefix/suffix in O(N) for dense/huge hunks; stop emitting at budget.
             pref = 0
             mlen = min(len(old_slice), len(new_slice))
             while pref < mlen and old_slice[pref] == new_slice[pref]:
+                if pref & 4095 == 0:
+                    check_cancelled(cancel_event)
                 pref += 1
             suff = 0
             while (
@@ -803,6 +957,8 @@ def build_edit_diff(
                 and old_slice[len(old_slice) - 1 - suff]
                 == new_slice[len(new_slice) - 1 - suff]
             ):
+                if suff & 4095 == 0:
+                    check_cancelled(cancel_event)
                 suff += 1
             o_end = len(old_slice) - suff
             n_end = len(new_slice) - suff
@@ -810,22 +966,41 @@ def build_edit_diff(
             additions += n_end - pref
             a_start = win_start + 1
             b_start = win_start + line_delta + 1
-            _append(f"@@ -{a_start},{len(old_slice)} +{b_start},{len(new_slice)} @@\n")
-            for line in old_slice[:pref]:
-                _append(f" {_ensure_nl(line)}")
-            for line in old_slice[pref:o_end]:
-                _append(f"-{_ensure_nl(line)}")
-            for line in new_slice[pref:n_end]:
-                _append(f"+{_ensure_nl(line)}")
-            for line in old_slice[o_end:]:
-                _append(f" {_ensure_nl(line)}")
+            if _emit_str(
+                f"@@ -{a_start},{len(old_slice)} +{b_start},{len(new_slice)} @@\n"
+            ):
+                for idx, line in enumerate(old_slice[:pref]):
+                    if idx & 511 == 0:
+                        check_cancelled(cancel_event)
+                    if not _emit_diff_line(" ", line):
+                        break
+                if not truncated:
+                    for idx, line in enumerate(old_slice[pref:o_end]):
+                        if idx & 511 == 0:
+                            check_cancelled(cancel_event)
+                        if not _emit_diff_line("-", line):
+                            break
+                if not truncated:
+                    for idx, line in enumerate(new_slice[pref:n_end]):
+                        if idx & 511 == 0:
+                            check_cancelled(cancel_event)
+                        if not _emit_diff_line("+", line):
+                            break
+                if not truncated:
+                    for idx, line in enumerate(old_slice[o_end:]):
+                        if idx & 511 == 0:
+                            check_cancelled(cancel_event)
+                        if not _emit_diff_line(" ", line):
+                            break
+            else:
+                stopped_early = True
 
         line_delta += len(new_slice) - len(old_slice)
 
     rendered = "".join(out_parts) if len(out_parts) > 2 else None
     return DiffResult(
         diff=rendered,
-        truncated=truncated,
-        additions=additions,
-        deletions=deletions,
+        truncated=truncated or bare_cr,
+        additions=None if stopped_early else additions,
+        deletions=None if stopped_early else deletions,
     )
