@@ -35,3 +35,13 @@ Core 负责其私有运行结构转换、Checkpoint 提取/重建及原生 Event
 依赖：[Core External Interface Simplification](https://github.com/lilislight/autoagent-next/blob/728febe55853bc23595ccb653a2343b85bac6093/packages/autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)；按 HD-003 仅在 Core 验收合入 main 后同步代码与 Core 文档。本次不实现 Host 功能。
 
 同步记录（2026-12-13）：main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host，merge `9e3369599d3e9180048e8e0b31f2ce52553cef8f`。本次仅同步已验收 Core 与更新文档状态，不新增 Host 功能决策或授权实现。
+
+## HD-005 — 功能设计先行，基础设施先实现
+
+**状态：负责人已确认（2026-12-13）。**
+
+将原先先详细设计 Storage 的路线调整为：Phase 1 先完成 Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Residency、Lifecycle 与统一数据模型的功能设计；Phase 2 再设计并实现 Codec、Storage Contract、MemoryStorage、DatabaseStorage；Phase 3 实现 Events；Phase 4 实现 Host 管理；Phase 5 集成与性能验收。具体阶段见 [ROADMAP](ROADMAP.md)。
+
+原因：Codec 的类型/结构/引用需求，Storage 的表、索引、读写及事务契约均依赖真实功能数据和访问模式。先独立设计 Storage 容易引入猜测性抽象，或为持久化方便反向限制功能。自顶向下设计、自底向上实现可以保留合理的工程依赖顺序。
+
+影响：替代原 Storage-first 详细设计路线，但不改变 HD-001 至 HD-004 已确认的功能边界、独立 Storage 能力或 Core 原生数据契约。内容去重/Artifact 在统一数据模型阶段评估，不预先承诺具体方案。Phase 1 仅设计，不编写生产代码；每项重要设计确认后及时写入 DESIGN 与必要的 DECISIONS，进入实现前形成 requirements，不等待长会话结束。
