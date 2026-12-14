@@ -45,8 +45,8 @@ jobs:
           uv --version
           uv run python -c "import platform, sys; print(platform.platform()); print(sys.version)"
 
-      - name: Run Core and Agent package tests
-        run: uv run pytest -rs packages/autoagent-core/tests packages/autoagent-agent/tests
+      - name: Run Agent package tests
+        run: uv run pytest -rs packages/autoagent-agent/tests
 
       - name: Run standalone Agent examples
         run: |
@@ -55,6 +55,9 @@ jobs:
           uv run python packages/autoagent-agent/examples/tools.py
           uv run python packages/autoagent-agent/examples/file_tools.py
           uv run python packages/autoagent-agent/examples/commands.py
+
+      - name: Run Core package tests
+        run: uv run pytest -rs packages/autoagent-core/tests
 
       - name: Run Linux isolated package test, workspace test, lint, format, and build
         if: matrix.os == 'ubuntu-latest'

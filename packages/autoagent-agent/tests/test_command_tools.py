@@ -943,49 +943,61 @@ async def test_symlink_parent_traversal_in_explicit_path_and_path_env(
         pytest.skip(f"Symbolic links unavailable: {exc}")
 
     if _IS_WINDOWS:
-        (workspace / "run.cmd").write_text("@echo WRONG\r\n", encoding="utf-8")
-        (outside / "run.cmd").write_text("@echo EXPECTED\r\n", encoding="utf-8")
-        explicit_cmd = [".\\link\\..\\run"]
-        path_entry = "link\\.."
-    else:
-        for directory, label in ((workspace, "WRONG"), (outside, "EXPECTED")):
-            script = directory / "run"
-            script.write_text(
-                f"#!{sys.executable}\nprint({label!r})\n", encoding="utf-8"
+        # Win32 GetFullPathNameW collapses '..' lexically before symlink resolution,
+        # unlike POSIX. Verify directory-symlink traversal and non-collapsed explicit/PATH lookup.
+        (workspace / "run.cmd").write_text("@echo FROM_WORKSPACE\r\n", encoding="utf-8")
+        (sub / "target.cmd").write_text("@echo FROM_TARGET\r\n", encoding="utf-8")
+        async with CommandTools(workspace) as api:
+            via_link = payload(
+                await invoke(api.execute_command, command=[".\\link\\target"])
             )
-            script.chmod(script.stat().st_mode | stat.S_IXUSR)
-        explicit_cmd = ["./link/../run"]
-        path_entry = "link/.."
+            assert via_link["state"] == "exited" and via_link["exit_code"] == 0
+            assert via_link["output"].strip() == "FROM_TARGET"
+            win_dotdot = payload(
+                await invoke(api.execute_command, command=[".\\link\\..\\run"])
+            )
+            assert win_dotdot["state"] == "exited" and win_dotdot["exit_code"] == 0
+            assert win_dotdot["output"].strip() == "FROM_WORKSPACE"
+        env_path = f"link{os.pathsep}{os.environ.get('PATH', '')}"
+        async with CommandTools(workspace, env={"PATH": env_path}) as api:
+            via_path = payload(await invoke(api.execute_command, command=["target"]))
+            assert via_path["state"] == "exited" and via_path["exit_code"] == 0
+            assert via_path["output"].strip() == "FROM_TARGET"
+        return
+
+    for directory, label in ((workspace, "WRONG"), (outside, "EXPECTED")):
+        script = directory / "run"
+        script.write_text(f"#!{sys.executable}\nprint({label!r})\n", encoding="utf-8")
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
 
     async with CommandTools(workspace) as api:
-        direct = payload(await invoke(api.execute_command, command=explicit_cmd))
+        direct = payload(await invoke(api.execute_command, command=["./link/../run"]))
         assert direct["state"] == "exited" and direct["exit_code"] == 0
         assert direct["output"].strip() == "EXPECTED"
 
     # Relative PATH entry containing symlink + '..' must also follow OS resolution.
-    env_path = f"{path_entry}{os.pathsep}{os.environ.get('PATH', '')}"
+    env_path = f"link/..{os.pathsep}{os.environ.get('PATH', '')}"
     async with CommandTools(workspace, env={"PATH": env_path}) as api:
         via_path = payload(await invoke(api.execute_command, command=["run"]))
         assert via_path["state"] == "exited" and via_path["exit_code"] == 0
         assert via_path["output"].strip() == "EXPECTED"
 
     # Preserving the final symlink path keeps venv-style interpreter identity intact.
-    if _IS_POSIX:
-        alias = workspace / "py_alias"
-        alias.symlink_to(Path(sys.executable))
-        async with CommandTools(workspace) as api:
-            argv0 = payload(
-                await invoke(
-                    api.execute_command,
-                    command=[
-                        str(alias),
-                        "-c",
-                        "import sys; print(sys.executable)",
-                    ],
-                )
+    alias = workspace / "py_alias"
+    alias.symlink_to(Path(sys.executable))
+    async with CommandTools(workspace) as api:
+        argv0 = payload(
+            await invoke(
+                api.execute_command,
+                command=[
+                    str(alias),
+                    "-c",
+                    "import sys; print(sys.executable)",
+                ],
             )
-            assert argv0["state"] == "exited" and argv0["exit_code"] == 0
-            assert Path(argv0["output"].strip()).name == "py_alias"
+        )
+        assert argv0["state"] == "exited" and argv0["exit_code"] == 0
+        assert Path(argv0["output"].strip()).name == "py_alias"
 
 
 def test_windows_program_lookup_helpers(tmp_path: Path) -> None:
