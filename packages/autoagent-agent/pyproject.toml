@@ -15,5 +15,12 @@ dependencies = [
     "regex>=2024.11.6",
 ]
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.3,<3",
+    "jsonschema>=4.23,<5",
+    "referencing>=0.31,<1",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/autoagent"]
