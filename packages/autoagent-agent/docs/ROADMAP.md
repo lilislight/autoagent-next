@@ -18,7 +18,7 @@
 | 2 | Providers | 否 | 2.1–2.3 已验收（2026-12-10） |
 | 3 | Tools & Policy | 否 | 3.1–3.3 已验收（3.3：2026-12-14） |
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 已独立验收（2026-12-14）；Rules 与独立 Environment 暂缓 |
-| 5 | MCP Integration | 否（基础接入） | 设计已确认，待实现（2026-12-14） |
+| 5 | MCP Integration | 否（基础接入） | 已独立验收（2026-12-14） |
 | 6 | Skills | 视实际能力组合而定 | 待设计 |
 | 7 | Context Engineering | 视实际接口而定 | 待设计 |
 | 8 | Agent Orchestration | 视 Core 进度及前序模块而定 | 暂缓，待设计 |
@@ -64,7 +64,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 - **目标**：借用官方 MCP Python SDK 2.x Client，只实现 MCPTool 与 load_mcp_tools，将远端定义、参数及结果适配既有 Tool Protocol/ToolSet/Models。官方 Client 负责传输、协议与回调；连接、认证交互、重连、刷新及持久化由外部所有者控制。
 - **约束**：可选 mcp extra、懒加载；不自建 Client/Registry/Backend，不新增业务重试或 Core Operator 包装。Resources/Prompts 等直接使用官方 API。复用 V2 适配/分页代码，按 AD-013/015 独立测试及三平台 CI。
-- **状态**：负责人确认设计（2026-12-14），待实现与验收。参见 [正式需求](requirements/PHASE5.md)、DESIGN §9、AD-016。
+- **状态**：负责人确认独立验收（2026-12-14），最终代码基线 `81bea5c`，三平台 MCP 各 7 passed；Windows Core 既有问题按 AD-015 独立处理。参见 [正式需求](requirements/PHASE5.md)、[实现报告](reports/REPORT-PHASE5-MCP.md)、[复审](reviews/PHASE5-REVIEW.md)、[最终验收](reviews/PHASE5-ACCEPTANCE.md)、DESIGN §9、AD-016。
 
 ### Phase 6 — Skills（待设计）
 
@@ -86,4 +86,4 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 1. Phase 1–2 已验收，保持精简 Models 与组合式 Provider；其他协议/模型差异按需适配。
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
 3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围收口，按需增补其他工具，进入 Phase 5 MCP Integration。Windows Core 缺陷由 core-dev 独立处理，后续同步 main 复验 SDK。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
-4. Phase 5 设计已确认，按 PHASE5.md 实现并验收官方 MCP Client 薄适配层；随后推进 Skills、Context Engineering、Agent Orchestration，当前不进入编排实现。
+4. Phase 5 已独立验收（代码基线 81bea5c）；进入 Phase 6 Skills 设计，随后推进 Context Engineering、Agent Orchestration，当前不进入编排实现。
