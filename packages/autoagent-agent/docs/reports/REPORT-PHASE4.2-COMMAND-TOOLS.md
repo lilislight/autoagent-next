@@ -1,5 +1,70 @@
 # Agent Phase 4.2 CommandTools 实现报告
 
+## 审查修复与三平台 CI 验证（基于 `d000911`）
+
+对照 [PHASE4.2-REVIEW.md](../reviews/PHASE4.2-REVIEW.md) 完成 F1–F3 最小范围修复、针对性回归测试，并建立长期三平台 GitHub Actions CI 工作流（`.github/workflows/sdk-cross-platform.yml`），在 Linux、macOS、Windows 上实机触发验证。不新增依赖、不引入新抽象、不修改只读文档或 Core 源码。
+
+### 1. F1–F3 修复内容与回归
+
+| 问题 | 修复内容 | 针对性回归 |
+| --- | --- | --- |
+| F1 · 符号链接与 `..` 词法折叠 | 移除 `commands.py` 中 `_search_path_dirs` 与 `_resolve_program` 对显式路径、`PATH` 相对目录及 `shutil.which` 返回值的 `os.path.normpath` 调用，构造基于有效 `cwd` 的绝对候选并交由 OS 解析符号链接与 `..`，同时不 `resolve()` 最终程序符号链接以保留 `.venv/bin/python` 语义。 | `test_symlink_parent_traversal_in_explicit_path_and_path_env`：POSIX（Linux/macOS）验证 `./link/../run` 与 `PATH="link/.."` 执行真实目标 `outside/run` 及 `py_alias` 符号链接身份保留；Windows 验证目录符号链接 `.\link\target`、`PATH="link"` 及 Win32 原生 `GetFullPathNameW` 行为。 |
+| F2 · Windows 有效 `cwd`/`PATH`/`PATHEXT` 查找 | 在 `commands.py` 新增 `_windows_pathext`、`_windows_candidate_names`、`_search_path_dirs`、`_resolve_windows_program`（POSIX 路径继续使用标准库 `shutil.which`）。Windows 仅使用本次有效 `cwd`、`env` 中覆盖的 `PATH`/`PATHEXT`（大小写不敏感，遵循 `NoDefaultCurrentDirectoryInExePath`）返回绝对路径，不再回退读取父进程 `os.getenv("PATHEXT")` 或父进程 `os.curdir`。 | `test_windows_program_lookup_helpers`（全平台候选/路径解析单测）+ `test_windows_effective_cwd_pathext_env_powershell_and_taskkill`（Windows 实机验证宿主与子进程不同 `cwd`、空格/Unicode 路径、`PATHEXT` 顺序与收窄覆盖、大小写不敏感 `env`、可用 PowerShell 7/5.1 UTF-8 输出及 `taskkill` 树清理）。 |
+| F3 · 初始 `stdin` 引用释放 | 移除 `_process.py:LocalProcess` 上的 `self._stdin_data` 实例属性，将初始 `bytes` 改为局部参数传给 `_initial_input(data)`，写入或异常/取消后在 `finally` 清空 `self._feed = None`。 | `test_initial_stdin_is_released_after_delivery`：向已完成与 `keep_stdin_open=True` 运行中进程分别发送 4 MiB 初始 stdin，验证 `not hasattr(handle, "_stdin_data")`、`handle._feed is None`、`gc.get_referents` 无残留大块对象且 `tracemalloc` 当前内存远低于输入大小，同时后续 `write`/`close_stdin` 顺序正常。 |
+
+修复后源码规模：`commands.py` 856 行、`_process.py` 485 行、`builtins/__init__.py` 12 行（CommandTools 源码合计 1,348 行）；无新增依赖，`FileTools` 与 `autoagent-core` 源码未作改动。
+
+### 2. 三平台 GitHub Actions CI 实机验证
+
+新增 [.github/workflows/sdk-cross-platform.yml](../../../../.github/workflows/sdk-cross-platform.yml)（`matrix.os`: `ubuntu-latest`、`macos-latest`、`windows-latest`，Python `3.12`，`fail-fast: false`，`permissions: contents: read`，使用 `actions/checkout@v4`、`astral-sh/setup-uv@v5`、`uv sync --locked --all-packages`）。
+
+- **首轮 CI（提交 `2e09b4d`）**：[Run 49245429187](https://github.com/lilislight/autoagent-next/actions/runs/49245429187)
+  - `ubuntu-latest`（[Job 151502024473](https://github.com/lilislight/autoagent-next/actions/runs/49245429187/job/151502024473)）：通过（32s）。
+  - `macos-latest`（[Job 151502025073](https://github.com/lilislight/autoagent-next/actions/runs/49245429187/job/151502025073)）：通过（26s）。
+  - `windows-latest`（[Job 151502024980](https://github.com/lilislight/autoagent-next/actions/runs/49245429187/job/151502024980)）：907 通过、3 失败、1 跳过。暴露 1 处测试预期差异（Win32 `GetFullPathNameW` 原生先词法折叠 `..` 再解析符号链接，故 `test_symlink_parent_traversal_in_explicit_path_and_path_env` 的 Windows 分支误按 POSIX 语义断言）以及 2 处 `autoagent-core` 独立 Windows 失败。
+- **二轮 CI（提交 `999e00c`，修正 Windows 符号链接测试预期并拆分 Agent / 示例 / Core 步骤以获取完整 Windows 证据）**：[Run 49245841179](https://github.com/lilislight/autoagent-next/actions/runs/49245841179)
+
+| 平台与 Runner 环境 | Job 链接与状态 | Agent 包测试（含 FileTools 24 项 & CommandTools 15 项） | 独立示例（5 个） | Core 包测试（826 项） | 跳过项与原因 |
+| --- | --- | --- | --- | --- | --- |
+| `ubuntu-latest` · `Linux-7.0.0-1020-azure-x86_64-with-glibc2.43` · Python `3.12.16` · `uv 0.13.15` | [Job 151503414746](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414746) · **通过（35s）** | **84 passed, 1 skipped**（隔离包同结果；全仓 910 passed, 1 skipped；lint/format/build 均通过） | 全部 5 个通过 | **826 passed** | `test_windows_effective_cwd_pathext_env_powershell_and_taskkill`（Windows 专属实机测试） |
+| `macos-latest` · `macOS-26.7.3-arm64-arm-64bit` · Python `3.12.10` · `uv 0.13.15` | [Job 151503414630](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414630) · **通过（29s）** | **84 passed, 1 skipped** | 全部 5 个通过 | **826 passed** | `test_windows_effective_cwd_pathext_env_powershell_and_taskkill`（Windows 专属实机测试） |
+| `windows-latest` · `Windows-2025Server-10.0.26100-SP0` · Python `3.12.10` · `uv 0.13.15` | [Job 151503414047](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414047) · **失败（36s，仅 Core 步骤失败）** | **84 passed, 1 skipped**（FileTools 24 项、CommandTools 14 项含 PowerShell/PATHEXT/cwd/taskkill 全部通过） | 全部 5 个通过（含 `file_tools.py`、`commands.py`） | **824 passed, 2 failed** | `test_posix_process_group_and_escaped_inherited_pipe_cleanup`（POSIX 进程组与信号专属测试） |
+
+### 3. 发现的 `autoagent-core` 独立 Windows 缺陷（未修改，待负责人决策）
+
+按审查要求 §4.3，本轮未修改 `autoagent-core`，如实记录三平台 CI 在 `windows-latest` 暴露的 Core 独立问题（Linux 与 macOS 均 826/826 全通过）：
+
+1. **`packages/autoagent-core/tests/test_subworkflow.py:784`**（`test_pause_and_checkpoint_recompile_nested_segment_in_place`，两轮 CI 均复现）：`assert restored_sink.runtime[-1].timing.elapsed_ns > 0` 失败（`AssertionError: assert 0 > 0`）。原因定位：Windows 下 `time.monotonic_ns()` 依赖系统时钟滴答（约 15.6 ms 粒度），短耗时阶段内两次采样差值为 `0`。
+2. **`packages/autoagent-core/tests/test_stream.py:292`**（`test_empty_stream_does_not_finish_after_attempt_deadline[async-suppresses-cancellation]`，Run 49245429187 复现）：`TimeoutPolicy(0.02)` 下 `assert events == ["iterate", "closed"]` 失败，实际得到 `["iterate", "closed", "finish"]`，与 Windows 短超时的时钟/调度粒度相关。
+3. **`packages/autoagent-core/tests/test_execution.py:641`**（`test_timeout_discards_late_results_and_finishes_operator[False]`，Run 49245841179 复现）：`assert 'completed' == 'failed'`，同样属于 Windows 下短超时与事件循环时钟粒度的竞态问题。
+
+因上述独立 Core 问题，`windows-latest` 整条 CI Job 仍呈红色（Agent 测试与全部 5 个独立示例均已绿色通过）；后续是否单独修复 Core 的 Windows 时钟/超时测试由负责人决定。
+
+### 4. 修复后本地验证与性能复测
+
+本地 Linux x86_64（CPython `3.12.16`）最终复验：
+
+- `uv sync --locked --all-packages`：通过
+- `uv run pytest -rs packages/autoagent-agent/tests`：84 passed, 1 skipped
+- 隔离 Agent 包 pytest（`--isolated --package autoagent-agent --no-dev --with pytest --with pytest-asyncio`）：84 passed, 1 skipped
+- 全量工作区 `uv run pytest -rs`：910 passed, 1 skipped
+- `uv run ruff check .` 与全仓 105 个 Python 文件 `ruff format --check`：全部通过
+- `uv build --package autoagent-agent` 与全部 5 个独立示例：全部通过
+
+同脚本复测性能，原始记录见 [linux-cpython312-review-fix.json](../../benchmarks/phase4.2-command-tools/linux-cpython312-review-fix.json)（基线 `999e00c`）：
+
+| 负载 | 初版中位耗时（ms） | 修复后中位耗时（ms） | Python 峰值分配（字节，初版 → 修复后） |
+| --- | ---: | ---: | ---: |
+| `large_output_16mib` | 41.357 | 47.568 | 2,641,274 → 2,641,025 |
+| `concurrent_8x1mib` | 37.644 | 37.209 | 4,271,053 → 4,142,253 |
+| `paginated_read_1mib` | 17.620 | 17.564 | 1,495,126 → 1,495,156 |
+
+内存峰值与延迟均无退化。当前等待 Review Agent 复核及负责人最终确认，未自行宣布验收或合并 `main`。
+
+---
+
+## 首轮实现记录（基线 `ed263b2`）
+
 本次以远程 `agent-rebuild` 的 `ed263b2` 为基线，按 [PHASE4.2.md](../requirements/PHASE4.2.md)、[DESIGN.md §7–8.5](../DESIGN.md) 与 [AD-013 / AD-014](../DECISIONS.md) 实现本地命令执行与进程管理工具 `CommandTools`，并通过 `autoagent.agent.builtins.commands` 与 `autoagent.agent.builtins` 导出。
 
 ## 1. V2 源码复用与删除旧架构
