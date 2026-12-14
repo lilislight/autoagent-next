@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Skills 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Phase 6 Skills 设计已确认，Context Engineering 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -739,10 +739,15 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 ## 10. Skills
 
-*状态：功能范围已确认，具体设计待定（Phase 6）。*
+*状态：负责人确认设计，待实现与验收（Phase 6，2026-12-14）。*
 
-- Skill 的发现、元数据、指令及资源按需加载、相关脚本或能力接入；与 Context、Tools 组合，实现复用知识与操作指引。
-- 不新增 Skill Runtime；必要的脚本执行与流程复用已有 Tools 和 Core Workflow。具体 Skill 格式、加载及权限契约后续确定。
+Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime。采用 Skill Protocol（metadata/name/description/location、read、list_resources、read_text、read_bytes）统一使用接口，当前仅实现 DirectorySkill；未来其他来源直接实现相同 Protocol，不预建 SkillSource/Backend/Factory。同步普通 Python 方法，不耦合 Tool/Provider/Core/Host，任意自定义 Workflow 或 Operator 均可直接读取资源。
+
+- SkillMetadata 是可序列化的标准元数据 Model，保留未知扩展；不实施 allowed-tools、disable-model-invocation 等行为，不强制严格名称/目录长度等非关键规范。DirectorySkill(directory) 持有本地目录及 SKILL.md 路径，location 为通用字符串引用；本地 path/directory 是实现便利属性，未来远程 Skill 不强制拥有本地 Path。
+- metadata 构造时解析，read 返回当前 Markdown 正文，list_resources 返回稳定的相对资源路径列表，read_text/read_bytes 直接读取实际资源。路径相对于 Skill，不是 FileTools workspace，不引入独立权限或沙箱；保留内部合法路径访问，不自动执行或读取所有资源。无 Snapshot/Revision/Freeze/分页/资源 DTO/固定资源预算。
+- discover_skills(roots, *, on_error=None) 只发现显式本地 roots 的直接子 Skill 目录，返回普通 list[DirectorySkill]；重复目录去重，同名冲突明确失败或回调处理。render_skill_catalog(skills: Iterable[Skill]) 只用 name/description/location 返回 XML 文本，不注入 Context、不设定 Message Role、不读取正文、不自动过滤。
+- ReAct/Coding Agent 仅需发现与 Catalog，将本地位置交给现有 FileTools / CommandTools；不提供 Skill 专用 LLM Tool、ScriptRunner 或 Core Operator。自定义 Workflow 可直接使用通用 Skill 资源方法。安装、更新、远程实现、配置、选择、权限与 Prompt/Context 组合由外部负责。
+- 可选 skills extra（PyYAML）、懒加载，复用 V2 元数据解析及发现思路，按 AD-013/015 独立测试与三平台 CI。正式契约、源码参考和验收见 [PHASE6.md](requirements/PHASE6.md)、AD-017。
 
 ## 11. 长对话历史与上下文工程（Context Engineering）
 
