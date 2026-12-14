@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具及 MCP 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 设计已确认，Skills 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -725,12 +725,17 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 - 实例持有 opaque ID、进程及有界记录；启动前预留容量，仅淘汰完成记录；交付前取消清理实际启动的进程，交付后 read/wait 取消不杀后台进程。POSIX 进程组清理，Windows best-effort 系统进程树清理；继承管道、超时、terminate/close 必须有界，不承诺清理主动脱离管理的进程。实例关闭清理自身所有记录，不依赖 Session/Invocation/Host；不支持进程资源 checkpoint、Host 重启重连或隐式命令重试。显式 Cursor 只保证仍保留数据可重读。
 - 直接复用 V2 execution 的成熟 subprocess、缓冲、取消/清理及 Shell 解析代码，删除 Service/Backend/ToolGroup/ToolContext 和旧 Session 管理层。优先标准库，不新增依赖；详细契约、验收及固定源码函数级复用清单见 [PHASE4.2.md](requirements/PHASE4.2.md) §9。
 
-## 9. MCP
+## 9. MCP Integration
 
-*状态：功能范围已确认，具体设计待定（Phase 5）。*
+*状态：负责人确认设计，待实现与验收（Phase 5，2026-12-14）。*
 
-- MCP 客户端、连接/资源生命周期、能力发现及工具调用；将 MCP Tool 适配现有 Tool Protocol/ToolSet，支持与本地及自定义工具组合、动态增删。
-- MCP Resources、Prompts 可作为 Context 与 Prompt 的信息来源；具体接入方式、传输协议、重型 SDK 的可选依赖和懒加载按实际需求确认。不预建完整协议框架或独立 MCP 工具执行器。
+直接采用官方 MCP Python SDK 2.x Client；本模块不是 MCP 客户端框架或管理平台。连接、协议协商、Stdio/Streamable HTTP/旧 SSE、认证与客户端回调由官方 SDK 实现；Host/Agent App 或调用者负责连接所有权及 context 生命周期、用户认证交互、Token 持久化、配置、启停、重连、工具刷新及权限。AutoAgent 借用已经连接的 Client，不创建/关闭连接、不修改配置或注册回调。
+
+- MCPTool(client, remote_tool, *, name=None) 直接实现现有 Tool Protocol（definition、policies、operation_resolver、parse_arguments、ainvoke），不继承 FunctionTool。远端 name/description/input_schema 映射 LLMToolDefinition；保留 remote_name，支持本地别名。jsonschema 与离线 referencing Registry 验证原 Schema，不重建 Pydantic Model、不访问外部引用、不强制转换或填充默认值。Policy 使用现有 §6.8，不新增默认规则。
+- ainvoke 调用官方 Client.call_tool，将 CallToolResult 映射当前 LLMToolResult，保留 call_id、name、is_error 与现有 Text/Image/Audio/VideoContent；嵌入资源按 MIME 转换，resource_link 仅文本引用，不隐式读取。structuredContent 保留 native["mcp"]["structuredContent"]，无普通 content 时提供 JSON 文本；不新增公共结果/来源 DTO。普通错误返回 is_error，取消传播，不额外重试业务调用；官方协议交互仍由 SDK 处理。
+- load_mcp_tools(client, *, prefix="") 使用官方 list_tools 分页、重复 Cursor 检查，返回普通 list[MCPTool]。多个连接/本地工具通过现有 ToolSet 组合；名称冲突由 ToolSet 拒绝，刷新由外部再次发现并修改集合。无额外缓存、Registry、自动重连或多服务管理器。
+- Resources/Prompts/Completion、Sampling/Elicitation/Roots、Progress/Logging、OAuth、订阅等直接使用官方 API；Context 和 Agent 编排后续按需组合。不恢复 V2 Token Storage、OAuth callback server、Core Operator、astream 或任务恢复框架。
+- 可选 mcp extra，锁定官方 2.x SDK 与 JSON Schema 依赖，懒加载；不要求 v1/v2 双轨。复用 V2 tools.py、content.py、client.py 分页/适配的成熟部分。独立本地 Server 测试和三平台 CI 按 AD-013/015；完整契约、源码引用及交付见 [PHASE5.md](requirements/PHASE5.md)、AD-016。
 
 ## 10. Skills
 
