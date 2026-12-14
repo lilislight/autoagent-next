@@ -61,15 +61,46 @@ jobs:
           uv run --locked --package autoagent-agent --extra mcp pytest -rs packages/autoagent-agent/tests/test_mcp_tools.py
           uv run --locked --package autoagent-agent --extra mcp python packages/autoagent-agent/examples/mcp_tools.py
 
+      - name: Run Agent Skills tests and example (with skills extra)
+        run: |
+          uv run --locked --package autoagent-agent --extra skills pytest -rs packages/autoagent-agent/tests/test_skills.py
+          uv run --locked --package autoagent-agent --extra skills python packages/autoagent-agent/examples/skills.py
+
       - name: Run Core package tests
         run: uv run --locked pytest -rs packages/autoagent-core/tests
 
-      - name: Run Linux isolated package tests, workspace test, lint, format, and build
+      - name: Run Linux isolated and workspace tests, lint, and format checks
         if: matrix.os == 'ubuntu-latest'
         run: |
           uv run --isolated --locked --package autoagent-agent --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
           uv run --isolated --locked --package autoagent-agent --extra mcp --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
+          uv run --isolated --locked --package autoagent-agent --extra skills --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
           uv run --locked pytest -rs
+          uv run --locked --all-packages --extra mcp --extra skills pytest -rs
           uv run ruff check .
           uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples packages/autoagent-agent/benchmarks packages/autoagent-core/src packages/autoagent-core/tests
-          uv build --package autoagent-agent
+
+      - name: Build Agent and verify wheel and sdist Skills metadata
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          uv build --package autoagent-agent --out-dir dist/agent
+          uv run --locked --no-sync python - <<'PY'
+          from email import message_from_bytes
+          from pathlib import Path
+          from tarfile import open as open_tar
+          from zipfile import ZipFile
+
+          output = Path("dist/agent")
+          with ZipFile(next(output.glob("*.whl"))) as wheel:
+              wheel_metadata = wheel.read(next(name for name in wheel.namelist() if name.endswith(".dist-info/METADATA")))
+          with open_tar(next(output.glob("*.tar.gz"))) as sdist:
+              entry = next(name for name in sdist.getnames() if name.count("/") == 1 and name.endswith("/PKG-INFO"))
+              with sdist.extractfile(entry) as metadata:
+                  sdist_metadata = metadata.read()
+          for artifact in (wheel_metadata, sdist_metadata):
+              metadata = message_from_bytes(artifact)
+              assert "skills" in metadata.get_all("Provides-Extra"), metadata
+              pyyaml = [requirement for requirement in metadata.get_all("Requires-Dist") if requirement.lower().startswith("pyyaml")]
+              assert pyyaml == ["pyyaml<7,>=6; extra == 'skills'"], pyyaml
+          print("Wheel and sdist both declare PyYAML only for the skills extra")
+          PY
