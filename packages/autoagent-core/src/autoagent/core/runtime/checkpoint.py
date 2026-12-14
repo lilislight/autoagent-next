@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from heapq import heapify
-from time import monotonic, monotonic_ns, time_ns
+from time import perf_counter_ns, time_ns
 from typing import Any
 
 from .._event_recording import (
@@ -14,7 +14,6 @@ from .._event_recording import (
     activation_fields,
     boundary_fields,
     resolution_fields,
-    seconds_ns,
 )
 from .._user_event_recording import UserEventRecorder
 from ..compiler import WorkflowIR
@@ -46,8 +45,6 @@ from .state import (
     WaitingSegment,
     retains_suspended_input,
 )
-
-_NS_PER_SECOND = 1_000_000_000
 
 
 @dataclass(slots=True)
@@ -97,10 +94,11 @@ def capture(
     state: RuntimeState,
     ir: WorkflowIR,
     invocation_id: str,
-    loop_time: float,
 ) -> dict[str, Any]:
     wall = time_ns()
     events = state.events
+    timed = events is not None or state.parked_events is not None
+    now = perf_counter_ns() if timed or state.retries else 0
     user_events = state.user_events
     observation = state.observation
     retrying: defaultdict[OccurrenceKey, set[int]] = defaultdict(set)
@@ -142,7 +140,7 @@ def capture(
             for key, waiting in state.suspensions.items()
         },
         "retries": tuple(
-            (seconds_ns(deadline - loop_time), order, key, _capture_unit(unit))
+            (deadline - now, order, key, _capture_unit(unit))
             for deadline, order, key, unit in sorted(state.retries)
         ),
         "completed_root_nodes": state.completed_root_nodes,
@@ -173,7 +171,9 @@ def capture(
             state.event_sequences[0] if events is None else events.sequence,
             state.event_sequences[1] if user_events is None else user_events.sequence,
         ),
-        "event_progress": _timing_fields(_capture_timing(state, loop_time, wall)),
+        "event_progress": _timing_fields(_capture_timing(state, now, wall))
+        if timed
+        else None,
     }
     if state.input is not UNSET:
         value["input"] = state.input
@@ -303,9 +303,22 @@ def restore(
     wall = time_ns()
     elapsed = max(0, wall - value["at_wall_ns"])
     try:
-        state = _rebuild(value, ir, elapsed)
+        now = (
+            perf_counter_ns()
+            if value["retries"]
+            or value["event_progress"] is not None
+            or runtime_handler is not None
+            else 0
+        )
+        state = _rebuild(value, ir, now, elapsed)
         _restore_events(
-            state, value["invocation_id"], runtime_handler, user_handler, level, wall
+            state,
+            value["invocation_id"],
+            runtime_handler,
+            user_handler,
+            level,
+            wall,
+            now,
         )
     except (KeyError, AttributeError, TypeError, ValueError, OverflowError) as exc:
         if isinstance(exc, CheckpointError):
@@ -373,7 +386,9 @@ def _restore_slots(size: int, slots: dict[int, Any], *, missing: Any) -> list[An
     return values
 
 
-def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeState:
+def _rebuild(
+    value: dict[str, Any], ir: WorkflowIR, now: int, elapsed: int
+) -> RuntimeState:
     _require(
         type(value["context"]) is dict
         and all(type(key) is str for key in value["context"]),
@@ -553,7 +568,6 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
         state.suspensions[sid] = waiting
         observation.suspensions[sid] = SuspensionInfo(sid, saved["request"])
 
-    now = monotonic()
     retry_orders = set()
     for remaining, order, key, saved in value["retries"]:
         unit = _restore_unit(saved)
@@ -575,12 +589,9 @@ def _rebuild(value: dict[str, Any], ir: WorkflowIR, elapsed: int) -> RuntimeStat
         )
         execution.delayed += 1
         # Keep the original order among deadlines that both expired while parked.
-        state.retries.append(
-            (now + (remaining - elapsed) / _NS_PER_SECOND, order, key, unit)
-        )
+        state.retries.append((now + remaining - elapsed, order, key, unit))
     heapify(state.retries)
     state.retry_order = max(retry_orders, default=0)
-    state.retry_clock = bool(state.retries)
 
     for key, execution in state.executions.items():
         unclaimed = 1 if execution.outputs is None else len(execution.outputs)
@@ -793,13 +804,8 @@ def _register_unit(
     occupied.add(unit.index)
 
 
-def _capture_timing(
-    state: RuntimeState, loop_time: float, wall: int
-) -> EventProgress | None:
+def _capture_timing(state: RuntimeState, now: int, wall: int) -> EventProgress | None:
     events = state.events
-    if events is None and state.parked_events is None:
-        return None
-    now = monotonic_ns()
     queued = _queued_units(state)
     parked = state.parked_events
     if parked is not None:
@@ -817,9 +823,7 @@ def _capture_timing(
                 index,
                 (
                     *queued[key, index],
-                    now - ready
-                    if type(ready) is int
-                    else seconds_ns(loop_time - ready),
+                    now - ready,
                 ),
             )
             for index, ready in (trace.progress or {}).items()
@@ -910,6 +914,7 @@ def _restore_events(
     user_handler: UserEventHandler | None,
     runtime_level: RuntimeEventLevel,
     wall: int,
+    now: int,
 ) -> None:
     if user_handler is not None:
         state.user_events = UserEventRecorder(invocation_id, user_handler)
@@ -917,7 +922,7 @@ def _restore_events(
     parked = state.parked_events
     _validate_timing(state, parked)
     if parked is not None:
-        state.parked_events_at_ns = monotonic_ns()
+        state.parked_events_at_ns = now
         parked = _advance_timing(
             state, parked, max(0, wall - parked.at_wall_ns), wall, _queued_units(state)
         )
@@ -927,7 +932,6 @@ def _restore_events(
     events = EventRecorder(invocation_id, runtime_handler, runtime_level)
     state.events = events
     events.sequence = state.event_sequences[0]
-    now = monotonic_ns() if parked is None else state.parked_events_at_ns
     events.created_ns = _anchor(now, None if parked is None else parked.elapsed_ns)
     if parked is not None:
         events.overhead_ns = parked.overhead_ns
@@ -949,14 +953,10 @@ def _restore_events(
     if events.standard:
         state.parked_events = None
         if state.retries:
-            retry_now = monotonic()
-            retry_now_ns = monotonic_ns()
             for deadline, _, key, unit in state.retries:
                 trace = events.nodes[key]
                 if trace.progress is None or unit.index not in trace.progress:
-                    trace.save_progress(
-                        unit.index, retry_now_ns + seconds_ns(deadline - retry_now)
-                    )
+                    trace.save_progress(unit.index, deadline)
 
 
 def _anchor(now: int, age: int | None) -> int | None:

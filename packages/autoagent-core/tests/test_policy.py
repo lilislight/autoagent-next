@@ -171,9 +171,12 @@ async def test_map_timeout_applies_to_each_unit() -> None:
 async def test_blocking_business_failure_is_classified_by_elapsed_budget(
     streaming: bool, retry_on: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
-    offset = 0.0
+    from time import perf_counter_ns
+
+    from autoagent.core.executor import unit
+
+    start = perf_counter_ns()
+    offset = 0
     calls = []
 
     def work(value: int) -> int:
@@ -198,7 +201,7 @@ async def test_blocking_business_failure_is_classified_by_elapsed_budget(
         def finish(self, ctx: StreamContext, state: int) -> int:
             return state
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: start + offset * 1_000_000_000)
     node = Node(
         "work",
         Operator("work", chunks if streaming else work),

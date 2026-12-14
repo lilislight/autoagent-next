@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from heapq import heappush
-from time import monotonic, monotonic_ns
+from time import perf_counter_ns
 from typing import Any, Self
 from uuid import uuid4
 
@@ -22,6 +22,7 @@ from .._event_recording import (
     event_exception,
     seconds_ns,
 )
+from .._timing import deadline_timeout, duration_ns
 from .._user_event_recording import UserEventCall, UserEventRecorder
 from ..compiler import WorkflowCompiler, WorkflowIR
 from ..compiler.ir import NodeIR
@@ -209,7 +210,7 @@ class Invocation:
             events = self._state.events = EventRecorder(
                 self.id, runtime_event_handler, _runtime_level(runtime_event_level)
             )
-            started = monotonic_ns()
+            started = perf_counter_ns()
             data = _NO_DATA
             if events.full:
                 values = {"context": captured_context.copy()}
@@ -243,8 +244,7 @@ class Invocation:
         state = self._stable_state("checkpoint")
         self._managing = True
         try:
-            now = monotonic() if self._owner is None else self._owner.time()
-            return _checkpoint.capture(state, self._ir, self.id, now)
+            return _checkpoint.capture(state, self._ir, self.id)
         finally:
             self._managing = False
 
@@ -501,7 +501,7 @@ class Invocation:
     ) -> None:
         ir = self._ir
         events = state.events
-        ready_ns = monotonic_ns() if events is not None and events.standard else None
+        ready_ns = perf_counter_ns() if events is not None and events.standard else None
         user_responses = None
         for suspension_id, response in batch.items():
             waiting = state.suspensions.pop(suspension_id)
@@ -542,7 +542,7 @@ class Invocation:
             self._active.wake()
         state.observation.publish()
         if events is not None:
-            started = monotonic_ns()
+            started = perf_counter_ns()
             events.emit(
                 "SuspensionResponded",
                 {"suspension_ids": tuple(batch)},
@@ -637,13 +637,6 @@ class Invocation:
         ir = self._ir
         previous = state.observation.status
         first = previous == "created"
-        if state.retry_clock:
-            difference = owner.time() - monotonic()
-            state.retries = [
-                (deadline + difference, order, key, unit)
-                for deadline, order, key, unit in state.retries
-            ]
-            state.retry_clock = False
         self._owner = owner
         drive = self._active = _Drive(owner.create_future())
         scheduler = loop if state.uses_loops else dag
@@ -750,7 +743,7 @@ def _publish_boundary(
         reason = "invocation_cancelled"
     for key in tuple(events.nodes):
         events.end_node(key, "NodeCancelled", {"reason": reason} if reason else None)
-    started = monotonic_ns()
+    started = perf_counter_ns()
     timing = RuntimeEventTiming(
         elapsed_ns=None if events.created_ns is None else started - events.created_ns,
         event_overhead_ns=events.overhead_ns,
@@ -798,13 +791,12 @@ async def _drive_segments(
 ) -> InvocationStatus:
     errors = state.observation.errors
     fail_fast = ir.failure_policy == "fail_fast"
-    clock = asyncio.get_running_loop().time
     key: OccurrenceKey | None = None
     try:
         while state.observation.status != "cancelling" and not (errors and fail_fast):
             if state.observation.status == "running":
                 if state.retries:
-                    state.activate_due_retries(clock())
+                    state.activate_due_retries(perf_counter_ns())
                 # An empty Map can finalize during admission and ready new nodes.
                 for _ in range(len(state.ready)):
                     if not state.ready or (errors and fail_fast):
@@ -827,7 +819,7 @@ async def _drive_segments(
                 task = drive.completions.get_nowait()
             elif state.retries and state.observation.status == "running":
                 try:
-                    async with asyncio.timeout_at(state.retries[0][0]):
+                    async with deadline_timeout(state.retries[0][0]):
                         task = await drive.completions.get()
                 except TimeoutError:
                     continue
@@ -918,7 +910,7 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
     state.executions[key] = execution
     state.runnable[key] = None
     if trace is not None:
-        trace.units_ready_ns = monotonic_ns()
+        trace.units_ready_ns = perf_counter_ns()
         events.charge(trace.units_ready_ns, trace)
 
 
@@ -973,7 +965,7 @@ async def _run_slot(
     if trace is not None:
         trace.active_slots += 1
         if events.standard:
-            bookkeeping = monotonic_ns()
+            bookkeeping = perf_counter_ns()
             call = CallTrace(trace)
             events.charge(bookkeeping, trace)
     access = _SlotAccess(asyncio.current_task())
@@ -991,7 +983,7 @@ async def _run_slot(
             segment_index = 1 if fresh else unit.segment
             handler_name = None if continuation is None else continuation[0]
             if call is not None:
-                bookkeeping = monotonic_ns()
+                bookkeeping = perf_counter_ns()
                 queued = trace.units_ready_ns if fresh else trace.take_progress(index)
                 call.prepare(
                     index,
@@ -1032,7 +1024,7 @@ async def _run_slot(
             try:
                 output = await segment
             except ExecutionFailure as exc:
-                stopped = monotonic_ns() if call is not None else None
+                stopped = perf_counter_ns() if call is not None else None
                 exc.detach()
                 if execution.abandoned or state.observation.status == "cancelling":
                     if call is not None:
@@ -1064,7 +1056,7 @@ async def _run_slot(
                 if delay:
                     state.retry_order += 1
                     execution.delayed += 1
-                    deadline = asyncio.get_running_loop().time() + delay
+                    deadline = perf_counter_ns() + duration_ns(delay)
                     heappush(
                         state.retries,
                         (
@@ -1078,10 +1070,10 @@ async def _run_slot(
                 else:
                     execution.enqueue(unit)
                 if call is not None:
-                    bookkeeping = monotonic_ns()
+                    bookkeeping = perf_counter_ns()
                     backoff = seconds_ns(delay)
                     trace.save_progress(
-                        index, bookkeeping if deadline is None else float(deadline)
+                        index, bookkeeping if deadline is None else deadline
                     )
                     events.charge(bookkeeping, trace)
                     call.end(
@@ -1103,7 +1095,7 @@ async def _run_slot(
                     )
                 raise
             else:
-                stopped = monotonic_ns() if call is not None else None
+                stopped = perf_counter_ns() if call is not None else None
                 if execution.abandoned or state.observation.status == "cancelling":
                     if call is not None:
                         _cancelled_call(call, state, execution, stopped)
@@ -1283,7 +1275,7 @@ def _record_suspension(
     call: CallTrace | None,
     stopped: int | None,
 ) -> None:
-    started = monotonic_ns()
+    started = perf_counter_ns()
     payload = {
         "suspension_id": suspension_id,
         "continuation_name": suspended.continuation,
@@ -1468,7 +1460,7 @@ def _commit_binding(
     state: RuntimeState,
     trace: NodeTrace | None = None,
 ) -> None:
-    started = monotonic_ns() if trace is not None else None
+    started = perf_counter_ns() if trace is not None else None
     try:
         result = call_hook(binding, OutputBindingContext(state.context, output))
         if result is None:
@@ -1482,12 +1474,14 @@ def _commit_binding(
         failure = ExecutionFailure("output_binding", exc)
         if trace is not None:
             trace.hook(
-                "OutputBound", monotonic_ns() - started, error=failure.info(trace.key)
+                "OutputBound",
+                perf_counter_ns() - started,
+                error=failure.info(trace.key),
             )
         raise failure from exc
     deleted = state.apply_context_patch(sets, deletes)
     if trace is not None:
-        stopped = monotonic_ns()
+        stopped = perf_counter_ns()
         data = {"set": sets, "deleted": deleted} if trace.full else _NO_DATA
         trace.hook("OutputBound", stopped - started, data=data, started=stopped)
 
@@ -1516,7 +1510,7 @@ def _settle_outgoing(
             source_id = sources.get(edge.id, node_id)
         if ctx is None or ctx.source_node_id != source_id:
             ctx = ConditionContext(state.context, source_id, output)
-        started = monotonic_ns() if timed else None
+        started = perf_counter_ns() if timed else None
         try:
             decision = call_hook(edge.condition, ctx)
             if type(decision) is not bool:
