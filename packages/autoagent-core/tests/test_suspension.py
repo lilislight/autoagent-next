@@ -698,11 +698,17 @@ async def test_failure_policy_keeps_only_legal_suspended_work(
 async def test_retry_deadline_elapses_while_a_drive_is_paused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from time import perf_counter_ns
+
+    from autoagent.core.runtime import runtime
+
+    now = perf_counter_ns()
+    monkeypatch.setattr(runtime, "perf_counter_ns", lambda: now)
     entered, release = asyncio.Event(), asyncio.Event()
     times = []
 
     async def attempt(value: int) -> int:
-        times.append(asyncio.get_running_loop().time())
+        times.append(now)
         if len(times) == 1:
             entered.set()
             await release.wait()
@@ -721,13 +727,11 @@ async def test_retry_deadline_elapses_while_a_drive_is_paused(
         assert (await pause).state.status == "paused"
         assert await drive is pause.result()
 
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + 61.0)
+    now += 61_000_000_000
     async with asyncio.timeout(2):
         result = await inv.run()
     assert result.outputs == {"exit": 1}
-    assert len(times) == 2 and times[1] - times[0] >= 60.0
+    assert len(times) == 2 and times[1] - times[0] == 61_000_000_000
 
 
 async def test_pause_preserves_an_accepted_response_before_its_segment_starts() -> None:
@@ -783,12 +787,13 @@ def map_input(ctx: InputMappingContext) -> list[int]:
 async def test_final_acceptance_and_settlement_do_not_spend_attempt_budget(
     suspend: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from time import perf_counter_ns
+
     from autoagent.core.executor import unit
 
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
+    start = perf_counter_ns()
     accept_suspension = unit._accept_suspension
-    offset = 0.0
+    offset = 0
     accepted = []
 
     def slow_accept(node, api, result, remaining):
@@ -817,7 +822,7 @@ async def test_final_acceptance_and_settlement_do_not_spend_attempt_budget(
         offset += 4
         return 73
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: start + offset * 1_000_000_000)
     monkeypatch.setattr(unit, "_accept_suspension", slow_accept)
     invocation = Invocation(
         single(entry, resume, timeout=TimeoutPolicy(10), output_binding=slow_binding),
@@ -846,9 +851,12 @@ async def test_final_acceptance_and_settlement_do_not_spend_attempt_budget(
 async def test_late_continuation_failure_uses_remaining_attempt_budget(
     retry_on: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
-    offset = 0.0
+    from time import perf_counter_ns
+
+    from autoagent.core.executor import unit
+
+    start = perf_counter_ns()
+    offset = 0
     entries, responses = [], []
 
     def entry(value: int) -> Suspension:
@@ -865,7 +873,7 @@ async def test_late_continuation_failure_uses_remaining_attempt_budget(
             raise ValueError("after the remaining budget")
         return value + response
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: start + offset * 1_000_000_000)
     invocation = Invocation(
         single(
             entry,
@@ -893,10 +901,13 @@ async def test_late_continuation_failure_uses_remaining_attempt_budget(
 async def test_active_segment_can_exhaust_its_budget_during_pause(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from time import perf_counter_ns
+
+    from autoagent.core.executor import unit
+
     entered, release = asyncio.Event(), asyncio.Event()
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
-    offset = 0.0
+    start = perf_counter_ns()
+    offset = 0
 
     async def entry(value: int) -> int:
         nonlocal offset
@@ -905,7 +916,7 @@ async def test_active_segment_can_exhaust_its_budget_during_pause(
         offset += 20
         return value
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: start + offset * 1_000_000_000)
     invocation = Invocation(single(entry, timeout=TimeoutPolicy(10)), input=1)
     async with asyncio.TaskGroup() as tasks:
         drive = tasks.create_task(invocation.run())
@@ -924,9 +935,12 @@ async def test_active_segment_can_exhaust_its_budget_during_pause(
 async def test_stream_runtime_api_error_is_not_retried_even_after_deadline(
     use_continuation: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    event_loop = asyncio.get_running_loop()
-    clock = event_loop.time
-    offset = 0.0
+    from time import perf_counter_ns
+
+    from autoagent.core.executor import unit
+
+    start = perf_counter_ns()
+    offset = 0
     calls = []
 
     async def chunks(value: int) -> AsyncIterator[int]:
@@ -954,7 +968,7 @@ async def test_stream_runtime_api_error_is_not_retried_even_after_deadline(
         def finish(self, ctx: StreamContext, state: int) -> int:
             return state
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: start + offset * 1_000_000_000)
     operator = (
         Operator("continued", entry, continuations={"stream": continued})
         if use_continuation
@@ -1021,15 +1035,19 @@ async def test_retry_distinguishes_runtime_api_error_from_user_contract_error(
 async def test_pause_cancels_the_timer_and_preserves_remaining_backoff(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+
+    from autoagent.core.runtime import runtime
+
     event_loop = asyncio.get_running_loop()
-    clock, call_at = event_loop.time, event_loop.call_at
-    offset = 0.0
+    call_later = event_loop.call_later
+    now = time.perf_counter_ns()
     attempts, timers = [], []
 
-    def track_retry(when, callback, *args, **kwargs):
-        handle = call_at(when, callback, *args, **kwargs)
-        if when - event_loop.time() > 10:
-            timers.append(handle)
+    def track_retry(delay, callback, *args, **kwargs):
+        handle = call_later(delay, callback, *args, **kwargs)
+        if delay > 10:
+            timers.append((delay, handle, callback))
         return handle
 
     def entry(value: int) -> int:
@@ -1038,8 +1056,9 @@ async def test_pause_cancels_the_timer_and_preserves_remaining_backoff(
             raise ValueError("backoff")
         return value
 
-    monkeypatch.setattr(event_loop, "time", lambda: clock() + offset)
-    monkeypatch.setattr(event_loop, "call_at", track_retry)
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    monkeypatch.setattr(runtime, "perf_counter_ns", lambda: now)
+    monkeypatch.setattr(event_loop, "call_later", track_retry)
     invocation = Invocation(
         single(entry, retry=RetryPolicy(2, backoff_seconds=60)), input=3
     )
@@ -1048,15 +1067,17 @@ async def test_pause_cancels_the_timer_and_preserves_remaining_backoff(
         await wait_until(lambda: len(timers) == 1)
         assert (await invocation.pause()).state.status == "paused"
         assert (await drive).state.status == "paused"
-    assert timers[0].cancelled() and attempts == [3]
+    delay, handle, _ = timers[0]
+    assert delay == 60 and handle.cancelled() and attempts == [3]
 
-    offset += 30
+    now += 30_000_000_000
     async with asyncio.timeout(2):
         drive = asyncio.create_task(invocation.run())
         await wait_until(lambda: len(timers) == 2)
-        assert timers[1].when() == timers[0].when()
-        assert 20 < timers[1].when() - event_loop.time() < 35 and attempts == [3]
-    offset += 31
+        delay, _, wake = timers[1]
+        assert delay == 30 and attempts == [3]
+    now += 31_000_000_000
+    event_loop.call_soon(wake)
     assert (await asyncio.wait_for(drive, timeout=2)).outputs == {"exit": 3}
     assert attempts == [3, 3]
 

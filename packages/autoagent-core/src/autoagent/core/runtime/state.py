@@ -6,7 +6,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from heapq import heapify, heappop
-from time import monotonic_ns
+from time import perf_counter_ns
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -119,7 +119,6 @@ class RuntimeState:
         self.event_sequences = (0, 0)
         self.parked_events: EventProgress | None = None
         self.parked_events_at_ns = 0
-        self.retry_clock: bool = False
         self.entry = entry
         self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
@@ -129,7 +128,7 @@ class RuntimeState:
         self.executions: dict[OccurrenceKey, NodeExecution] = {}
         self.runnable: OrderedDict[OccurrenceKey, None] = OrderedDict()
         self.suspensions: dict[SuspensionID, WaitingSegment] = {}
-        self.retries: list[tuple[float, int, OccurrenceKey, Unit]] = []
+        self.retries: list[tuple[int, int, OccurrenceKey, Unit]] = []
         self.retry_order = 0
         self.occurrences: dict[OccurrenceKey, Occurrence] = {}
         self.completed_root_nodes: set[str] = set()
@@ -171,7 +170,7 @@ class RuntimeState:
         self._context_data = {}
         self.context = EMPTY_CONTEXT
 
-    def activate_due_retries(self, now: float) -> None:
+    def activate_due_retries(self, now: int) -> None:
         while self.retries and self.retries[0][0] <= now:
             _, _, key, unit = heappop(self.retries)
             execution = self.executions[key]
@@ -420,7 +419,7 @@ class RuntimeState:
         if status == "ready":
             self.ready.append(plan.id)
             if self.events is not None and self.events.ready is not None:
-                started = monotonic_ns()
+                started = perf_counter_ns()
                 self.events.ready[plan.id] = started
                 self.events.charge(started)
 

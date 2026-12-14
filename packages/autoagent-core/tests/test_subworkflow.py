@@ -720,7 +720,11 @@ async def test_completed_child_intermediate_releases_by_consumer_lifetime() -> N
     assert (await inv.resume({sid: 1})).outputs == {"end": 3}
 
 
-async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
+async def test_pause_and_checkpoint_recompile_nested_segment_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from autoagent.core.runtime import checkpoint
+
     visited = []
     pausing = None
 
@@ -764,6 +768,8 @@ async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
     saved = inv.checkpoint()
     inv.unload()
     restored_sink = Sink()
+    parked_ns = 2_000_000_000
+    monkeypatch.setattr(checkpoint, "time_ns", lambda: saved["at_wall_ns"] + parked_ns)
     inv.load(
         saved, workflow=WorkflowCompiler().compile(workflow), **handlers(restored_sink)
     )
@@ -781,7 +787,9 @@ async def test_pause_and_checkpoint_recompile_nested_segment_in_place() -> None:
         "box/inner/work",
         3,
     )
-    assert restored_sink.runtime[-1].timing.elapsed_ns > 0
+    assert restored_sink.runtime[-1].timing.elapsed_ns >= (
+        saved["event_progress"]["elapsed_ns"] + parked_ns
+    )
 
 
 def test_subworkflow_checkpoint_in_two_real_processes(tmp_path: Path) -> None:
