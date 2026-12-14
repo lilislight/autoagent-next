@@ -17,7 +17,7 @@
 | 1 | Models | 否 | 已验收（2026-12-10） |
 | 2 | Providers | 否 | 2.1–2.3 已验收（2026-12-10） |
 | 3 | Tools & Policy | 否 | 3.1–3.3 已验收（3.3：2026-12-14） |
-| 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；独立 Environment 暂缓 |
+| 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 设计已确认，待实现；Rules 与独立 Environment 暂缓 |
 | 5 | MCP | 否（基础接入） | 待设计 |
 | 6 | Skills | 视实际能力组合而定 | 待设计 |
 | 7 | Context Engineering | 视实际接口而定 | 待设计 |
@@ -54,10 +54,11 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 ### Phase 4 — Environment & Built-in Tools
 
-- **目标**：补充实际可复用工具，先完成本地文件能力；独立 Environment 暂缓，不预建抽象。使用已有 Tool/ToolSet，按 AD-013 独立组件验证。
+- **目标**：补充实际可复用工具，先完成本地文件、命令及进程能力；独立 Environment 与 Rules 暂缓，不预建抽象。使用已有 Tool/ToolSet，按 AD-013 独立组件验证。
 - **Phase 4.1 — File Tools**：已验收（2026-12-14），最终代码基线 `7555216`；首次实现撤回后按 AD-012 重新实现，按 AD-013 独立验证。七个工具（read/write/edit/list/glob/grep/manage_files）、Workspace 绑定、Python 原生文件操作与 regex/pathspec、FileChange/Diff 回调和独立使用示例。前置 Provider 小增量：Responses 图片工具结果编码及 Chat Completions 非文本结果转文本错误。参见 [正式需求](requirements/PHASE4.1.md)、[历史评审草案](requirements/PHASE4.1-FILE-TOOLS-DRAFT.md)、[实现报告](reports/REPORT-PHASE4.1-FILE-TOOLS.md)、[最终验收](reviews/PHASE4.1-ACCEPTANCE.md)、DESIGN §5.9–5.10/§7–8 与 AD-009–013。
-- **后续**：File Tools 功能实现与验收后再讨论 Rule Policy、Workspace 授权与递归资源权限；不在 4.1 提前实现。Shell/进程、Web、HTTP、Python、Task 等其他工具按实际需求分阶段设计，编号与契约待定。
-- **状态**：Phase 4.1 已验收；下一项设计为 Rule Policy 与文件资源权限，具体阶段编号和契约待确认；旧实现/审查保存在 agent-rebuild-filetools-first-attempt，不计入现行验收；其他阶段待设计。
+- **Phase 4.2 — CommandTools**：设计已确认（2026-12-14），待实现。两个工具 execute_command/manage_process；str 或 argv 直接执行、可配置 Shell/env、yield 与硬超时、合并有界输出及显式 Cursor、实例持有进程及清理。以 V2 execution 固定源码为复用起点，删去旧 Host/Session/Backend/Service 等层。见 [正式需求](requirements/PHASE4.2.md)、DESIGN §8.5、AD-014。
+- **后续**：优先完成实际 Built-in Tools；Rule Policy、内置 OperationResolver、文件资源权限暂缓，讨论方案不作为实施要求。Web/HTTP、Python、Task 等其他工具按实际需求分阶段设计，编号与契约待定。
+- **状态**：4.1 已验收，4.2 待实现与验收。旧 FileTools 实现/审查保存在 agent-rebuild-filetools-first-attempt，不计入现行验收。
 
 ### Phase 5 — MCP（待设计）
 
@@ -83,5 +84,5 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 1. Phase 1–2 已验收，保持精简 Models 与组合式 Provider；其他协议/模型差异按需适配。
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
-3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；下一步讨论 Rule Policy、FileTools OperationResolver 及文件资源权限边界，然后按需推进其他 Built-in Tools。独立 Environment 暂缓。
+3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；按 PHASE4.2 实现并验收 CommandTools，再按需讨论其他 Built-in Tools。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
 4. Phase 5–8 依次推进 MCP、Skills、Context Engineering、Agent Orchestration 的具体设计；当前不进入编排实现。
