@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | 1 | Models | 否 | 已验收（2026-12-10） |
 | 2 | Providers | 否 | 2.1–2.3 已验收（2026-12-10） |
-| 3 | Tools & Policy | 否 | 3.1–3.2 已验收；3.3 审查通过，待负责人正式验收 |
+| 3 | Tools & Policy | 否 | 3.1–3.3 已验收（3.3：2026-12-14） |
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；独立 Environment 暂缓 |
 | 5 | MCP | 否（基础接入） | 待设计 |
 | 6 | Skills | 视实际能力组合而定 | 待设计 |
@@ -50,7 +50,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 - **约束**：不依赖 `autoagent-core` 未完工能力；不混入产品默认安全策略或宿主审批 UI 逻辑。先输出设计文档评审，确认后再实现。
 - **Phase 3.1 — Tool 基础能力**：已验收（2026-12-10），代码基线 `85e2c46`；[需求](requirements/PHASE3.1.md) · [实现报告](reports/REPORT-PHASE3.1-TOOLS.md) · [最终验收](reviews/PHASE3.1-ACCEPTANCE.md)。Tool Protocol、FunctionTool、@tool，参数 Schema/解析校验、执行、结果转换；取消 PreparedToolCall。
 - **Phase 3.2 — ToolSet**：已验收（2026-12-11），代码基线 `dba953f`；[需求](requirements/PHASE3.2.md) · [实现报告](reports/REPORT-PHASE3.2-TOOLSET.md) · [最终验收](reviews/PHASE3.2-ACCEPTANCE.md)。纯集合、同名拒绝、分组组合、动态增删与执行时查找。
-- **Phase 3.3 — Tool Policy**：已实现并审查通过，待负责人正式验收；代码基线 `7cc297e`；[需求](requirements/PHASE3.3.md) · [实现报告](reports/REPORT-PHASE3.3-POLICY.md)。函数式多 Policy、有效 Args、Operations、外部 Context、Default Policy 与独立判断入口；审批执行编排留上层。
+- **Phase 3.3 — Tool Policy**：已验收（2026-12-14）；代码基线 `7cc297e`；[需求](requirements/PHASE3.3.md) · [实现报告](reports/REPORT-PHASE3.3-POLICY.md) · [最终验收](reviews/PHASE3.3-ACCEPTANCE.md)。函数式多 Policy、有效 Args、Operations、外部 Context、Default Policy 与独立判断入口；审批执行编排留上层。
 
 ### Phase 4 — Environment & Built-in Tools
 
@@ -82,6 +82,6 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ## 5. 下一步
 
 1. Phase 1–2 已验收，保持精简 Models 与组合式 Provider；其他协议/模型差异按需适配。
-2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 实现报告记录 724 项通过，Review Agent 源码审查通过；正式验收仍需负责人明确确认。
+2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
 3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；下一步讨论 Rule Policy、FileTools OperationResolver 及文件资源权限边界，然后按需推进其他 Built-in Tools。独立 Environment 暂缓。
 4. Phase 5–8 依次推进 MCP、Skills、Context Engineering、Agent Orchestration 的具体设计；当前不进入编排实现。
