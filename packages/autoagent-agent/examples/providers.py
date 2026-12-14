@@ -16,11 +16,13 @@ def mock_server(request: httpx.Request) -> httpx.Response:
             json={
                 "id": "chat-demo",
                 "model": "demo",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "Hello"},
-                    "finish_reason": "stop",
-                }],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hello"},
+                        "finish_reason": "stop",
+                    }
+                ],
             },
         )
     return httpx.Response(
@@ -29,13 +31,15 @@ def mock_server(request: httpx.Request) -> httpx.Response:
             "id": "response-demo",
             "model": "demo",
             "status": "completed",
-            "output": [{
-                "id": "message-demo",
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": "Hello"}],
-            }],
+            "output": [
+                {
+                    "id": "message-demo",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Hello"}],
+                }
+            ],
         },
     )
 

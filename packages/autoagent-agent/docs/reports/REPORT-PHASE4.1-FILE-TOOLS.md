@@ -1,5 +1,26 @@
 # Agent Phase 4.1 File Tools 重新实现报告
 
+## 补充小修复（基于 `5b063e9`）
+
+以 `agent-rebuild` 的 `5b063e9` 为基线，完成三项最小范围修复，不重构搜索模块、不新增依赖或抽象、不恢复根目录集成测试：
+
+1. **显式搜索根的 `/**` 子树忽略规则**：`pathspec` 将 `build/**`、`**/build/**` 等规则编译为以 `/` 结尾但不含 `ps_d` 分组的正则，此前 `_file_search.py:_explicit_root_spec()` 仅检查 `ps_d` 分组而遗漏此类规则。现扩展判断为 `ps_d` 命中或编译正则以 `/` 结尾，使显式搜索被此类规则忽略的目录及其子目录可正常进入，同时保留 `**/build/**` 对更深同名目录的命中、其他路径/后缀/否定规则，以及 `*` 等全局通配符语义。Built-in 源码现为 1,728 行（`_file_search.py` 增加 3 行）。
+2. **针对性回归测试**：在 `tests/test_file_tools.py` 新增 `test_glob_and_grep_enter_explicit_subtree_gitignored_roots`，用 `glob` 与 `grep` 共同覆盖 `build/**`、`**/build/**`、`build/nested/**`、`/build/nested/inherited.py`、`*.log`、`!/build/nested/saved.log` 及父级 `*` + `!kept.py` 规则在工作区扫描、显式根和深层显式根下的行为。
+3. **独立示例格式**：用 `ruff format` 统一 `examples/` 下四个独立示例的格式（`file_tools.py`、`providers.py`、`tools.py` 重排，`models.py` 原已合规）。
+
+### 验证结果
+
+| 项目 | 实际结果 |
+| --- | --- |
+| `uv run pytest packages/autoagent-agent/tests/test_file_tools.py` | 24 项通过 |
+| `uv run pytest packages/autoagent-agent/tests` | 70 项通过 |
+| 隔离 Agent 包 pytest（`--isolated --package autoagent-agent --no-dev --with pytest --with pytest-asyncio`） | 70 项通过 |
+| 工作区全量 `uv run pytest` | 896 项通过 |
+| `uv run ruff check .` 与全仓 Python 文件（100 个）`ruff format --check`、`git diff --check` | 全部通过 |
+| 四个独立示例（`models.py`、`providers.py`、`tools.py`、`file_tools.py`） | 均通过 |
+
+环境为 Linux x86_64、CPython 3.12.16。本次为小范围修复，未重新运行构建和性能基准；macOS、Windows、实际 Windows junction 及真实 Provider API 未实机验证。等待后续审查与负责人确认，不视为已验收。
+
 ## 最终审查修复
 
 以远程分支的 6207b51 为基线。新增回归在基线上得到 6 项失败、2 项通过，确认三项审查问题。修复后 FileTools 的 23 项测试全部通过。交付范围按 AD-013 执行，验证由 Agent 包内测试和独立组件示例覆盖。 [审查记录](../reviews/PHASE4.1-REIMPLEMENTATION-REVIEW.md) · [Phase 4.1 需求](../requirements/PHASE4.1.md)

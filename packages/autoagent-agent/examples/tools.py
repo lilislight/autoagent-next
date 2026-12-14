@@ -20,9 +20,7 @@ def multiply(a: int, b: int) -> int:
 async def main() -> None:
     tools = ToolSet([multiply])
     print([definition.name for definition in tools.definitions])
-    call = LLMToolCall(
-        call_id="demo", name="multiply", arguments='{"a": 6, "b": 7}'
-    )
+    call = LLMToolCall(call_id="demo", name="multiply", arguments='{"a": 6, "b": 7}')
     selected = tools.get(call.name)
     assert selected is not None
     decision = await evaluate_tool_policy(

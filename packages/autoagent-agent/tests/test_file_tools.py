@@ -467,6 +467,57 @@ async def test_glob_and_grep_enter_explicit_gitignored_roots(tmp_path: Path) -> 
         )
 
 
+async def test_glob_and_grep_enter_explicit_subtree_gitignored_roots(
+    tmp_path: Path,
+) -> None:
+    for name in (
+        "build/root.py",
+        "build/nested/kept.py",
+        "build/nested/inherited.py",
+        "build/nested/drop.log",
+        "build/nested/saved.log",
+        "build/nested/build/deeper.py",
+        "wild/sub/drop.py",
+        "wild/sub/kept.py",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("match", encoding="utf-8")
+    (tmp_path / ".gitignore").write_text(
+        "build/**\n"
+        "**/build/**\n"
+        "build/nested/**\n"
+        "/build/nested/inherited.py\n"
+        "*.log\n"
+        "!/build/nested/saved.log\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "wild/.gitignore").write_text("*\n!kept.py\n", encoding="utf-8")
+    api = FileTools(tmp_path, ignore_directories=())
+    for tool, pattern in ((api.glob, "**/*"), (api.grep, "match")):
+        broad = await invoke(tool, pattern=pattern)
+        assert "root.py" not in message(broad)
+        explicit = await invoke(tool, path="build", pattern=pattern)
+        assert not explicit.is_error
+        assert "root.py" in message(explicit)
+        assert all(
+            name not in message(explicit)
+            for name in ("kept.py", "inherited.py", "drop.log", "deeper.py")
+        )
+        deep = await invoke(tool, path="build/nested", pattern=pattern)
+        assert not deep.is_error
+        assert all(name in message(deep) for name in ("kept.py", "saved.log"))
+        assert all(
+            name not in message(deep)
+            for name in ("inherited.py", "drop.log", "deeper.py")
+        )
+        # Global '*' in an ancestor .gitignore still applies to non-negated files.
+        wild_explicit = await invoke(tool, path="wild/sub", pattern=pattern)
+        assert not wild_explicit.is_error
+        assert "kept.py" in message(wild_explicit)
+        assert "drop.py" not in message(wild_explicit)
+
+
 async def test_grep_preserves_match_context_diagnostics_and_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

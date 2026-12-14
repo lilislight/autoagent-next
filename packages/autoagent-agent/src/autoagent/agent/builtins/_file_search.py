@@ -126,11 +126,14 @@ def _explicit_root_spec(spec: GitIgnoreSpec, name: str) -> GitIgnoreSpec:
     for index, pattern in enumerate(patterns):
         if pattern.include is not True or (match := pattern.match_file(name)) is None:
             continue
-        if not match.match.groupdict().get("ps_d"):
-            continue
-        # pathspec marks directory matches at the matched slash. Keep its
-        # precedence and let this same rule match a deeper directory or file.
         regex = pattern.regex
+        if regex is None or not (
+            match.match.groupdict().get("ps_d") or regex.pattern.endswith("/")
+        ):
+            continue
+        # pathspec ends directory and subtree matches at the matched slash, with
+        # or without ps_d (for example build/ vs build/**). Keep rule precedence
+        # and let this same rule match a deeper directory or file.
         beyond_root = rf"(?<=[\s\S]{{{len(name) + 1}}})"
         patterns[index] = RegexPattern(
             re.compile(f"(?:{regex.pattern}){beyond_root}", regex.flags), include=True

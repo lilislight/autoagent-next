@@ -14,11 +14,18 @@ async def main() -> None:
     with TemporaryDirectory() as workspace:
         files = FileTools(workspace, on_change=changes.put)
         for selected, name, arguments in (
-            (files.write_file, "write_file", {"path": "note.txt", "content": "hello\n"}),
+            (
+                files.write_file,
+                "write_file",
+                {"path": "note.txt", "content": "hello\n"},
+            ),
             (
                 files.edit_file,
                 "edit_file",
-                {"path": "note.txt", "edits": [{"old_text": "hello", "new_text": "world"}]},
+                {
+                    "path": "note.txt",
+                    "edits": [{"old_text": "hello", "new_text": "world"}],
+                },
             ),
             (files.read_file, "read_file", {"path": "note.txt"}),
         ):
