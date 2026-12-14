@@ -3,7 +3,7 @@
 - 日期：2026-12-14
 - 分支：agent-rebuild；代码基线：`4e4ff004148cbdee90e7097dd9b185536349b262`
 - 对照 [PHASE4.2.md](../requirements/PHASE4.2.md)、DESIGN §8.5、AD-013/014、根及包 AGENTS.md。
-- 状态：**架构及 F1–F3 复审通过，Agent 三平台测试通过；Windows Core 独立问题阻塞整个 SDK 三平台验收，Phase 4.2 暂未正式验收。**
+- 状态：**Phase 4.2 已独立验收（2026-12-14）；见 [最终验收](PHASE4.2-ACCEPTANCE.md)。Windows Core 仍阻塞整个 SDK 三平台验收。§4.3/6.3 关于组件验收阻塞的旧结论由 AD-015 与最终验收覆盖，历史复审证据保留。**
 
 ## 1. 总体结论
 
