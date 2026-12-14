@@ -673,12 +673,16 @@ async def test_result_content_conversion_all_variants_and_structured_content() -
 
     assert isinstance(res.content[3], TextContent) and res.content[3].text == "# Readme"
     assert res.content[3].native is not None
-    assert res.content[3].native["uri"] == "file:///docs/readme.md"
+    assert res.content[3].native["resource"]["uri"] == "file:///docs/readme.md"  # type: ignore[index]
+    assert "text" not in res.content[3].native["resource"]  # type: ignore[operator]
 
     assert (
         isinstance(res.content[4], ImageContent)
         and res.content[4].mime_type == "image/png"
     )
+    assert res.content[4].native is not None
+    assert res.content[4].native["resource"]["uri"] == "file:///img/pic.png"  # type: ignore[index]
+    assert "blob" not in res.content[4].native["resource"]  # type: ignore[operator]
     assert (
         isinstance(res.content[5], AudioContent)
         and res.content[5].mime_type == "audio/wav"
@@ -749,3 +753,259 @@ async def test_result_content_conversion_all_variants_and_structured_content() -
     res_unknown = await MCPTool(FixedResultClient(unknown_block), remote).ainvoke(call)  # type: ignore[arg-type]
     assert res_unknown.is_error
     assert "Unsupported MCP content block type" in res_unknown.content[0].text  # type: ignore[union-attr]
+
+    # 7. F3: Embedded resources preserve distinct outer block and inner resource metadata.
+    layered = CallToolResult(
+        content=[
+            EmbeddedResource(
+                type="resource",
+                annotations=Annotations(audience=["assistant"]),
+                meta={"layer": "outer-text"},
+                resource=TextResourceContents(
+                    uri="file:///docs/notes.txt",
+                    mime_type="text/plain",
+                    text="notes body",
+                    meta={"layer": "inner-text"},
+                ),
+            ),
+            EmbeddedResource(
+                type="resource",
+                annotations=Annotations(audience=["user"]),
+                meta={"layer": "outer-image"},
+                resource=BlobResourceContents(
+                    uri="file:///img/icon.png",
+                    mime_type="image/png",
+                    blob=_PNG_B64,
+                    meta={"layer": "inner-image"},
+                ),
+            ),
+            EmbeddedResource(
+                type="resource",
+                annotations=Annotations(audience=["assistant"]),
+                meta={"layer": "outer-bin"},
+                resource=BlobResourceContents(
+                    uri="file:///bin/archive.pdf",
+                    mime_type="application/pdf",
+                    blob=_PDF_B64,
+                    meta={"layer": "inner-bin"},
+                ),
+            ),
+        ]
+    )
+    res_layered = await MCPTool(FixedResultClient(layered), remote).ainvoke(call)  # type: ignore[arg-type]
+    assert not res_layered.is_error and len(res_layered.content) == 3
+
+    text_part = res_layered.content[0]
+    assert isinstance(text_part, TextContent) and text_part.text == "notes body"
+    assert text_part.native == {
+        "resource": {
+            "uri": "file:///docs/notes.txt",
+            "mimeType": "text/plain",
+            "_meta": {"layer": "inner-text"},
+        },
+        "annotations": {"audience": ["assistant"]},
+        "_meta": {"layer": "outer-text"},
+    }
+
+    img_part = res_layered.content[1]
+    assert isinstance(img_part, ImageContent) and img_part.data == _PNG_B64
+    assert img_part.native == {
+        "resource": {
+            "uri": "file:///img/icon.png",
+            "mimeType": "image/png",
+            "_meta": {"layer": "inner-image"},
+        },
+        "annotations": {"audience": ["user"]},
+        "_meta": {"layer": "outer-image"},
+    }
+
+    bin_part = res_layered.content[2]
+    assert isinstance(bin_part, TextContent) and _PDF_B64 not in bin_part.text
+    assert bin_part.native == {
+        "resource": {
+            "uri": "file:///bin/archive.pdf",
+            "mimeType": "application/pdf",
+            "blob": _PDF_B64,
+            "_meta": {"layer": "inner-bin"},
+        },
+        "annotations": {"audience": ["assistant"]},
+        "_meta": {"layer": "outer-bin"},
+    }
+
+    # 8. Base64 validation boundary: official mcp 2.3.0 models accept raw non-base64
+    # strings, so conversion rejects malformed base64 as is_error=True without decoding.
+    for invalid_b64 in ("not!!!valid***base64", "abc", "====", f"{_PNG_B64}\n"):
+        for bad_block in (
+            MCPImageContent(type="image", data=invalid_b64, mime_type="image/png"),
+            MCPAudioContent(type="audio", data=invalid_b64, mime_type="audio/wav"),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri="file:///img/bad.png",
+                    mime_type="image/png",
+                    blob=invalid_b64,
+                ),
+            ),
+            EmbeddedResource(
+                type="resource",
+                resource=BlobResourceContents(
+                    uri="file:///bin/bad.bin",
+                    mime_type="application/octet-stream",
+                    blob=invalid_b64,
+                ),
+            ),
+        ):
+            bad_res = await MCPTool(
+                FixedResultClient(CallToolResult(content=[bad_block])), remote
+            ).ainvoke(call)  # type: ignore[arg-type]
+            assert bad_res.is_error
+            assert "base64" in bad_res.content[0].text.lower()  # type: ignore[union-attr]
+
+
+@_REQUIRES_MCP
+async def test_non_finite_float_overflow_and_recursive_schema_validation() -> None:
+    from mcp.types import CallToolResult
+    from mcp.types import TextContent as MCPTextContent
+    from mcp.types import Tool as RemoteTool
+
+    from autoagent.agent.mcp import MCPTool
+
+    class RecordingClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any] | None]] = []
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any] | None = None
+        ) -> CallToolResult:
+            self.calls.append((name, arguments))
+            return CallToolResult(
+                content=[MCPTextContent(type="text", text=json.dumps(arguments))]
+            )
+
+    # F1: JSON exponent overflow (1e400 / -1e400 / nested) must fail locally,
+    # never reach Policy or remote call, while finite scientific notation & large ints work.
+    client = RecordingClient()
+    num_tool = MCPTool(
+        client,  # type: ignore[arg-type]
+        RemoteTool(
+            name="num_op",
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number"},
+                    "big_int": {"type": "integer"},
+                },
+            },
+        ),
+    )
+    policy_seen: list[dict[str, Any]] = []
+    num_tool.policies.append(
+        lambda ctx: policy_seen.append(ctx.args) or ToolDecision(action="allow")
+    )
+
+    overflow_cases = [
+        '{"x": 1e400}',
+        '{"x": -1e400}',
+        '{"nested": {"items": [1, {"v": 1e309}]}}',
+        '{"nested": [-1e500]}',
+    ]
+    for idx, raw_args in enumerate(overflow_cases):
+        bad_call = LLMToolCall(call_id=f"ov-{idx}", name="num_op", arguments=raw_args)
+        with pytest.raises(ValueError, match="Non-finite JSON number"):
+            num_tool.parse_arguments(bad_call)
+        with pytest.raises(ValueError, match="Non-finite JSON number"):
+            await evaluate_tool_policy(num_tool, bad_call)
+        err_res = await num_tool.ainvoke(bad_call)
+        assert err_res.is_error
+        assert err_res.call_id == bad_call.call_id
+        assert err_res.name == bad_call.name
+        assert "Non-finite" in err_res.content[0].text  # type: ignore[union-attr]
+    assert policy_seen == []
+    assert client.calls == []
+
+    big_int = 10**100
+    valid_num_call = LLMToolCall(
+        call_id="num-ok",
+        name="num_op",
+        arguments=f'{{"x": -2.5e-4, "scale": 1e10, "big_int": {big_int}}}',
+    )
+    parsed_num = num_tool.parse_arguments(valid_num_call)
+    assert parsed_num == {"x": -2.5e-4, "scale": 1e10, "big_int": big_int}
+    assert (await evaluate_tool_policy(num_tool, valid_num_call)).action == "allow"
+    assert policy_seen == [parsed_num]
+    ok_num_res = await num_tool.ainvoke(valid_num_call)
+    assert not ok_num_res.is_error
+    assert client.calls == [("num_op", parsed_num)]
+
+    # F2: Unguarded cyclic $ref passes check_schema but triggers RecursionError during
+    # validation; parse_arguments raises distinct RuntimeError and ainvoke returns is_error=True.
+    cyclic_client = RecordingClient()
+    cyclic_tool = MCPTool(
+        cyclic_client,  # type: ignore[arg-type]
+        RemoteTool(
+            name="cyclic_op",
+            input_schema={
+                "type": "object",
+                "properties": {"x": {"$ref": "#/$defs/loop"}},
+                "$defs": {"loop": {"$ref": "#/$defs/loop"}},
+            },
+        ),
+    )
+    cyclic_call = LLMToolCall(call_id="cyc-1", name="cyclic_op", arguments='{"x": 1}')
+    with pytest.raises(
+        RuntimeError, match="Cannot validate tool arguments against schema"
+    ) as exc_info:
+        cyclic_tool.parse_arguments(cyclic_call)
+    assert isinstance(exc_info.value.__cause__, RecursionError)
+
+    cyclic_res = await cyclic_tool.ainvoke(cyclic_call)
+    assert cyclic_res.is_error
+    assert cyclic_res.call_id == "cyc-1"
+    assert cyclic_res.name == "cyclic_op"
+    assert "Cannot validate tool arguments against schema" in cyclic_res.content[0].text  # type: ignore[union-attr]
+    assert cyclic_client.calls == []
+
+    # F2: Legitimate recursive $ref schema (tree node) continues to work normally.
+    tree_client = RecordingClient()
+    tree_tool = MCPTool(
+        tree_client,  # type: ignore[arg-type]
+        RemoteTool(
+            name="tree_op",
+            input_schema={
+                "type": "object",
+                "$defs": {
+                    "node": {
+                        "type": "object",
+                        "properties": {
+                            "val": {"type": "integer"},
+                            "child": {"$ref": "#/$defs/node"},
+                        },
+                        "required": ["val"],
+                    }
+                },
+                "properties": {"root": {"$ref": "#/$defs/node"}},
+                "required": ["root"],
+            },
+        ),
+    )
+    tree_ok_call = LLMToolCall(
+        call_id="tree-ok",
+        name="tree_op",
+        arguments='{"root": {"val": 1, "child": {"val": 2, "child": {"val": 3}}}}',
+    )
+    expected_tree = {"root": {"val": 1, "child": {"val": 2, "child": {"val": 3}}}}
+    assert tree_tool.parse_arguments(tree_ok_call) == expected_tree
+    tree_ok_res = await tree_tool.ainvoke(tree_ok_call)
+    assert not tree_ok_res.is_error
+    assert tree_client.calls == [("tree_op", expected_tree)]
+
+    tree_bad_call = LLMToolCall(
+        call_id="tree-bad",
+        name="tree_op",
+        arguments='{"root": {"val": 1, "child": {"val": "not-an-int"}}}',
+    )
+    with pytest.raises(ValueError, match="Invalid tool arguments"):
+        tree_tool.parse_arguments(tree_bad_call)
+    tree_bad_res = await tree_tool.ainvoke(tree_bad_call)
+    assert tree_bad_res.is_error
+    assert len(tree_client.calls) == 1

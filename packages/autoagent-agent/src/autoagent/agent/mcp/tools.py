@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +44,13 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise ValueError(f"Duplicate JSON argument key: {key!r}")
         result[key] = value
     return result
+
+
+def _parse_finite_float(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number is not allowed: {raw}")
+    return value
 
 
 def _reject_non_finite(constant: str) -> Any:
@@ -145,6 +153,7 @@ class MCPTool:
         raw_args = json.loads(
             call.arguments,
             object_pairs_hook=_unique_object,
+            parse_float=_parse_finite_float,
             parse_constant=_reject_non_finite,
         )
         if not isinstance(raw_args, dict):
@@ -156,6 +165,10 @@ class MCPTool:
         except self._unresolvable_error as exc:
             raise ValueError(
                 f"Cannot validate tool arguments: unresolvable schema reference ({exc})"
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Cannot validate tool arguments against schema ({type(exc).__name__}): {exc}"
             ) from exc
         if errors:
             details = "; ".join(
@@ -171,8 +184,13 @@ class MCPTool:
             arguments = self.parse_arguments(call)
         except json.JSONDecodeError as exc:
             return _error_result(call, f"Invalid tool arguments JSON: {exc}")
-        except ValueError as exc:
+        except (ValueError, RuntimeError) as exc:
             return _error_result(call, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            return _error_result(
+                call,
+                f"Cannot validate tool arguments ({type(exc).__name__}): {exc}",
+            )
 
         try:
             remote_result = await self._client.call_tool(

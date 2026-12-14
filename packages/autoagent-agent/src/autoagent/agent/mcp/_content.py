@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -22,6 +23,15 @@ if TYPE_CHECKING:
     from mcp.types import CallToolResult
 
 
+_BASE64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}", re.ASCII)
+
+
+def _validate_base64(value: str, label: str) -> str:
+    if len(value) % 4 != 0 or _BASE64_RE.fullmatch(value) is None:
+        raise ValueError(f"MCP {label} must be valid standard base64.")
+    return value
+
+
 def _raw_dict(value: Any) -> dict[str, Any]:
     if hasattr(value, "model_dump"):
         dumped = value.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -37,6 +47,23 @@ def _block_native(
 ) -> dict[str, JsonValue] | None:
     extra = {key: value for key, value in block.items() if key not in exclude}
     return extra or None
+
+
+def _embedded_native(
+    resource: dict[str, Any],
+    block_extra: dict[str, JsonValue] | None,
+    *,
+    exclude_key: str | None = None,
+) -> dict[str, JsonValue]:
+    res_payload: dict[str, JsonValue] = (
+        {key: value for key, value in resource.items() if key != exclude_key}
+        if exclude_key is not None
+        else dict(resource)
+    )
+    native: dict[str, JsonValue] = {"resource": res_payload}
+    if block_extra:
+        native.update(block_extra)
+    return native
 
 
 def _convert_resource(block: dict[str, Any]) -> LLMContent:
@@ -63,42 +90,34 @@ def _convert_resource(block: dict[str, Any]) -> LLMContent:
         text = resource["text"]
         if not isinstance(text, str):
             raise ValueError("MCP text resource 'text' must be a string.")
-        res_native: dict[str, JsonValue] = {
-            key: value for key, value in resource.items() if key != "text"
-        }
-        if block_extra:
-            res_native.update(block_extra)
-        return TextContent(text=text, native=res_native or None)
+        return TextContent(
+            text=text,
+            native=_embedded_native(resource, block_extra, exclude_key="text"),
+        )
 
     blob = resource["blob"]
     if not isinstance(blob, str):
         raise TypeError("MCP blob resource 'blob' must be a base64 string.")
+    _validate_base64(blob, "blob resource 'blob'")
     mime = raw_mime or "application/octet-stream"
     media_type = mime.split(";", 1)[0].strip().lower()
 
     if media_type.startswith(("image/", "audio/", "video/")):
-        media_native: dict[str, JsonValue] = {
-            key: value for key, value in resource.items() if key != "blob"
-        }
-        if block_extra:
-            media_native.update(block_extra)
+        media_native = _embedded_native(resource, block_extra, exclude_key="blob")
         if media_type.startswith("image/"):
-            return ImageContent(data=blob, mime_type=mime, native=media_native or None)
+            return ImageContent(data=blob, mime_type=mime, native=media_native)
         if media_type.startswith("audio/"):
-            return AudioContent(data=blob, mime_type=mime, native=media_native or None)
-        return VideoContent(data=blob, mime_type=mime, native=media_native or None)
+            return AudioContent(data=blob, mime_type=mime, native=media_native)
+        return VideoContent(data=blob, mime_type=mime, native=media_native)
 
     # Other valid binary resource: describe without putting raw base64 into model text,
     # and preserve the full original resource payload in native so nothing is lost.
-    binary_native: dict[str, JsonValue] = {"resource": dict(resource)}
-    if block_extra:
-        binary_native.update(block_extra)
     return TextContent(
         text=(
             f"Embedded binary resource cannot be displayed directly "
             f"(uri={uri}, mimeType={mime})."
         ),
-        native=binary_native,
+        native=_embedded_native(resource, block_extra),
     )
 
 
@@ -114,9 +133,7 @@ def _convert_resource_link(block: dict[str, Any]) -> TextContent:
     return TextContent(text="; ".join(parts), native=dict(block))
 
 
-def convert_content_block(value: Any) -> LLMContent:
-    """Convert one MCP content block into an existing AutoAgent LLMContent part."""
-    block = _raw_dict(value)
+def _convert_block(block: dict[str, Any]) -> LLMContent:
     kind = block.get("type")
     if kind == "text":
         text = block.get("text")
@@ -131,6 +148,7 @@ def convert_content_block(value: Any) -> LLMContent:
         mime = block.get("mimeType")
         if not isinstance(data, str) or not isinstance(mime, str) or not mime:
             raise ValueError(f"MCP {kind} content missing valid 'data' or 'mimeType'.")
+        _validate_base64(data, f"{kind} content 'data'")
         native = _block_native(block, exclude=frozenset({"type", "data", "mimeType"}))
         if kind == "image":
             return ImageContent(data=data, mime_type=mime, native=native)
@@ -140,6 +158,11 @@ def convert_content_block(value: Any) -> LLMContent:
     if kind == "resource_link":
         return _convert_resource_link(block)
     raise ValueError(f"Unsupported MCP content block type: {kind!r}.")
+
+
+def convert_content_block(value: Any) -> LLMContent:
+    """Convert one MCP content block into an existing AutoAgent LLMContent part."""
+    return _convert_block(_raw_dict(value))
 
 
 def convert_call_tool_result(
@@ -155,7 +178,12 @@ def convert_call_tool_result(
     else:
         raise ValueError("MCP CallToolResult 'content' must be a list.")
 
-    content: list[LLMContent] = [convert_content_block(block) for block in raw_blocks]
+    content: list[LLMContent] = [
+        _convert_block(block)
+        if isinstance(block, dict)
+        else convert_content_block(block)
+        for block in raw_blocks
+    ]
     is_error = bool(raw.get("isError", False))
 
     mcp_native: dict[str, JsonValue] = {}
