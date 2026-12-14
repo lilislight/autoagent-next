@@ -457,3 +457,13 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 后果：直接替换旧 API，不保留兼容层或旧 JSON 迁移；历史报告、需求与验收事实保留，旧接口以新需求为准。Host 默认承担统一 Codec，但 Core 不依赖 Host。保留 Phase 4.4 稳定边界及其余执行、恢复和数据所有权语义。
 
 依据：[DESIGN §12.2–12.4](DESIGN.md#122-runtime-event-与-event-handler)、[Core External Interface Simplification](requirements/CORE-EXTERNAL-INTERFACE.md)。
+
+## DEC-039 — 跨平台实际时间与协作式定时
+
+状态：2026-12-14 负责人确认以最简单方案修复正确性问题；待实现、Review 与最终验收。
+
+决策：Python 3.12+ 跨平台实际经过时间、Timeout/Retry 期限使用标准库高精度单调时钟，asyncio timer 仅用于等待、唤醒和协作取消；只有实际到期才允许 Core 发起超时取消或准入 Retry。保持原有时间预算、事件和恢复契约，允许真实零耗时，不引入 ClockProvider、平台专用时钟、定时器框架或抢占执行。Event 绝对时间戳和跨进程恢复仍使用墙钟；Checkpoint 公开结构不变。
+
+原因：Windows CPython 3.12 GetTickCount64 粒度可导致短任务耗时为零、同步迟到结果被接受；asyncio timer 与 Stream deadline 检查也可能不一致，吞取消后执行 finish。统一实际期限判断既修复错误，也可减少混合时钟域转换。保留标准库取消管理，采用最小实现，不借机优化无关路径。
+
+依据：[专项维护需求](requirements/CORE-TIMING-CORRECTNESS.md)、DESIGN §6.5、§12.2、§12.4；不改变 DEC-015、DEC-031、DEC-038 的业务语义。

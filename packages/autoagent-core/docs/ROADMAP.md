@@ -215,3 +215,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### Core External Interface Simplification（定向维护）
 
 **状态：已验收（负责人于 2026-12-13 确认）。** 最终源码 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`，生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`。基线 main `e85a0dce73f586b83d3f0740a790d8297c6baae4`；开发分支 `core-external-interface`。删除 Core Codec、EventSink、LoggingEventSink，改为原生 Checkpoint、原生 Event 和独立同步 Handler；不引入新的恢复功能，不改变已验收执行语义。当前契约见 DESIGN §12.2–12.4、DEC-038、[Core External Interface Simplification](requirements/CORE-EXTERNAL-INTERFACE.md)。R1/R2 缺失必要 Input 恢复校验已修复，共享 Runtime 挂起输入保留规则，保持合法释放语义。实现方报告基线复现 17 失败、13 合法对照通过，修复后 30 定向、160 相关回归、Core/workspace 各 826 passed，隔离无 Pydantic 821 passed/5 skipped、含 Pydantic 826 passed，lint、变更文件格式、diff、构建通过；全仓 Markdown 代码块格式差异 9 份。初版 33 项执行相对耗时中位数 +0.63%、Off −0.03%，业务摘要与 Event 数量一致；原生 Checkpoint 与旧 JSON 成本边界不同，最终修复未重新测量。详见 [实现报告](reports/REPORT-CORE-EXTERNAL-INTERFACE.md)、[修复报告](reports/REPORT-CORE-EXTERNAL-INTERFACE-REVIEW-FIX.md)、[最终验收](reviews/CORE-EXTERNAL-INTERFACE-ACCEPTANCE.md)。负责人授权合入 main，后续 Core 在 core-dev 开发，Host / Agent 仍通过 main 同步，不在本次合并内迁移其他包。
+
+### Core Timing Correctness（跨平台定向维护）
+
+**状态：最小修复方向已确认，待实现、三平台验证、Review 及负责人验收。** 基线 `eca12dd941381ff78f6e52a8b0f382b7534ce904`，开发分支 `core-dev`。Agent CommandTools 三轮 CI 暴露 Windows Core 的 C1 耗时零值测试、C2 同步迟到结果、C3 吞取消后 Stream finish。统一高精度实际计时和期限判断，保留公共契约，按实际影响修复直接相关 Retry/Checkpoint 路径；不扩展功能、不重新设计执行器。见 [维护需求](requirements/CORE-TIMING-CORRECTNESS.md)、DEC-039。独立 Core 三平台验证后另经授权合入 main，agent-rebuild 经 main 同步后验证现有 SDK CI。

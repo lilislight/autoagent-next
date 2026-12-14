@@ -165,7 +165,7 @@ Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Joi
 
 RetryPolicy 的 max_attempts 包含第一次；retry_on 控制可重试的异常类型，backoff_seconds 是两次 Attempt 的实际经过时间间隔。可重试的 Operator/Timeout 失败不会立即成为最终 Node error。Core 执行协议违规、Hook、聚合等错误保持既有不可重试语义。重试从 Entry 开始并复用固定的语义只读 Unit input 和完整执行预算；Context 为实时读取，不保证不同 Attempt 观察相同 Context，不从失败续体开始；旧 Suspension 失效。
 
-Backoff 不属于执行时间。暂停期间继续经过，到期后在允许执行时立即具备重试资格；未到期只等待剩余时间。稳定边界不保留活跃 timer。同一 owning event loop 内可采用单调时钟；Checkpoint 使用可跨进程恢复的时间表示，卸载期间 Backoff 继续经过，加载时重建当前 loop 的 deadline，不直接复用旧单调时钟原点。
+Backoff 不属于执行时间。暂停期间继续经过，到期后在允许执行时立即具备重试资格；未到期只等待剩余时间。稳定边界不保留活跃 timer。Core 使用标准库高精度单调时钟（perf_counter_ns）判断实际经过时间及 Timeout/Backoff deadline；asyncio 仅提供协作式等待、唤醒与取消，唤醒可能早于或晚于真实 deadline，提前唤醒不得提前取消或准入 Retry。Checkpoint 继续使用可跨进程恢复的相对时间，卸载期间 Backoff 继续经过，加载时重建本地 deadline，不直接复用旧单调时钟原点。
 
 TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocation。
 
@@ -181,7 +181,7 @@ TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocat
 | 普通最终 Output 接受及结算 | 否 |
 | Suspension 返回后的控制协议校验及登记 | 否 |
 
-累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。在 Handler/Stream 执行阶段，已超过实际执行 deadline 的普通业务异常按 Timeout 归类；Core 产生的 RuntimeAPI 契约违规保持契约失败且不重试，已确定的其他契约错误维持原分类。真实 Core 缺陷和 native cancellation 保留传播语义，不因超时而吞掉。
+累计预算不因 Resume 重置；Retry 才开始新预算。已超出执行预算不能接受普通完成或挂起。同步执行无法被强制中断，按实际 deadline 判定；未超时时用户自己抛出的 TimeoutError 保留原业务异常语义。在 Handler/Stream 执行阶段，已超过实际执行 deadline 的普通业务异常按 Timeout 归类；Core 产生的 RuntimeAPI 契约违规保持契约失败且不重试，已确定的其他契约错误维持原分类。真实 Core 缺陷和 native cancellation 保留传播语义，不因超时而吞掉。实际 deadline 到达后不得接受迟到结果或开始后续 Stream 业务消费/规约，必要的迭代器清理仍须完成；不得以 timer 未触发或业务捕获取消为理由接受迟到结果。无需抢占同步执行，不引入额外执行模式。
 
 **验收对齐：** 依据 R1/R3/R7 的修复与 Phase 3.1 最终验收，Handler/Stream 执行结束时结算预算，普通最终 Output 接受及 Suspension 控制协议校验均在预算之外；合法控制结果才登记挂起，不额外校验业务载荷。此规则替代历史 PHASE3.1.md §10 中将 Suspension 校验计入预算的条款。外部业务挂起的等待期限不属于 Attempt Timeout，由外部系统决定何时提供合法 Response。
 
@@ -376,7 +376,7 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 
 - Invocation 独立接收可选同步 runtime_event_handler、user_event_handler（默认 None），以及 runtime_event_level（默认 standard）。对应 Handler 缺省即关闭采集；Level 仅有 Basic/Standard/Full，未绑定 Runtime Handler 时不生效；Basic 记录整体执行路径、关键错误及挂起/响应，Standard 增加实际 OperatorCall、自定义 Hook、内部时间，Full 在 Standard 基础上增加业务 Data。共享 Handler 合法，各 Invocation 独立序号与统计。
 - Event 公共结构为 invocation_id、sequence、event_type、timestamp、timing、payload、data。没有独立 Event ID 或 Call ID。Occurrence、Scope、Unit index、Attempt、Segment、Handler 标识实际工作；不单独记录 Unit/Attempt/Segment 生命周期。payload 是非业务语义，data 仅 Full，直接表示相应业务对象。OutputBound 仅记录实际提交的 Context 修改，不保存完整 Context。
-- 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。单调时钟记录实际时间，区分日志开销，不调整既有 Timeout/Retry 或使用虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
+- 时间戳统一绝对时间；Timing 包含适用的 elapsed_ns、execution_ns、queue_ns、event_overhead_ns、backoff_ns。高精度单调时钟（perf_counter_ns）记录实际时间，真实零耗时合法，区分日志开销，不改变既有 Timeout/Retry 语义或引入生产虚拟时钟；当前 Event 尚未发生的交付成本不计入自己的统计。
 - 记录 24 种 Event（Basic 17 种）。Invocation 独立生命周期事件；Node 仅实际开始、完成、失败、取消；不记录 Ready/Blocked/Skip、pausing/cancelling 或独立 Loop/Watch 生命周期。RoutingResolved 合并一次路由的真实判断及提交事实，EdgeFailed/SchedulerFailed 独立真实错误。OperatorCallSuspended 合并调用结束与登记，SuspensionResponded 对原子接受批次只记一次。自定义 Hook 单条结果；默认聚合和逐 Stream Chunk 不记录。
 - 在采集前判断 Level，每条 Event 生成后立即同步交付，无 Core 缓存、异步 worker、ACK 或 retry。普通 Event Handler 异常隔离并尽力独立报告，继续执行与后续交付；不将其归为业务失败。同步 Event Handler 可以阻塞真实执行。存储及缓冲由外部负责。
 - Event 构造时完成 Core 私有结构的必要转换；公开 RuntimeEvent、RuntimeEventTiming、ErrorInfo 等公开类型可直接交付，业务 data 原生引用保持不变。缺失 data 与显式 None 必须可由公开契约区分，不要求消费者处理私有哨兵。直接交付 Event 对象，不提供 to_json/from_json、to_record/from_record 或额外 Record 层。需要稳定历史内容的外部 Handler 在同步接收时编码或自行隔离，再缓冲/异步写入；延迟处理由外部负责。不保留历史、不延长正常业务驻存。Off 不创建日志专用状态/对象或读取日志时钟；Basic 不为普通 Map Unit 逐一记录。执行、控制、失败、数据所有权契约不因日志改变。
