@@ -1,6 +1,6 @@
 # AutoAgent Agent — Phase 4.2 CommandTools
 
-> 状态：设计已确认，待实现与验收（2026-12-14）。
+> 状态：已独立验收（2026-12-14），最终代码基线 `999e00c3564a7ebe9d0cd79c0f409d5bb4604d42`；见 [最终验收](../reviews/PHASE4.2-ACCEPTANCE.md)。Windows Core 独立问题不阻塞本组件验收，整个 SDK 三平台验收仍待修复（AD-015）。
 > 开发分支：agent-rebuild；设计起点 `f2edd00e8e6b433756ad6fed01c5bf5d1a7de1fe`（Phase 1–3、4.1 已验收）。实现前同步最新远程分支。
 > V2 固定参考：[lilislight/AutoAgent@63a22a0](https://github.com/lilislight/AutoAgent/tree/63a22a0bb1fbd63c7c5ce59cc05e3af4384bd81f/autoagent/agent/execution)。§9 指明具体复用代码。遵守 DESIGN §7–8、AD-014、AD-013 及根/包 AGENTS.md。
 
