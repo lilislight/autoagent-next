@@ -3,7 +3,7 @@
 - 日期：2026-12-14
 - 分支：agent-rebuild；代码基线：`4e4ff004148cbdee90e7097dd9b185536349b262`
 - 对照 [PHASE4.2.md](../requirements/PHASE4.2.md)、DESIGN §8.5、AD-013/014、根及包 AGENTS.md。
-- 状态：**架构审查通过；三个局部问题修复后复验，暂未验收。**
+- 状态：**架构审查通过；F1–F3 局部修复及 Linux/macOS/Windows 三平台实测后复验，暂未验收。**
 
 ## 1. 总体结论
 
@@ -33,7 +33,7 @@
 
 这会使 env={"PATHEXT": ...} 覆盖不生效，并在调用 cwd 与宿主 cwd 不同、存在同名程序时选中错误文件或返回相对路径，违反 §4 有效环境与 cwd 契约。此为标准库源码级结论，不声称已在 Windows 实机复现。
 
-最小修复：只针对 Windows 查找边界，使用本次实际 cwd、有效 PATH/PATHEXT 及正常平台后缀语义，返回实际绝对候选；不要通过临时 os.chdir 或修改 os.environ 来适配 which，也不要引入通用 Shell/程序解析引擎。POSIX 继续复用成熟标准库。测试不同父/子 cwd 的同名程序、环境 PATHEXT 覆盖；有 Windows 实机则执行，否则明确未实机验证，允许针对候选生成做少量平台可控测试，不伪造 Windows 验收。不禁止已有合法批处理/直接 argv 或扩展路径。
+最小修复：只针对 Windows 查找边界，使用本次实际 cwd、有效 PATH/PATHEXT 及正常平台后缀语义，返回实际绝对候选；不要通过临时 os.chdir 或修改 os.environ 来适配 which，也不要引入通用 Shell/程序解析引擎。POSIX 继续复用成熟标准库。测试不同父/子 cwd 的同名程序、环境 PATHEXT 覆盖；须纳入下文三平台 CI 的 Windows 实际执行验证；允许少量平台可控单元测试补充候选生成覆盖，但不得代替实机验证。不禁止已有合法批处理/直接 argv 或扩展路径。
 
 ### F3（中）：初始 stdin 在发送结束后仍被完成记录持有
 
@@ -47,6 +47,36 @@
 
 Review Agent 实际核对固定源码、测试、正式需求、实现报告和上述 CPython 3.12 shutil.which 源码；在本地运行 F1 最小真实脚本复现（Python 3.13.5）。本地 git ls-remote 因 GitHub DNS 无法解析，未独立 checkout 或执行完整 pytest/benchmark；Windows/macOS 未实机验证。F2 源码确认与实机测试应区分。POSIX 脱离进程组、Windows 已失去父进程关系的后代清理仍为需求已确认边界，不以此要求重写整个生命周期。
 
-## 4. 修复交付
+## 4. 跨平台支持与 CI 验收（负责人补充确认，2026-12-14）
 
-只修改 F1–F3 的必要实现、相应包内测试、报告；保留其余契约。不要新增架构、依赖、规则、PTY、全局环境修改、临时 Core Workflow 或 arbitrary 输入限制。运行针对性测试、Agent/隔离包、workspace pytest、lint/format、受影响示例，针对 F3 记录必要的输入保留验证；若涉及性能路径则复跑相关已有 benchmark。明确 Windows 未实机事项，不将平台模拟描述成实机通过。更新 REPORT-PHASE4.2-COMMAND-TOOLS.md 并提交 agent-rebuild，等待 Review/负责人验收，不自行修改正式需求、DESIGN、DECISIONS、ROADMAP 或接受状态。
+AutoAgent SDK 的目标平台为 Linux、macOS、Windows，而非仅 Coding Agent 当前使用的 Linux 开发环境。本轮负责人确认，在 F1–F3 修复之外建立长期跨平台 CI。当前 Linux 测试报告不是三平台兼容性证明。保持平台差异在实际需要的少量内部实现中，不为此引入 Environment、Backend Protocol、平台专用 Python 依赖或强制 WSL/Docker。
+
+### 4.1 兼容性边界及检查
+
+- 通用：Python 3.12+ 标准库、asyncio subprocess、合并输出管道、stdin、Cursor、超时、取消和实例资源清理均应可在三平台正常工作。Windows 使用支持 subprocess 的事件循环（默认 Proactor）；不强制支持 SelectorEventLoop，不修改宿主全局事件循环策略。
+- Linux/macOS：默认 Bash（若可用），POSIX 进程组清理；检查显式程序路径、符号链接与 ..、继承管道、正常退出和取消。不得依赖 /proc、Linux 专属可执行文件、GNU 命令扩展或固定 /bin 路径实现 SDK 通用逻辑。测试优先 sys.executable、pathlib、临时目录与标准库；平台专属测试按真实能力限定。
+- Windows：默认优先 PowerShell 7，再尝试 Windows PowerShell 5.1；检查有效 cwd、PATH、PATHEXT、大小写不敏感的环境覆盖、含空格/Unicode 的路径与 argv、初始和后续 stdin、合并输出、UTF-8 Shell 初始化、超时/终止/关闭及系统自带 taskkill 的实际行为。可用的两种 PowerShell 分别测试，缺失时如实说明；缺少 Shell 不影响直接 argv。允许非 UTF-8 原生程序输出使用 replacement，不承诺任意程序编码无损。
+- POSIX 普通受管进程组清理和 Windows best-effort 树清理按 PHASE4.2 既有边界验收；不要求对主动逃逸或已丢失父进程关系的后代提供新保证。Windows symlink/junction 能力受实际权限及系统配置影响，不以模拟测试替代可用能力下的实际测试。
+- 同时检查已验收 FileTools 的路径、链接、编码、原子替换、复制/移动/删除等平台敏感行为；保持现有合法用法及契约。不得为了 CI 通过而禁用正常功能、泛化 skip/xfail、吞掉异常或放宽断言。
+
+### 4.2 长期 GitHub Actions 工作流
+
+在仓库现有 CI 中补充三平台测试，若没有合适工作流则新增 .github/workflows/sdk-cross-platform.yml。先检查已有工作流，避免重复建设。本次明确授权修改必要 GitHub Actions 配置及相关测试；不涉及部署、发布、凭证、外部服务或重新规划其他模块。
+
+- matrix.os: ubuntu-latest、macos-latest、windows-latest；fail-fast: false；先使用 Python 3.12（SDK 最低支持版本），暂不扩大为所有 Python 版本组合。记录实际 runner OS、Python/uv 版本。
+- 使用 GitHub 托管 runner、checkout 与 uv 官方 setup-uv action；使用现有 uv.lock，uv sync --locked --all-packages，不安装额外 OS 专属 Python 依赖。工作流使用跨平台命令，不假定默认 shell 是 Bash。
+- 触发至少覆盖 push 到 agent-rebuild/main 及面向 main 的 pull_request，支持 workflow_dispatch 手动验证；最小必要 permissions: contents: read，合理 job timeout。与已有 CI 约定协调，不改变分支保护或其他工作流。
+- 每个平台运行 uv run pytest packages/autoagent-core/tests packages/autoagent-agent/tests；至少运行独立 commands.py、file_tools.py 示例（其他独立示例可一并运行）。保留 Linux 完整 workspace、Agent 隔离包、lint/format、构建等现有验收要求。三平台矩阵不新增根 tests/ 临时 Core Workflow。
+- 尽可能让 F1–F3 的真实回归进入正常包测试，尤其 F2 必须在 Windows runner 上验证不同宿主/子进程 cwd、有效 PATH/PATHEXT 及实际选中的程序，而非仅模拟 os.name。合法平台差异使用窄条件与明确理由，报告各平台 passed/skipped/failed 及原因。优先复用现有测试，不建立新测试框架。
+
+### 4.3 通过标准与范围控制
+
+F1–F3 修复、三平台实际 CI 运行及结果为本轮验收依据。记录对应代码提交、每个平台 job/run URL、测试通过数与跳过理由。不能把 CI 文件已写、任务 queued/in_progress、Linux 本地测试通过或平台模拟测试写成三平台已通过。
+
+如果 CI 暴露 CommandTools 或 FileTools 的真实跨平台问题，允许最小范围修复并补充包内回归，保留现有行为，不进行架构重构。若发现 Core 或其他已验收模块的独立缺陷，先定位、报告具体问题及复现证据，不擅自改动 Core 公共契约或开展无关重构；需要独立修复的事项由负责人决定。任何平台失败或无法运行 CI（例如 workflow 权限、额度、runner 不可用）应明确列为尚未验证/待处理，不得自行宣布验收。
+
+## 5. 修复交付
+
+完成 F1–F3、上述三平台 CI 工作流及必要的跨平台回归/局部修复。保留原有公共契约，不新增架构、依赖、Rules、PTY、全局环境修改、临时 Core Workflow 或任意输入限制。运行针对性测试、Agent/隔离包、workspace pytest、lint/format、受影响示例、构建；针对 F3 记录必要的输入保留验证，若涉及性能路径则复跑相关已有 benchmark。
+
+提交代码与工作流至 agent-rebuild，实际触发并检查三平台 CI；若发现范围内失败，修复后重新验证。更新 REPORT-PHASE4.2-COMMAND-TOOLS.md，记录修复内容、所有实际执行证据、三平台结果及未解决问题。不要修改正式需求、DESIGN、DECISIONS、ROADMAP、AGENTS.md 或其他阶段验收状态；不要合并 main 或自行宣布验收。交付后等待 Review/负责人确认。
