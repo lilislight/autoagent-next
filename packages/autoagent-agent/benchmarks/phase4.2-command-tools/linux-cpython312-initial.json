@@ -1,0 +1,58 @@
+{
+  "environment": {
+    "base_revision": "ed263b2",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "cpus": 4,
+    "source_sha256": {
+      "__init__.py": "b40492ec384fbb5914eef9185cf6dd950c83d5ddd47aa48fdb494b6183169ada",
+      "_file_content.py": "e08458a1d1e3b7b2c5681441dbc50bb32cd696ea1d7e0e615417d3a454964c70",
+      "_file_io.py": "4a88aa2fdcfe46324101dc47e63692ed4fca21058b9de4cb9f8bf63fa3cf31b1",
+      "_file_manage.py": "e24a5cb23c37b8aa1c1bb0d7e215fc178b241098a067816c8f1ad59629cb0990",
+      "_file_search.py": "f958c79428fad14a5b84eb7025c2151ca92c43cb09d5436bf3b3b5024d345d09",
+      "_process.py": "99c1220cbc888daede6e4738f18d198c09c810917cd2e70448ba939799058cbe",
+      "commands.py": "d9b91dc1ef11a97dfdd23699ddd9d8c50dd0884dc3a2b81351e76d5ef04db954",
+      "files.py": "038a088ec9aa4373addaafdbc7c40c6322acc285f7158bcfd4d59e9ca9cc0764"
+    },
+    "repeats": 3,
+    "warmups": 1
+  },
+  "results": {
+    "large_output_16mib": {
+      "samples_ms": [
+        41.357,
+        47.091,
+        39.565
+      ],
+      "median_ms": 41.357,
+      "python_peak_bytes": 2641274,
+      "total_output_bytes": 16777216,
+      "retained_bytes": 1048576,
+      "retained_start": 15728640,
+      "truncated": true
+    },
+    "concurrent_8x1mib": {
+      "samples_ms": [
+        38.654,
+        37.644,
+        36.545
+      ],
+      "median_ms": 37.644,
+      "python_peak_bytes": 4271053,
+      "concurrency": 8,
+      "total_output_bytes": 8388608,
+      "retained_bytes": 2097152
+    },
+    "paginated_read_1mib": {
+      "samples_ms": [
+        17.62,
+        16.928,
+        17.901
+      ],
+      "median_ms": 17.62,
+      "python_peak_bytes": 1495126,
+      "pages": 21,
+      "read_bytes": 1048576
+    }
+  }
+}
