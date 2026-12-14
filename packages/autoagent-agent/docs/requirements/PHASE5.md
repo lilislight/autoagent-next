@@ -1,6 +1,6 @@
 # AutoAgent Agent — Phase 5 MCP Integration
 
-> 状态：负责人确认设计，待实现与验收（2026-12-14）。
+> 状态：已独立验收（2026-12-14），最终代码基线 `81bea5cf7825f501d2b5725234019dff7f1091a8`；见 [最终验收](../reviews/PHASE5-ACCEPTANCE.md)。
 > 分支：agent-rebuild；设计基线 e38223242755eae245d7de0f71c41e48223aa677；Phase 1–4.2 已验收。实现前同步最新远程分支。
 > 依据 DESIGN §6、§9、AD-013/015/016，根及包 AGENTS.md。
 
