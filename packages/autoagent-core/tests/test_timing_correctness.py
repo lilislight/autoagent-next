@@ -3,6 +3,7 @@
 import asyncio
 import time
 from collections.abc import AsyncIterator, Iterator
+from typing import cast
 
 import pytest
 
@@ -534,5 +535,100 @@ async def test_async_stream_cleanup_respects_when_timeout_is_confirmed(
         expected.extend(("exhausted", "finish"))
     expected.append("close started")
     if expires_in != "close":
+        expected.append("close completed")
+    assert calls == expected
+
+
+@pytest.mark.parametrize(
+    ("scenario", "expected_error"),
+    [
+        ("init-business", ("timeout", "UnitTimeoutError")),
+        ("init-protocol", ("operator_contract", "ContractError")),
+        ("undeclared", ("operator_contract", "ContractError")),
+        ("external-cancel", None),
+    ],
+    ids=["init-business", "init-protocol", "undeclared", "external-cancel"],
+)
+async def test_async_cleanup_before_reducer_respects_expired_timeout(
+    monkeypatch, scenario, expected_error
+):
+    now = time.perf_counter_ns()
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: now)
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+    early = wake_first_timer_early(monkeypatch)
+    close_started, release_close = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def close():
+        calls.append("close started")
+        close_started.set()
+        await release_close.wait()
+        calls.append("close completed")
+
+    class Source:
+        def __aiter__(self):
+            nonlocal now
+            calls.append("init")
+            now += 20 * SECOND
+            if scenario == "init-protocol":
+                return object()
+            raise ValueError("iterator initialization failed")
+
+        async def __anext__(self):
+            pytest.fail("An invalid iterator must not be consumed.")
+
+        async def aclose(self):
+            await close()
+
+    def open_stream() -> AsyncIterator[int]:
+        return Source()
+
+    async def undeclared() -> int:
+        nonlocal now
+
+        async def chunks():
+            try:
+                yield 7
+            finally:
+                await close()
+
+        source = chunks()
+        await anext(source)
+        calls.append("undeclared")
+        now += 20 * SECOND
+        return cast(int, source)
+
+    class Reducer(Last):
+        def initial(self, ctx: StreamContext) -> int:
+            pytest.fail("Initialization must fail before the Reducer runs.")
+
+    if scenario == "undeclared":
+        graph = single(Operator("chunks", undeclared), timeout=TimeoutPolicy(10))
+    else:
+        graph = single(
+            Operator("chunks", open_stream),
+            stream=Stream(Reducer()),
+            timeout=TimeoutPolicy(10),
+        )
+    invocation = Invocation(graph)
+    async with asyncio.timeout(2):
+        driving = asyncio.create_task(invocation.run())
+        await close_started.wait()
+        if scenario == "external-cancel":
+            driving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await driving
+            assert invocation.result.state.status == "cancelled"
+            assert not invocation.result.errors
+        else:
+            await asyncio.sleep(0)
+            release_close.set()
+            result = await driving
+            assert result.state.status == "failed" and result.outputs == {}
+            assert [(err.phase, err.type) for err in result.errors] == [expected_error]
+
+    assert early
+    expected = ["undeclared" if scenario == "undeclared" else "init", "close started"]
+    if scenario != "external-cancel":
         expected.append("close completed")
     assert calls == expected

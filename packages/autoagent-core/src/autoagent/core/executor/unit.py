@@ -215,7 +215,7 @@ async def _invoke(
         try:
             stream = aiter(result) if kind == "async" else iter(result)
         except Exception as exc:
-            await _close_stream(result, kind, suppress=True)
+            await _close_stream(result, kind, stop_timeout_if_due, suppress=True)
             # A traceback from inside initialization distinguishes a Python
             # method's business error from a rejection by iter/aiter itself.
             if isinstance(exc, TypeError) and exc.__traceback__.tb_next is None:
@@ -224,7 +224,7 @@ async def _invoke(
                 ) from exc
             raise _handler_failure(exc) from exc
         except asyncio.CancelledError:
-            await _close_stream(result, kind, suppress=True)
+            await _close_stream(result, kind, stop_timeout_if_due, suppress=True)
             raise
         del result
         return await _reduce(
@@ -254,7 +254,7 @@ async def _invoke(
             or inspect.isasyncgen(result)
         )
     ):
-        await _close_stream(result, None, suppress=True)
+        await _close_stream(result, None, stop_timeout_if_due, suppress=True)
         raise ExecutionFailure(
             "operator_contract",
             ContractError("Operator returned an undeclared awaitable or stream."),
@@ -320,9 +320,7 @@ async def _reduce(
         failed = False
         return result
     finally:
-        if kind == "async" and stop_timeout_if_due is not None:
-            stop_timeout_if_due()
-        await _close_stream(source, kind, suppress=failed)
+        await _close_stream(source, kind, stop_timeout_if_due, suppress=failed)
 
 
 async def _consume_checked(
@@ -356,10 +354,16 @@ async def _consume_checked(
 
 
 async def _close_stream(
-    source: Any, kind: StreamKind | None, *, suppress: bool
+    source: Any,
+    kind: StreamKind | None,
+    stop_timeout_if_due: Callable[[], None] | None,
+    *,
+    suppress: bool,
 ) -> None:
     try:
         if kind != "sync" and (aclose := getattr(source, "aclose", None)) is not None:
+            if stop_timeout_if_due is not None:
+                stop_timeout_if_due()
             await aclose()
         elif (close := getattr(source, "close", None)) is not None:
             close()
