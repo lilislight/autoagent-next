@@ -3,7 +3,7 @@
 - 日期：2026-12-14；分支 agent-rebuild。
 - 审查提交 `2661cf1681ad01280b0fb86afde3abbd9f7bc560`；实际生产实现 `372738467bd745a4a5b0e54bd515a18a628ef4cc`；CI 基线 `a08920232fbab807f983f9cd197d7428477ab635`。CI 基线至审查提交仅新增报告。
 - 依据 [PHASE6.md](../requirements/PHASE6.md)、DESIGN §10、AD-013/015/017、[实现报告](../reports/REPORT-PHASE6-SKILLS.md)。
-- **结论：F1、F2 修复复审通过，建议独立验收，待负责人确认。**
+- **结论：负责人确认独立验收（2026-12-14）；见 [最终验收](PHASE6-ACCEPTANCE.md)。**
 
 ## 1. 架构与实现
 
