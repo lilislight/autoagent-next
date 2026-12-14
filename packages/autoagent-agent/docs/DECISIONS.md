@@ -89,3 +89,11 @@ AD-009–011 的七工具、Workspace、Provider、多模态降级、FileChange 
 ## AD-013 — 基础组件测试与示例独立化（2026-12-13）
 
 负责人确认删除当前 agent-rebuild 根目录 tests/ 的全部六个 Agent 临时 Core Workflow 测试，移除六个旧 Core Workflow 示例，以少量独立 Models、Provider、Tools/Policy、FileTools 示例替代。保留 Core 与 Agent 包内测试，历史需求、报告及验收证据保留，不再要求每个基础组件重复真实 Core Workflow 测试。Phase 1–7 的测试验收以实际组件契约、包内组合及必要边界回归为准；Phase 8/Host 正式跨包功能再增加真正的端到端测试。此决策覆盖历史阶段的根 tests/、Core 示例交付要求及 AD-011/012 中 FileTools 的 Core 集成示例/测试要求，不改变 FileChange、Core 或其他公开接口，不改变历史验收状态。
+
+## AD-014 — 优先实际工具能力：CommandTools 与权限规则暂缓（2026-12-14）
+
+负责人确认暂缓 FileTools Rules、通用 RulePolicy 及内置工具 OperationResolver 的讨论和实施，先完成真正的内置工具能力。保留已验收的 Phase 3.3 函数式 Policy 契约，不修改 FileTools 或恢复 V2 声明式引擎。此决定替代 4.1 后立即讨论规则权限的原开发顺序；此前 FileRule、scope/path/递归策略及通用 RulePolicy 的讨论均未定稿，不作为正式需求。
+
+Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execute_command、manage_process 两个 FunctionTool，复用 ToolSet。确认 command: str | list[str]：字符串由实例 Shell 解释，列表直接 argv，删除 V2 mode/program/args/script 联合结构。cwd 为路径基准而非沙箱；执行环境默认完整继承当前进程并支持 env 覆盖，不修改父进程或保留白名单，敏感环境变量可随继承进入子进程。Shell 绑定、默认 Bash / Windows PowerShell，默认普通 Pipe，PTY 暂缓。
+
+保留 V2 yield 与硬 timeout 的独立语义、read/wait/write/terminate/list，stdout 与 stderr 合并，显式非消费式 Cursor 优于隐式消费位置：同一缓冲仍保留时可重读，便于 Retry、多消费者及 UI 独立读取；不保证跨进程恢复、永久保存或命令副作用幂等。使用简单有界输出，不移植双流、Preview 或日志系统。CommandTools 实例独立拥有进程与记录，async with/aclose 负责清理，不需要 Session、Invocation、Host、Service/Backend/Environment 或持久化引擎。采用标准库与 V2 成熟启动、输出、取消、平台清理实现，不按 LOC 硬性验收，不增加依赖。默认值、具体参数、返回语义、必要边界及固定 V2 代码引用见 DESIGN §8.5 与 [PHASE4.2.md](requirements/PHASE4.2.md)。按 AD-013 独立测试及示例，不增加临时 Core Workflow。
