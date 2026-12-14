@@ -107,3 +107,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 负责人确认当前 Phase 4 以已验收 FileTools/CommandTools 收口，其他内置工具按需增补，Rules、内置 OperationResolver、独立 Environment 暂缓，进入 Phase 5 MCP Integration。
 
 直接借用官方 MCP Python SDK 2.x Client，不自建 MCPClient 或重复包装协议、Transport、Resources、Prompts、回调、OAuth 等能力。连接所有权、配置、用户交互、Token 持久化、断线重连、刷新、管理及权限由 Host/Agent App 或调用者控制。仅提供 MCPTool 与 load_mcp_tools，复用现有 Tool Protocol/ToolSet/Models/Policy，按远端 JSON Schema 离线校验及适配原内容，结构化结果使用 native，无普通 content 时转 JSON 文本；不增加公共 DTO、不隐式读取资源、不额外业务重试。支持官方 Stdio/Streamable HTTP/旧 SSE，不创建多服务 Registry、自动刷新、流式进度引擎或 Core Operator 包装。使用可选 mcp extra 与懒加载，复用 V2 适配、内容转换和分页源码。依据 AD-013/015 独立包测试及真实三平台 CI；具体契约见 DESIGN §9、[PHASE5.md](requirements/PHASE5.md)。
+
+## AD-017 — Skill 统一资源访问 Protocol 与目录实现（2026-12-14）
+
+负责人确认 Skills 是通用知识/指令/资源访问对象，而不是 LLM Tool 或执行系统。保留 SkillMetadata 及统一 Skill Protocol（metadata/name/description/location、read、list_resources、read_text、read_bytes），当前仅 DirectorySkill；未来 HTTP 等来源可直接实现相同接口，不预建双层 SkillSource 或其他 Backend。location 为通用字符串引用，本地实现额外提供 directory/path；资源路径相对 Skill，不与 FileTools workspace 或权限绑定。普通同步 Python 方法供任意自定义 Workflow 使用；ReAct/Coding Agent 可仅用显式目录发现和 Catalog 生成，将路径交给现有 FileTools/CommandTools，无需 Skill 专用工具。metadata 构造时解析，正文与资源实时读取，不实施 allowed-tools 等扩展语义。发现返回普通列表、错误回调，Catalog 返回纯文本而不自动注入 Prompt。删除 V2 SkillSet、Snapshot、Freeze、Runner、资源分页/DTO、Core Operator 及管理架构。可选 PyYAML extra、懒加载，按 AD-013/015 验证，完整契约见 DESIGN §10、[PHASE6.md](requirements/PHASE6.md)。
