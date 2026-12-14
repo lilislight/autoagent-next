@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1–5 及后续维护均已验收。最新源码验收提交 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`，生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`。负责人授权合入 main，并从合并后的 main 创建后续 Core 开发分支 `core-dev`；退役已合入的 core-simplification 与 core-external-interface。旧 `core`（`2c5c3e89be738d14f75ca78f0b6c7ebd048f4e51`）及 Recovery 原型等历史分支保持不变。测试运行来自实现方报告，Review Agent 核对源码差异、测试及 Benchmark 原始数据，未独立重跑。
+Phase 1–5 及后续维护均已验收。最新源码验收提交 `39592d1a81343cd89e3eaf6c136bd18272443a36`，生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`。2026-12-14 负责人授权本次 Core Timing Correctness 合入 main，并由 agent-rebuild 和 host 通过 main 同步；core-dev 继续作为 Core 开发分支。Review 核对源码、测试、CI 原始日志和 Benchmark 原始数据，未独立重跑完整测试。
 
 ## 2. 里程碑总览
 
@@ -218,4 +218,4 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 
 ### Core Timing Correctness（跨平台定向维护）
 
-**状态：最小修复方向已确认，待实现、三平台验证、Review 及负责人验收。** 基线 `eca12dd941381ff78f6e52a8b0f382b7534ce904`，开发分支 `core-dev`。Agent CommandTools 三轮 CI 暴露 Windows Core 的 C1 耗时零值测试、C2 同步迟到结果、C3 吞取消后 Stream finish。统一高精度实际计时和期限判断，保留公共契约，按实际影响修复直接相关 Retry/Checkpoint 路径；不扩展功能、不重新设计执行器。见 [维护需求](requirements/CORE-TIMING-CORRECTNESS.md)、DEC-039。独立 Core 三平台验证后另经授权合入 main，agent-rebuild 经 main 同步后验证现有 SDK CI。
+**状态：已验收（2026-12-14 负责人确认）。** 基线 `eca12dd941381ff78f6e52a8b0f382b7534ce904`，开发分支 `core-dev`，最终源码 `39592d1a81343cd89e3eaf6c136bd18272443a36`，生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`。统一高精度实际计时与期限判断，修复 C1–C3、Retry/Checkpoint 计时和 R1 异步资源清理入口；不扩展功能，不改变公开 API/Checkpoint 格式或执行模型。初版隔离测试含 Pydantic 837 passed、不含 832 passed/5 skipped；最终实现方报告 Core/workspace 各 845 passed、442 定向、19 Timing 专项、ruff/format/diff 通过。最终 [Core CI](https://github.com/lilislight/autoagent-next/actions/runs/49277907860) Linux/macOS Intel/Windows 各 845 passed，Windows 五轮各 25 passed；Review 核对原始日志及源码树一致。此前基准普通路径变化较小，带 Timeout Stream 与短 Backoff Retry 有可接受的额外开销；最终清理补丁未重跑基准。macOS ARM 及 SDK 集成仍待验证。详见 [需求](requirements/CORE-TIMING-CORRECTNESS.md)、DEC-039、[实现报告](reports/REPORT-CORE-TIMING-CORRECTNESS.md)、[最终验收](reviews/CORE-TIMING-CORRECTNESS-ACCEPTANCE.md)。负责人授权合入 main 后同步 agent-rebuild、host；本次不改变其他包独立开发契约。

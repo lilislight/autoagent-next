@@ -460,7 +460,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-039 — 跨平台实际时间与协作式定时
 
-状态：2026-12-14 负责人确认以最简单方案修复正确性问题；待实现、Review 与最终验收。
+状态：2026-12-14 负责人确认最终验收。源码基线 `39592d1a81343cd89e3eaf6c136bd18272443a36`，生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`；C1–C3、Retry/Checkpoint 计时及 Review R1 全部关闭。见 [最终验收](reviews/CORE-TIMING-CORRECTNESS-ACCEPTANCE.md)。
 
 决策：Python 3.12+ 跨平台实际经过时间、Timeout/Retry 期限使用标准库高精度单调时钟，asyncio timer 仅用于等待、唤醒和协作取消；只有实际到期才允许 Core 发起超时取消或准入 Retry。保持原有时间预算、事件和恢复契约，允许真实零耗时，不引入 ClockProvider、平台专用时钟、定时器框架或抢占执行。Event 绝对时间戳和跨进程恢复仍使用墙钟；Checkpoint 公开结构不变。
 

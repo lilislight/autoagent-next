@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification 均已验收。当前正式 Core 源码验收提交为 `08b1f077ba384cc2bf8a87bf596bff8fe36a0929`（生产源码树 `95dd3d50c355d5ee1d1e04a58f5539b1317d8c5f`，2026-12-13 负责人确认）。DEC-038 替代历史 Phase 4.4 JSON Codec 与 Phase 4.3.1 EventSink 接口，原生 Checkpoint 与独立 Event Handler 为当前契约。负责人授权合入 main、退役 core-simplification 与 core-external-interface 分支，并从合并后的 main 创建 core-dev 作为后续开发分支；旧 core 与 Recovery 原型仍保留为历史参考。本文描述已确认契约，实施进度见 ROADMAP。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness 均已验收。当前正式 Core 源码验收提交为 `39592d1a81343cd89e3eaf6c136bd18272443a36`（生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`，2026-12-14 负责人确认）。DEC-038 替代历史 Phase 4.4 JSON Codec 与 Phase 4.3.1 EventSink 接口；DEC-039 统一实际计时与期限判断，保留公共执行、恢复及 Event 契约。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
