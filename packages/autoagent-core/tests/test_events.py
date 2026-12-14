@@ -313,14 +313,14 @@ async def test_off_skips_event_clocks_and_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from autoagent.core import _event_recording
-    from autoagent.core.executor import node
+    from autoagent.core.executor import node, unit
     from autoagent.core.runtime import runtime, state
 
     def unexpected(*args, **kwargs):
         pytest.fail("Off performed log-only work.")
 
-    for module in (_event_recording, node, runtime, state):
-        monkeypatch.setattr(module, "monotonic_ns", unexpected)
+    for module in (_event_recording, node, runtime, state, unit):
+        monkeypatch.setattr(module, "perf_counter_ns", unexpected)
     monkeypatch.setattr(_event_recording, "time_ns", unexpected)
     monkeypatch.setattr(_event_recording, "RuntimeEvent", unexpected)
 
@@ -1080,20 +1080,23 @@ async def test_event_diagnostics_preserve_non_formattable_kernel_defect(
         assert call.payload["error"].message == "original failure"
 
 
-async def test_retry_queue_uses_the_scheduler_clock(
+async def test_retry_queue_uses_the_actual_deadline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    loop = asyncio.get_running_loop()
-    clock = loop.time
-    advancement = 0.0
+    from time import perf_counter_ns
+
+    from autoagent.core import _event_recording
+    from autoagent.core.runtime import runtime
+
+    now = perf_counter_ns()
     calls = 0
 
     class AdvanceClock(Sink):
         def record_runtime(self, event: RuntimeEvent) -> None:
-            nonlocal advancement
+            nonlocal now
             super().record_runtime(event)
             if event.event_type == "OperatorCallFailed":
-                advancement = 12.0
+                now += 12_000_000_000
 
     def work(value: int) -> int:
         nonlocal calls
@@ -1102,7 +1105,8 @@ async def test_retry_queue_uses_the_scheduler_clock(
             raise ValueError("retry")
         return value
 
-    monkeypatch.setattr(loop, "time", lambda: clock() + advancement)
+    for module in (_event_recording, runtime):
+        monkeypatch.setattr(module, "perf_counter_ns", lambda: now)
     sink = AdvanceClock("standard")
     invocation = Invocation(
         single(Operator("work", work), retry=RetryPolicy(2, backoff_seconds=10)),
@@ -1111,7 +1115,7 @@ async def test_retry_queue_uses_the_scheduler_clock(
     )
     assert (await invocation.run()).outputs == {"exit": 1}
     [_, retry] = sink.of("OperatorCallStarted")
-    assert retry.timing.queue_ns >= 2_000_000_000
+    assert retry.timing.queue_ns == 2_000_000_000
 
 
 async def test_synchronous_delivery_timing_excludes_its_own_terminal_append() -> None:
@@ -1119,16 +1123,16 @@ async def test_synchronous_delivery_timing_excludes_its_own_terminal_append() ->
 
     class Slow(Sink):
         def record_runtime(self, event: RuntimeEvent) -> None:
-            from time import monotonic_ns
+            from time import perf_counter_ns
 
-            started = monotonic_ns()
+            started = perf_counter_ns()
             if event.event_type in (
                 "OperatorCallStarted",
                 "NodeCompleted",
                 "InvocationCompleted",
             ):
                 sleep(0.008)
-            durations[event.event_type] = monotonic_ns() - started
+            durations[event.event_type] = perf_counter_ns() - started
             super().record_runtime(event)
 
     sink = Slow("standard")
@@ -1242,11 +1246,11 @@ async def test_operator_call_settles_once_when_event_delivery_is_interrupted(
     clock = 0
     delivery_ns = 10_000_000
 
-    def monotonic_ns() -> int:
+    def perf_counter_ns() -> int:
         return clock
 
     for module in (_event_recording, runtime, state):
-        monkeypatch.setattr(module, "monotonic_ns", monotonic_ns)
+        monkeypatch.setattr(module, "perf_counter_ns", perf_counter_ns)
 
     class Interrupt(Sink):
         def record_runtime(self, event: RuntimeEvent) -> None:

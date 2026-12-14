@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from time import monotonic_ns
+from time import perf_counter_ns
 from types import MappingProxyType
 from typing import Any
 
@@ -31,7 +31,7 @@ def prepare_input(
         MappingProxyType(incoming),
         None if input_value is UNSET else input_value,
     )
-    started = monotonic_ns() if trace is not None else None
+    started = perf_counter_ns() if trace is not None else None
     try:
         value = call_hook(mapping, ctx)
     except Exception as exc:
@@ -39,11 +39,11 @@ def prepare_input(
         if trace is not None:
             trace.hook(
                 "InputMapped",
-                monotonic_ns() - started,
+                perf_counter_ns() - started,
                 error=failure.info(trace.key),
             )
         raise failure from exc
-    duration = monotonic_ns() - started if trace is not None else None
+    duration = perf_counter_ns() - started if trace is not None else None
     data = _NO_DATA
     try:
         if node.definition.map is not None and not isinstance(value, list):
@@ -69,17 +69,17 @@ def finish_map(
     if aggregate is None:
         return outputs
     ctx = AggregationContext(context, tuple(prepared), tuple(outputs))
-    started = monotonic_ns() if trace is not None else None
+    started = perf_counter_ns() if trace is not None else None
     try:
         result = call_hook(aggregate, ctx)
     except Exception as exc:
         failure = ExecutionFailure("aggregation", exc)
         if trace is not None:
             trace.hook(
-                "Aggregated", monotonic_ns() - started, error=failure.info(trace.key)
+                "Aggregated", perf_counter_ns() - started, error=failure.info(trace.key)
             )
         raise failure from exc
-    duration = monotonic_ns() - started if trace is not None else None
+    duration = perf_counter_ns() - started if trace is not None else None
     del ctx, prepared, outputs
     if trace is not None:
         trace.hook("Aggregated", duration, data=result if trace.full else _NO_DATA)

@@ -6,9 +6,11 @@ import asyncio
 import inspect
 from collections.abc import AsyncIterator, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
+from time import perf_counter_ns
 from typing import Any
 
 from .._event_recording import CallTrace
+from .._timing import NS_PER_SECOND, deadline_timeout, duration_ns
 from ..compiler.ir import HandlerIR, NodeIR, StreamKind
 from ..contract import UNSET
 from ..errors import ContractError, ErrorInfo, UnitTimeoutError, error_code
@@ -109,12 +111,11 @@ async def execute_segment(
                 node, handler, args, input_value, context, None, call, on_chunk
             )
         else:
-            clock = asyncio.get_running_loop().time
-            deadline = clock() + budget
-            timer = asyncio.timeout_at(deadline)
+            started_ns = perf_counter_ns()
+            deadline = started_ns + duration_ns(budget)
             body_raised_timeout = False
             try:
-                async with timer:
+                async with deadline_timeout(deadline):
                     try:
                         result = await _invoke(
                             node,
@@ -137,13 +138,14 @@ async def execute_segment(
                 if (
                     exc.phase not in ("operator", "stream_reducer")
                     or type(exc.__cause__) is HookResultError
-                    or (not timer.expired() and clock() < deadline)
+                    or perf_counter_ns() < deadline
                 ):
                     raise
                 raise _timed_out() from exc
-            remaining = deadline - clock()
-            if remaining <= 0 or timer.expired():
+            stopped_ns = perf_counter_ns()
+            if stopped_ns >= deadline:
                 raise _timed_out()
+            remaining = budget - (stopped_ns - started_ns) / NS_PER_SECOND
     finally:
         api, access.api = access.api, None
         access.streaming = None
@@ -175,8 +177,8 @@ def _accept_suspension(
     return SegmentSuspension(target, result._request, result._output, remaining)
 
 
-def _check_deadline(deadline: float | None) -> None:
-    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+def _check_deadline(deadline: int | None) -> None:
+    if deadline is not None and perf_counter_ns() >= deadline:
         raise _timed_out()
 
 
@@ -196,7 +198,7 @@ async def _invoke(
     args: tuple[Any, ...],
     input_value: Any,
     context: Mapping[str, Any],
-    deadline: float | None,
+    deadline: int | None,
     call: CallTrace | None,
     on_chunk: Callable[[Any], None] | None,
 ) -> Any:
@@ -256,7 +258,7 @@ async def _reduce(
     source: Iterable[Any] | AsyncIterator[Any],
     input_value: Any,
     context: Mapping[str, Any],
-    deadline: float | None,
+    deadline: int | None,
     call: CallTrace | None,
     on_chunk: Callable[[Any], None] | None,
 ) -> Any:
@@ -267,6 +269,8 @@ async def _reduce(
         _check_deadline(deadline)
         if on_chunk is not None:
             on_chunk(chunk)
+            if deadline is not None:
+                _check_deadline(deadline)
         return _reducer_call(reducer.add, ctx, state, chunk)
 
     add_chunk = add
@@ -282,10 +286,10 @@ async def _reduce(
     try:
         _check_deadline(deadline)
         state = _reducer_call(reducer.initial, ctx)
-        if on_chunk is not None:
+        if deadline is not None or on_chunk is not None:
             # Catch source failures at the pull site so recorder defects escape
             # as Core errors instead of being classified as operator failures.
-            state = await _consume_mapped(kind, source, add_chunk, state)
+            state = await _consume_checked(kind, source, add_chunk, state, deadline)
         else:
             try:
                 if kind == "async":
@@ -308,14 +312,16 @@ async def _reduce(
         await _close_stream(source, kind, suppress=failed)
 
 
-async def _consume_mapped(
+async def _consume_checked(
     kind: StreamKind,
     source: Iterable[Any] | AsyncIterator[Any],
     add: Callable[[Any, Any], Any],
     state: Any,
+    deadline: int | None,
 ) -> Any:
     is_async = kind == "async"
     exhausted = StopAsyncIteration if is_async else StopIteration
+    _check_deadline(deadline)
     try:
         iterator = aiter(source) if is_async else iter(source)
     except ExecutionFailure:
@@ -323,6 +329,7 @@ async def _consume_mapped(
     except Exception as exc:
         raise _handler_failure(exc) from exc
     while True:
+        _check_deadline(deadline)
         try:
             chunk = await anext(iterator) if is_async else next(iterator)
         except exhausted:

@@ -1,0 +1,51 @@
+name: Core Cross-Platform Tests
+
+on:
+  push:
+    branches:
+      - core-dev
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Core (${{ matrix.os }}, Python 3.12)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync workspace
+        run: uv sync --locked --all-packages
+
+      - name: Print Python and clocks
+        run: >
+          uv run --locked --no-sync python -c
+          "import platform, sys, time;
+          print(platform.platform()); print(sys.version);
+          print('monotonic', time.get_clock_info('monotonic'));
+          print('perf_counter', time.get_clock_info('perf_counter'))"
+
+      - name: Run Core tests
+        run: uv run --locked --no-sync pytest -q -W error::RuntimeWarning packages/autoagent-core/tests
+
+      - name: Repeat timing regressions on Windows
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $selection = 'test_timing_correctness or test_pause_and_checkpoint_recompile_nested_segment_in_place or test_timeout_discards_late_results_and_finishes_operator or test_empty_stream_does_not_finish_after_attempt_deadline'
+          foreach ($round in 1..5) {
+            Write-Host "Timing regression round $round"
+            uv run --locked --no-sync pytest -q -W error::RuntimeWarning packages/autoagent-core/tests -k $selection
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
