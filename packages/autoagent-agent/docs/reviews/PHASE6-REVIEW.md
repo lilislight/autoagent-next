@@ -3,7 +3,7 @@
 - 日期：2026-12-14；分支 agent-rebuild。
 - 审查提交 `2661cf1681ad01280b0fb86afde3abbd9f7bc560`；实际生产实现 `372738467bd745a4a5b0e54bd515a18a628ef4cc`；CI 基线 `a08920232fbab807f983f9cd197d7428477ab635`。CI 基线至审查提交仅新增报告。
 - 依据 [PHASE6.md](../requirements/PHASE6.md)、DESIGN §10、AD-013/015/017、[实现报告](../reports/REPORT-PHASE6-SKILLS.md)。
-- **结论：架构通过；F1、F2 局部修复后复审；尚未验收。**
+- **结论：F1、F2 修复复审通过，建议独立验收，待负责人确认。**
 
 ## 1. 架构与实现
 
@@ -36,3 +36,24 @@ Review 直接读取 [Run 49313620386](https://github.com/lilislight/autoagent-ne
 ## 4. 交付
 
 仅针对 F1/F2 修复与回归，保留接口、live 语义、原有合法路径/YAML 用法、可选依赖与架构。不做性能框架、全量重构、额外限制。更新实现报告、运行带/不带 extra、隔离、全仓、lint/format/build、七示例及三平台 CI；记录真实失败与重跑历史。提交 agent-rebuild 等待复审，不改正式设计/需求/路线图/决策，不自行验收、不合 main。
+
+## 5. 修复后复审（2026-12-14）
+
+复审提交 `8743d53b7021f942fdf422bb7a2bb488be314fc8`；实际生产与测试基线 `a388abbb9a4aada8f3013c9bb827e25fa5786734`，两者仅报告差异。相对上次审查只修改 _parser.py、skill.py、test_skills.py 和实现报告。生产代码净增 5 行，共 433 行（115+229+73+16），公开接口、依赖和既有模块不变。
+
+- F1 通过：_parser.py:90–98 在 yaml.load 边界增加 KeyError/IndexError 捕获并转 ValueError，保留文件位置与 cause；无全局捕获或额外 YAML 限制。test_skills.py:393–427 参数化三种非法显式标签，直接构造、默认 discovery、on_error 继续发现及合法显式标签均验证。既有 alias/merge 回归继续通过；锁定 PyYAML 6.0.4 的实际异常由测试及 CI 验证。
+- F2 通过：skill.py:96–101 仅在遍历前重解析根路径并比较；不新增目录身份、快照、版本锁。test_skills.py:378–391 验证根目录被外部链接替换后 read/list 均拒绝，保留正常目录替换与实时读取、内部链接、原始目录链接构造。仍不承诺并发 TOCTOU 隔离。
+
+## 6. 修复后验证及结论
+
+Review 直接核对 [Run 49319764080](https://github.com/lilislight/autoagent-next/actions/runs/49319764080) 三平台实际 Job 状态与原始日志，全部成功：
+
+| 平台 | Agent base | MCP | Skills | Core | 独立示例 |
+| --- | --- | --- | --- | --- | --- |
+| [Linux](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759453292) | 89 passed, 43 skipped | 7 passed | 40 passed | 845 passed | 7 通过 |
+| [macOS](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759452588) | 89 passed, 43 skipped | 7 passed | 40 passed | 845 passed | 7 通过 |
+| [Windows](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759453267) | 89 passed, 43 skipped | 7 passed | 40 passed | 845 passed | 7 通过 |
+
+Linux 隔离 base 89/43、MCP 95/37、Skills 125/7；全仓 base 934/43、双 extra 976 passed, 1 skipped；lint、118 个 Python 文件 format、wheel/sdist 构建、PyYAML optional extra 元数据检查均通过。Skills 专项无 skip，四项新增回归均实际执行。初次 push Run 49319043687 的 macOS 排队后取消，另行同提交触发的完整矩阵通过（见实现报告及 Job 状态）。历史 Windows Core 间歇性超时仍由 Core 负责人独立处理，此轮全绿并非根因修复证据。Review 本轮核对实际源码、回归及 CI 日志，未独立安装锁定依赖或重跑全仓；保留原有资源访问边界、无专门性能压测。
+
+**复审结论：此前 F1、F2 均已解决，保持最小 Skill Protocol/DirectorySkill 架构，无新增验收阻塞项；建议负责人确认 Phase 6 独立验收后进入 Phase 7 Context Engineering。** 本次仅更新审查记录，不修改正式需求/状态、不合 main。
