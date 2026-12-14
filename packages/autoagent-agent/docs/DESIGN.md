@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Phase 6 Skills 设计已确认，Context Engineering 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Phase 6 Skills 已独立验收，Context Engineering 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -739,7 +739,7 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 ## 10. Skills
 
-*状态：负责人确认设计，待实现与验收（Phase 6，2026-12-14）。*
+*状态：Phase 6 已独立验收（2026-12-14），详见 [最终验收](reviews/PHASE6-ACCEPTANCE.md)。*
 
 Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime。采用 Skill Protocol（metadata/name/description/location、read、list_resources、read_text、read_bytes）统一使用接口，当前仅实现 DirectorySkill；未来其他来源直接实现相同 Protocol，不预建 SkillSource/Backend/Factory。同步普通 Python 方法，不耦合 Tool/Provider/Core/Host，任意自定义 Workflow 或 Operator 均可直接读取资源。
 
