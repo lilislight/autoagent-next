@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
-from time import monotonic_ns, time_ns
+from time import perf_counter_ns, time_ns
 from types import MappingProxyType
 from typing import Any
 
@@ -108,7 +107,7 @@ class EventRecorder:
     def __init__(
         self, invocation_id: str, handler: RuntimeEventHandler, level: RuntimeEventLevel
     ) -> None:
-        self.created_ns = monotonic_ns()
+        self.created_ns = perf_counter_ns()
         self.standard = level != "basic"
         self.full = level == "full"
         self.handler = handler
@@ -120,7 +119,7 @@ class EventRecorder:
         self.ready: dict[OccurrenceKey, int] | None = {} if self.standard else None
 
     def charge(self, started: int, node: NodeTrace | None = None) -> int:
-        finished = monotonic_ns()
+        finished = perf_counter_ns()
         duration = finished - started
         self.overhead_ns += duration
         if node is not None:
@@ -139,7 +138,7 @@ class EventRecorder:
         starting_call: CallTrace | None = None,
     ) -> None:
         if started is None:
-            started = monotonic_ns()
+            started = perf_counter_ns()
         previous_overhead = self.overhead_ns
         self.sequence += 1
         has_data = data is not _NO_DATA
@@ -173,7 +172,7 @@ class EventRecorder:
                 pass
         finally:
             # A handler may synchronously respond to a just-registered suspension.
-            finished = monotonic_ns()
+            finished = perf_counter_ns()
             duration = finished - started
             if node is not None:
                 node.overhead_ns += duration - (self.overhead_ns - previous_overhead)
@@ -183,7 +182,7 @@ class EventRecorder:
                 starting_call.started_ns = finished
 
     def start_node(self, key: OccurrenceKey, incoming: tuple[Activation, ...]) -> None:
-        now = monotonic_ns()
+        now = perf_counter_ns()
         trace = self.nodes[key] = NodeTrace(self, key, now)
         queue = None
         if self.ready is not None:
@@ -205,7 +204,7 @@ class EventRecorder:
         *,
         data: Any = _NO_DATA,
     ) -> None:
-        now = monotonic_ns()
+        now = perf_counter_ns()
         trace = self.nodes.pop(key)
         trace.emit(
             kind,
@@ -235,7 +234,7 @@ class NodeTrace:
     units_ready_ns: int | None = None
     active_slots: int = 0
     # Only a suspended, response-ready, or retried Unit needs its own metadata.
-    progress: dict[int, int | float] | None = None
+    progress: dict[int, int] | None = None
 
     @property
     def full(self) -> bool:
@@ -244,18 +243,18 @@ class NodeTrace:
     def save_progress(
         self,
         unit: int,
-        ready: int | float,  # noqa: PYI041
+        ready: int,
     ) -> None:
         if self.progress is None:
             self.progress = {}
         self.progress[unit] = ready
 
     def accept_response(self, unit: int, ready_ns: int) -> None:
-        started = monotonic_ns()
+        started = perf_counter_ns()
         self.save_progress(unit, ready_ns)
         self.recorder.charge(started, self)
 
-    def take_progress(self, unit: int) -> int | float | None:
+    def take_progress(self, unit: int) -> int | None:
         return self.progress.pop(unit, None) if self.progress else None
 
     def close_slot(self, *, invocation_cancelled: bool) -> None:
@@ -280,7 +279,7 @@ class NodeTrace:
         started: int | None = None,
     ) -> None:
         if started is None:
-            started = monotonic_ns()
+            started = perf_counter_ns()
         fields = {"node_id": self.key[0], "scope": self.key[1]}
         if payload is not None:
             fields.update(payload)
@@ -303,7 +302,7 @@ class NodeTrace:
         started: int | None = None,
     ) -> None:
         if started is None:
-            started = monotonic_ns()
+            started = perf_counter_ns()
         self.emit(
             kind,
             {"error": error} if error is not None else None,
@@ -329,7 +328,7 @@ def call_identity(
 class CallTrace:
     node: NodeTrace
     payload: MappingProxyType[str, Any] | None = None
-    ready: int | float | None = None  # Nanoseconds, or a retry's loop-time deadline.
+    ready: int | None = None
     started_ns: int | None = None
     chunks: int | None = None
 
@@ -339,7 +338,7 @@ class CallTrace:
         attempt: int,
         segment: int,
         handler: str | None,
-        ready: int | float | None,  # noqa: PYI041
+        ready: int | None,
     ) -> None:
         # Each fact owns the same immutable identity until the next slot iteration.
         node_id, scope = self.node.key
@@ -364,7 +363,7 @@ class CallTrace:
         *,
         streaming: bool,
     ) -> None:
-        now = monotonic_ns()
+        now = perf_counter_ns()
         data = _NO_DATA
         if self.node.full:
             if continuation is not None:
@@ -372,11 +371,7 @@ class CallTrace:
             elif input_value is not UNSET:
                 data = input_value
         queue_ns = None
-        if type(self.ready) is float:
-            wait = asyncio.get_running_loop().time() - self.ready
-            if wait >= 0:
-                queue_ns = seconds_ns(wait)
-        elif self.ready is not None and self.ready <= now:
+        if self.ready is not None and self.ready <= now:
             queue_ns = now - self.ready
         timing = RuntimeEventTiming(queue_ns=queue_ns) if queue_ns is not None else None
         self.chunks = 0 if streaming else None
@@ -404,7 +399,7 @@ class CallTrace:
     ) -> None:
         if self.started_ns is None:
             return
-        started = monotonic_ns()
+        started = perf_counter_ns()
         stop = started if stopped_ns is None else stopped_ns
         payload = self.payload
         if (
@@ -439,7 +434,7 @@ class CallTrace:
 class RoutingTrace:
     recorder: EventRecorder
     key: OccurrenceKey
-    started_ns: int = field(default_factory=monotonic_ns)
+    started_ns: int = field(default_factory=perf_counter_ns)
     evaluations: dict[str, bool] = field(default_factory=dict)
     conditions: dict[str, RuntimeEventTiming] | None = None
     resolutions: tuple[EdgeResolution, ...] = ()
@@ -453,7 +448,7 @@ class RoutingTrace:
     def condition(self, edge_id: str, started: int | None) -> RuntimeEventTiming | None:
         if started is None:
             return None
-        finished = monotonic_ns()
+        finished = perf_counter_ns()
         result = RuntimeEventTiming(execution_ns=finished - started)
         if self.conditions is None:
             self.conditions = {}
@@ -480,7 +475,7 @@ class RoutingTrace:
     def prepare(
         self, delta: SchedulerDelta, failed_scopes: set[ExecutionScope]
     ) -> None:
-        started = monotonic_ns()
+        started = perf_counter_ns()
         failed_here = () if delta.failure is None else delta.failure.failed_scopes
         resolutions = delta.resolutions
         self.resolutions = (
@@ -499,7 +494,7 @@ class RoutingTrace:
         self.edge_overhead_ns += self.recorder.charge(started) - started
 
     def finish(self) -> None:
-        now = monotonic_ns()
+        now = perf_counter_ns()
         timing = None
         if self.recorder.standard:
             timing = RuntimeEventTiming(
