@@ -75,7 +75,7 @@ jobs:
           uv run --isolated --locked --package autoagent-agent --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
           uv run --isolated --locked --package autoagent-agent --extra mcp --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
           uv run --isolated --locked --package autoagent-agent --extra skills --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
-          uv run --locked pytest -rs
+          uv run --locked --exact pytest -rs
           uv run --locked --all-packages --extra mcp --extra skills pytest -rs
           uv run ruff check .
           uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples packages/autoagent-agent/benchmarks packages/autoagent-core/src packages/autoagent-core/tests
