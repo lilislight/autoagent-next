@@ -3,7 +3,7 @@
 - 日期：2026-12-14
 - 分支：agent-rebuild；代码基线：`4e4ff004148cbdee90e7097dd9b185536349b262`
 - 对照 [PHASE4.2.md](../requirements/PHASE4.2.md)、DESIGN §8.5、AD-013/014、根及包 AGENTS.md。
-- 状态：**架构审查通过；F1–F3 局部修复及 Linux/macOS/Windows 三平台实测后复验，暂未验收。**
+- 状态：**架构及 F1–F3 复审通过，Agent 三平台测试通过；Windows Core 独立问题阻塞整个 SDK 三平台验收，Phase 4.2 暂未正式验收。**
 
 ## 1. 总体结论
 
@@ -80,3 +80,29 @@ F1–F3 修复、三平台实际 CI 运行及结果为本轮验收依据。记�
 完成 F1–F3、上述三平台 CI 工作流及必要的跨平台回归/局部修复。保留原有公共契约，不新增架构、依赖、Rules、PTY、全局环境修改、临时 Core Workflow 或任意输入限制。运行针对性测试、Agent/隔离包、workspace pytest、lint/format、受影响示例、构建；针对 F3 记录必要的输入保留验证，若涉及性能路径则复跑相关已有 benchmark。
 
 提交代码与工作流至 agent-rebuild，实际触发并检查三平台 CI；若发现范围内失败，修复后重新验证。更新 REPORT-PHASE4.2-COMMAND-TOOLS.md，记录修复内容、所有实际执行证据、三平台结果及未解决问题。不要修改正式需求、DESIGN、DECISIONS、ROADMAP、AGENTS.md 或其他阶段验收状态；不要合并 main 或自行宣布验收。交付后等待 Review/负责人确认。
+
+## 6. 修复后复审（2026-12-14）
+
+复审基线 `7c551a206280e09f584031c291e15676b053f6c4`，实际代码/测试基线 `999e00c3564a7ebe9d0cd79c0f409d5bb4604d42`；两者仅有报告及 benchmark JSON 差异。F1–F3 复审通过。POSIX 保留符号链接与 .. 的原生路径语义及最终解释器链接；Windows 独立查找使用有效 cwd/PATH/PATHEXT，实际回归覆盖父子 cwd、后缀顺序及收窄、Unicode 路径和环境覆盖；初始 stdin 局部持有、完成后释放，4 MiB 输入的完成/运行中两种回归通过。生产源码净增 55 行至 1348 行，无额外依赖、新架构、FileTools/Core 生产源码或通用契约修改。新增工作流符合 §4.2，保留两包及五个示例的三平台运行、Linux 隔离/全仓/lint/format/build；Linux format 步骤指定现有包 Python 目录，未声称全仓 Markdown 格式通过。
+
+### 6.1 独立核查 CI 证据
+
+Review Agent 直接读取 [第二轮 Run 49245841179](https://github.com/lilislight/autoagent-next/actions/runs/49245841179) 的三平台 Job 状态和原始日志，而非仅采信报告。
+
+| 平台 | Agent | Core | 五个独立示例 | Job |
+| --- | --- | --- | --- | --- |
+| Linux | 84 passed, 1 skipped | 826 passed | 通过 | [151503414746](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414746) 成功 |
+| macOS | 84 passed, 1 skipped | 826 passed | 通过 | [151503414630](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414630) 成功 |
+| Windows | 84 passed, 1 skipped | 824 passed, 2 failed | 通过 | [151503414047](https://github.com/lilislight/autoagent-next/actions/runs/49245841179/job/151503414047) 失败（仅 Core 步骤） |
+
+Linux 全仓 910 passed, 1 skipped，隔离 Agent 包 84 passed, 1 skipped，lint/format/build 步骤成功。每平台一个 skip 为 Windows 或 POSIX 专属测试；未见大范围跳过。Windows PowerShell 实测测试对每个可用解释器运行，至少一个可用；日志未分别打印两种解释器的检测状态，不额外宣称两者均已独立确认。Windows tree 测试验证实际 parent+grandchild 启动、terminate 返回及 PID 文件存在，未直接断言 grandchild 已退出；故仅将其作为 best-effort 清理路径的执行证据，不宣称完整进程树清理已证明，后续可补窄范围后代退出验证。无本轮独立本地全仓 pytest/benchmark 重跑。
+
+[第三轮 Run 49246285931](https://github.com/lilislight/autoagent-next/actions/runs/49246285931) 对报告提交再次触发。复审时 Linux 成功、Windows Agent 84 passed, 1 skipped、五个示例通过、Core 825 passed, 1 failed（仍为 test_subworkflow.py:784）；macOS Job 尚未完成。不得将此轮称为全绿。
+
+### 6.2 Core 独立问题与后续
+
+Windows 重复失败 test_pause_and_checkpoint_recompile_nested_segment_in_place（test_subworkflow.py:784，elapsed_ns > 0 实际为 0）和间歇失败 test_timeout_discards_late_results_and_finishes_operator[False]（test_execution.py:641，5 ms deadline 与 10 ms 同步工作，结果 completed），首轮另有报告记录的 test_empty_stream_does_not_finish_after_attempt_deadline[async-suppresses-cancellation]（test_stream.py:292，取消后仍执行 reducer.finish）。短时钟精度/事件循环调度为合理调查方向，但后两项尚不能直接定性为测试问题；超时后迟到结果及 finish 禁止是实际语义，必须保留断言并定位。elapsed_ns 允许真实零耗时的测试假设和计时精度须分别讨论，不伪造正耗时。建议在 core-dev 另行处理，审查验收后合 main，再同步 agent-rebuild，运行三平台矩阵确认。不要在 agent-rebuild 直接修改 Core 以掩盖失败，不增加 Windows skip/xfail 或提高业务 timeout 下限。本轮不改 Core 代码。
+
+### 6.3 性能与结论
+
+实现报告复测 16 MiB 输出 41.357→47.568 ms（约 +15.0%，单组 3 次样本不能认定稳定退化，也不能表述为耗时完全无退化）；8 并发 37.644→37.209 ms、分页 17.620→17.564 ms；Python 峰值基本不变或略降。无证据要求再做性能重构。CommandTools F1–F3 修复通过且 Agent 三平台功能验证通过；整个 SDK Windows Core 失败仍是 §4.3 的跨平台验收阻塞项。保留当前实现，等待负责人决定 Core 专项修复和 Phase 4.2 最终验收；不合 main，不自行改验收状态。
