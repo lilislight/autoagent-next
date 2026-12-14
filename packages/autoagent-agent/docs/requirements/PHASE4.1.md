@@ -1,6 +1,6 @@
 # AutoAgent Agent — Phase 4.1 File Tools（重新实现需求）
 
-> 状态：首次实现已撤回，按本稿重新实现，未验收。
+> 状态：重新实现已验收（2026-12-14），最终代码基线 `755521627b8ead7c1d17e7b14ceafe378abb3489`；见 [最终验收](../reviews/PHASE4.1-ACCEPTANCE.md)。
 > 新实现起点：`25685f971eb901b0cfb10dd22a902bf573504488`，即首次正式需求定稿、尚未编写 Phase 4.1 代码的提交。
 > 本稿取代原 PHASE4.1 的实现要求；原正式需求可从该提交查看。旧实现及两轮审查保留在 [agent-rebuild-filetools-first-attempt](https://github.com/lilislight/autoagent-next/tree/agent-rebuild-filetools-first-attempt)，只用于了解失败案例，不作为代码起点，不要求逐条照搬旧审查的算法建议。
 > V2 参考固定版本：[lilislight/AutoAgent@63a22a0](https://github.com/lilislight/AutoAgent/tree/63a22a0bb1fbd63c7c5ce59cc05e3af4384bd81f/autoagent/agent/files)。
