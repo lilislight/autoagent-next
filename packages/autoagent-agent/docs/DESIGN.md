@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 已确认 File Tools 的具体设计，独立 Environment 暂缓；其他预定义工具及 MCP 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 设计已确认，独立 Environment 暂缓；其他预定义工具及 MCP 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -668,7 +668,7 @@ Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py�
 
 *状态：独立 Environment 抽象暂缓（AD-009）；具体工具自行绑定必要资源。*
 
-- Workspace、文件系统、命令/进程、环境变量等是工具操作的资源，不要求当前存在统一 Environment、Backend、Service 或环境管理器。FileTools 构造时绑定本地 workspace；未来 Shell 等组件也可独立绑定所需资源。
+- Workspace、文件系统、命令/进程、环境变量等是工具操作的资源，不要求当前存在统一 Environment、Backend、Service 或环境管理器。FileTools 与 CommandTools 分别构造绑定本地 workspace，后者持有独立进程资源与 Shell/env 配置；不要求统一环境对象。
 - Workspace 是路径解析及未来权限判断的基准，不是沙箱；相对路径以其为基准，不改变全局 cwd，支持显式外部路径。产品侧的资源分配、Workspace 管理、远程主机/Docker、安全隔离等另行按真实需求设计。
 - 目前不预建 environment 模块、统一后端 Protocol 或跨资源生命周期框架。
 
@@ -676,7 +676,7 @@ Phase 3.3 新增 policy.py，更新 base.py、function.py 与 tools/__init__.py�
 
 ### 8.1 公共原则
 
-具体工具复用 Tool/FunctionTool/ToolSet，不新增 BuiltinTool 基类、专用集合、执行协议或通用 ToolOutput。Phase 4.1 重新实现以 V2 约千行文件工具为起点，直接复用成熟算法并删除旧层，优先标准库及现有依赖；不自研完整 Glob、Diff、文件复制/删除引擎，不按 LOC 硬性验收，详见 AD-012。允许普通 class、函数或工厂持有所需资源。文件工具首先使用 Python 原生文件 API 和必要第三方库（regex、pathspec），不依赖 Shell/CLI；未来可在不改变工具语义时替换实现。Shell、进程、Web/HTTP、Python、Task 等工具后续单独设计。
+具体工具复用 Tool/FunctionTool/ToolSet，不新增 BuiltinTool 基类、专用集合、执行协议或通用 ToolOutput。Phase 4.1 重新实现以 V2 约千行文件工具为起点，直接复用成熟算法并删除旧层，优先标准库及现有依赖；不自研完整 Glob、Diff、文件复制/删除引擎，不按 LOC 硬性验收，详见 AD-012。允许普通 class、函数或工厂持有所需资源。文件工具首先使用 Python 原生文件 API 和必要第三方库（regex、pathspec），不依赖 Shell/CLI；未来可在不改变工具语义时替换实现。命令与进程管理合并为 CommandTools（Phase 4.2）；Web/HTTP、Python、Task 等其他工具按实际需求后续设计。
 
 ### 8.2 FileTools（Phase 4.1）
 
@@ -708,7 +708,22 @@ FileTools 构造时可选 on_change: Callable[[FileChange], None]，普通同步
 
 ### 8.4 后续权限
 
-Phase 4.1 不实现 Rule Policy、OperationResolver、审批或安全隔离，不绑定默认 Policy。保留 workspace/path 与集中路径处理供未来使用；递归子路径授权、审批窗口 TOCTOU、未创建路径归属及 OS 隔离留待独立设计。仍复用 §6.8 的函数式 Policy 基础，不将当前文件工具宣称为安全授权系统。
+Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审批或安全隔离，不默认绑定 Policy。负责人确认优先建设实际工具能力，Rules 与各工具的资源事实设计统一暂缓（AD-014）；此前讨论的 FileRule、RulePolicy、递归授权均未定稿，不作为实现要求。保留 workspace/path 与集中路径处理供未来使用；审批窗口 TOCTOU、递归子路径授权及 OS 隔离另行设计。现有 §6.8 函数式 Policy 契约不变，不将工具宣称为安全授权系统。
+
+### 8.5 CommandTools（Phase 4.2）
+
+公开 autoagent.agent.builtins.commands 与 builtins 中的 CommandTools。普通 class 构造绑定已存在的 workspace，持有 Shell、环境覆盖、预算和本实例的进程集合。两个稳定 FunctionTool 属性及 Iterable，可直接 ToolSet(commands) 或选择部分工具；支持 async with 与幂等 aclose。默认 max_output_bytes=50 KiB、max_retained_bytes=1 MiB、max_running_processes=8、max_records=32、default_timeout=120 秒，均为可配置默认值，不设 V2 固定 600 秒上限。
+
+| Tool | 参数 | 语义 |
+| --- | --- | --- |
+| execute_command | command: str \| list[str], cwd=".", timeout=None, yield_seconds=10, stdin=None, keep_stdin_open=False | str 经绑定 Shell；list 直接 argv；启动并短暂等待，完成即返回结果，否则返回存活进程 ID |
+| manage_process | operation, process_id=None, cursor=None, wait_seconds=0, text=None, close_stdin=False | read/wait/write/terminate/list，共性平坦参数；非消费式输出读取 |
+
+- cwd 相对 workspace，可显式使用外部目录；不改变全局 cwd，不维护持久 Shell 状态。默认 Bash（Linux/macOS），Windows 优先 pwsh 后 powershell；显式 Shell 不静默替换。默认完整继承当前进程环境，env 覆盖，不修改 os.environ。普通 Pipe，不引入 PTY、远程后端或安全沙箱。
+- 使用 asyncio.create_subprocess_exec，合并 stdout/stderr，持续异步排空单管道；增量 UTF-8 解码后有界保留最近输出。显式 Cursor 为归一化 UTF-8 流的绝对字节偏移；首次执行从 0 读取仍保留数据，后续 cursor=None 为最新预览，传 next_cursor 增量读取。读不消费缓存；过期/非法位置及截断如实反馈。has_more 表示当前已缓存的未返回数据，与进程终态分离。无双流索引、逐行 Preview 或日志引擎；长期日志使用命令重定向和 FileTools。
+- yield/read/wait 仅限制本次等待，不中止进程；硬 timeout 自启动计时，独立监控，无轮询也能触发，timeout=None 使用实例默认，0 或默认 None 可无硬期限。返回普通 JSON-compatible dict，经现有 FunctionTool 转文本；state、exit_code、output、process_id、next_cursor 等表达实际状态。非零退出/超时/停止是进程结果，不混同启动错误；普通异常仍由 FunctionTool 转错误，取消正常传播。
+- 实例持有 opaque ID、进程及有界记录；启动前预留容量，仅淘汰完成记录；交付前取消清理实际启动的进程，交付后 read/wait 取消不杀后台进程。POSIX 进程组清理，Windows best-effort 系统进程树清理；继承管道、超时、terminate/close 必须有界，不承诺清理主动脱离管理的进程。实例关闭清理自身所有记录，不依赖 Session/Invocation/Host；不支持进程资源 checkpoint、Host 重启重连或隐式命令重试。显式 Cursor 只保证仍保留数据可重读。
+- 直接复用 V2 execution 的成熟 subprocess、缓冲、取消/清理及 Shell 解析代码，删除 Service/Backend/ToolGroup/ToolContext 和旧 Session 管理层。优先标准库，不新增依赖；详细契约、验收及固定源码函数级复用清单见 [PHASE4.2.md](requirements/PHASE4.2.md) §9。
 
 ## 9. MCP
 
