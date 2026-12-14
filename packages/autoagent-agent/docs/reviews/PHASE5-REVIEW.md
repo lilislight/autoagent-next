@@ -3,7 +3,7 @@
 - 日期：2026-12-14；分支 agent-rebuild。
 - 审查提交 `32468036a06351eef7576afe6d2304ab2fb67306`；真实代码及 CI 基线 `6e4227a1fc37dc50dbaa8c6c04823dab8ddaf40f`。两提交之间仅新增实现报告。
 - 对照 [PHASE5.md](../requirements/PHASE5.md)、DESIGN §6/9、AD-013/015/016、V2 固定源码及现有 Tool/Models。
-- **状态：F1–F3 修复复审通过，建议独立验收，待负责人确认。**
+- **状态：负责人确认独立验收（2026-12-14）；见 [最终验收](PHASE5-ACCEPTANCE.md)。**
 
 ## 1. 架构与验证
 
