@@ -1,6 +1,6 @@
 # AutoAgent Agent — Phase 6 Skills
 
-> 状态：负责人确认设计，待实现与验收（2026-12-14）。
+> 状态：已独立验收（2026-12-14），最终代码基线 `a388abbb9a4aada8f3013c9bb827e25fa5786734`；见 [最终验收](../reviews/PHASE6-ACCEPTANCE.md)。
 > 分支：agent-rebuild；设计基线 `7e7accc4043fc930fbf3a4215514f1b83516e6e9`（已同步 Core timing correctness）；实现前同步最新远程代码。
 > 依据 DESIGN §10、AD-013/015/017、根及包 AGENTS.md。Phase 1–5 已验收。
 
