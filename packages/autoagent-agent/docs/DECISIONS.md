@@ -97,3 +97,7 @@ AD-009–011 的七工具、Workspace、Provider、多模态降级、FileChange 
 Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execute_command、manage_process 两个 FunctionTool，复用 ToolSet。确认 command: str | list[str]：字符串由实例 Shell 解释，列表直接 argv，删除 V2 mode/program/args/script 联合结构。cwd 为路径基准而非沙箱；执行环境默认完整继承当前进程并支持 env 覆盖，不修改父进程或保留白名单，敏感环境变量可随继承进入子进程。Shell 绑定、默认 Bash / Windows PowerShell，默认普通 Pipe，PTY 暂缓。
 
 保留 V2 yield 与硬 timeout 的独立语义、read/wait/write/terminate/list，stdout 与 stderr 合并，显式非消费式 Cursor 优于隐式消费位置：同一缓冲仍保留时可重读，便于 Retry、多消费者及 UI 独立读取；不保证跨进程恢复、永久保存或命令副作用幂等。使用简单有界输出，不移植双流、Preview 或日志系统。CommandTools 实例独立拥有进程与记录，async with/aclose 负责清理，不需要 Session、Invocation、Host、Service/Backend/Environment 或持久化引擎。采用标准库与 V2 成熟启动、输出、取消、平台清理实现，不按 LOC 硬性验收，不增加依赖。默认值、具体参数、返回语义、必要边界及固定 V2 代码引用见 DESIGN §8.5 与 [PHASE4.2.md](requirements/PHASE4.2.md)。按 AD-013 独立测试及示例，不增加临时 Core Workflow。
+
+## AD-015 — Agent 组件独立验收与 SDK 三平台 CI（2026-12-14）
+
+负责人确认 CommandTools Phase 4.2 独立验收，沿用 AD-013 基础组件独立验证原则。GitHub Actions 长期矩阵覆盖 Linux/macOS/Windows Python 3.12 的 Core、Agent 包测试与独立示例；保留 Linux 全仓、隔离包、lint/format/build。Agent 三平台实际通过，但 Windows Core 有独立时钟、超时及 Stream 缺陷。组件验收与整个 SDK 跨平台验收分离；此决策仅解除 PHASE4.2-REVIEW §4.3/6.3 中独立 Core 失败对本次 CommandTools 验收的阻塞，不降低任何公共契约、平台测试或 SDK 整体通过要求。Core 问题由 core-dev 专项调查、修复验收后合 main，再同步 agent-rebuild 复验；不通过跳过测试掩盖失败。详见 [最终验收](reviews/PHASE4.2-ACCEPTANCE.md)。
