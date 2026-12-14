@@ -95,6 +95,10 @@ class DirectorySkill:
 
     def list_resources(self) -> list[str]:
         """Return sorted Skill-relative POSIX paths of resource files (excluding SKILL.md)."""
+        if _resolve(self._directory) != self._directory:
+            raise ValueError(
+                f"Skill directory resolves outside the Skill: {self._directory}"
+            )
         found: list[str] = []
         pending = [self._directory]
         while pending:

@@ -93,7 +93,8 @@ def parse_skill_metadata(data: bytes, *, source: Path) -> SkillMetadata:
         mark = getattr(exc, "problem_mark", None)
         where = f" (line {mark.line + 2})" if mark is not None else ""
         raise ValueError(f"{source}: Invalid Skill YAML{where}: {exc}") from exc
-    except (ValueError, OverflowError, RecursionError) as exc:
+    except (ValueError, OverflowError, RecursionError, KeyError, IndexError) as exc:
+        # Malformed scalars with explicit tags can fail inside PyYAML constructors.
         raise ValueError(f"{source}: Invalid Skill YAML: {exc}") from exc
     if not isinstance(raw, dict):
         raise ValueError(  # noqa: TRY004

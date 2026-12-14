@@ -280,6 +280,14 @@ def test_resources_listing_reading_and_live_updates(tmp_path: Path) -> None:
     assert ".hidden" not in skill.list_resources()
     assert DirectorySkill(root).name == "renamed"
 
+    root.rename(tmp_path / "previous")
+    _write_skill(root, name="replacement", body="v3\n")
+    (root / "replacement.txt").write_text("replacement", encoding="utf-8")
+    assert skill.list_resources() == ["replacement.txt"]
+    assert skill.read_text("replacement.txt") == "replacement"
+    assert skill.read() == "v3\n"
+    assert skill.name == "res"
+
 
 @_REQUIRES_YAML
 def test_resource_path_ownership_and_platform_forms(tmp_path: Path) -> None:
@@ -354,7 +362,9 @@ def test_internal_and_external_links(tmp_path: Path) -> None:
     # A Skill directory reached through a link resolves to its real location.
     linked = tmp_path / "linked-skill"
     _symlink(linked, root, directory=True)
-    assert DirectorySkill(linked).directory == root.resolve()
+    linked_skill = DirectorySkill(linked)
+    assert linked_skill.directory == root.resolve()
+    assert linked_skill.list_resources() == ["alias.txt", "real/data.txt"]
 
     # SKILL.md linked outside the Skill is not followed.
     escaped = tmp_path / "escaped"
@@ -363,6 +373,57 @@ def test_internal_and_external_links(tmp_path: Path) -> None:
     _symlink(escaped / "SKILL.md", tmp_path / "real-doc" / "SKILL.md")
     with pytest.raises(ValueError, match="outside the Skill"):
         DirectorySkill(escaped)
+
+
+@_REQUIRES_YAML
+def test_resources_reject_root_replaced_with_external_link(tmp_path: Path) -> None:
+    root = _write_skill(tmp_path / "skill", name="skill")
+    outside = _write_skill(tmp_path / "outside", name="outside")
+    (outside / "external.txt").write_text("external", encoding="utf-8")
+    skill = DirectorySkill(root)
+    root.rename(tmp_path / "previous")
+    _symlink(root, outside, directory=True)
+
+    with pytest.raises(ValueError, match="outside the Skill"):
+        skill.read_bytes("external.txt")
+    with pytest.raises(ValueError, match="outside the Skill"):
+        skill.list_resources()
+
+
+@_REQUIRES_YAML
+@pytest.mark.parametrize(
+    ("scalar", "cause"),
+    [("!!bool maybe", KeyError), ('!!int ""', IndexError), ('!!float ""', IndexError)],
+)
+def test_invalid_explicit_yaml_tags_are_reported_by_discovery(
+    tmp_path: Path, scalar: str, cause: type[Exception]
+) -> None:
+    bad = _write_skill(tmp_path / "a-invalid", name="bad", extra=f"value: {scalar}\n")
+    _write_skill(
+        tmp_path / "z-valid",
+        name="good",
+        extra='enabled: !!bool true\ncount: !!int "10"\nratio: !!float "1.5"\n',
+    )
+    source = str(bad.resolve() / "SKILL.md")
+
+    with pytest.raises(ValueError, match="Invalid Skill YAML") as exc_info:
+        DirectorySkill(bad)
+    assert source in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, cause)
+    with pytest.raises(ValueError, match="Invalid Skill YAML"):
+        discover_skills([tmp_path])
+
+    reported: list[tuple[Path, Exception]] = []
+    skills = discover_skills(
+        [tmp_path], on_error=lambda path, exc: reported.append((path, exc))
+    )
+    [(path, error)] = reported
+    assert path == bad.resolve()
+    assert isinstance(error, ValueError) and source in str(error)
+    assert isinstance(error.__cause__, cause)
+    [skill] = skills
+    assert skill.name == "good"
+    assert skill.metadata.extensions == {"enabled": True, "count": 10, "ratio": 1.5}
 
 
 @_REQUIRES_YAML
