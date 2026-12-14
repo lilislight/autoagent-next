@@ -106,3 +106,24 @@ git diff --check
 各平台已核对实际 Job 日志。见 [三平台运行](https://github.com/lilislight/autoagent-next/actions/runs/49274494698)、[Linux](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972475)、[macOS](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972816) 和 [Windows](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972866)。
 
 本地使用 `uv run --offline --locked --no-sync pytest -q -p no:cacheprovider -W error::RuntimeWarning`，分别选择上述文件、Core 测试目录及 Workspace。此次补丁以正确性验证为范围，性能数据沿用前次报告，未重跑基准。
+
+## Review R1 · 统一保护 Stream 的异步清理入口
+
+基线为 `4d43d3da6424374c04b48e90cfecbde194fb323c`，修复及验证提交为 `39592d1a81343cd89e3eaf6c136bd18272443a36`。
+
+在基线使用完整 Core Workflow 复现。Attempt Timeout 为 10 ms，异步迭代器的同步 `__aiter__()` 阻塞 20 ms 后抛出 `ValueError`，`aclose()` 需要等待 30 ms。修复前后 Invocation 均以 `UnitTimeoutError` 失败且无输出。修复前只记录 `init` 和 `close started`，修复后额外记录 `close completed`。另用仅匹配 `UnitTimeoutError` 的 RetryPolicy 验证，第一次 Attempt 的清理完成后才开始第二次 Entry，最终输出为 7。
+
+`_invoke()` 的初始化异常、初始化取消、未声明返回值处置，以及 `_reduce()` 的结束处理，均进入同一个 `_close_stream()`。现有 `stop_timeout_if_due()` 统一在实际调用 `aclose()` 之前执行，撤销已到期 Attempt 尚未发出的 Core 超时取消。同步 `close()` 仍按既有协议选择。清理开始时若期限未到，原 Timeout 仍可触发。沿用原任务与资源所有权，外部取消仍按原路径传播。见 [unit.py](../../src/autoagent/core/executor/unit.py)。
+
+新增 4 个完整 Workflow 回归。在基线为 3 个预期失败和 1 个通过。初始化业务异常触发超时且清理中断，初始化协议错误和未声明的异步生成器返回值也会因清理被打断而被误报为超时。修复后，三种已到期的清理都完成，后两者恢复为 `operator_contract / ContractError`。外部取消对照保持原生 `CancelledError` 及 Invocation 的 cancelled 状态。保留原 C1–C3 测试、尚未到期的异步清理对照，以及同步与双协议流选择测试。见 [Timing 回归](../../tests/test_timing_correctness.py) 和 [Executor 回归](../../tests/test_correctness_executor.py)。
+
+| 验证 | 实际结果 |
+| --- | --- |
+| Timing 文件 | 19 项通过 |
+| Timing、Stream、Executor、Policy、Execution、Event、Suspension、Checkpoint、SubWorkflow 定向回归 | 442 项通过 |
+| 本地 Core 全量、Workspace 全量 | 各 845 项通过 |
+| Ruff、Core Python 格式、diff 检查 | 通过 |
+| Linux、macOS Intel、Windows Core CI | 各 845 项通过 |
+| Windows 五轮定向 | 每轮 25 项通过，零失败 |
+
+本地运行参数仍为 `uv run --offline --locked --no-sync pytest -q -p no:cacheprovider -W error::RuntimeWarning`。已核对实际 Job 日志。见 [三平台运行](https://github.com/lilislight/autoagent-next/actions/runs/49277907860)、[Linux](https://github.com/lilislight/autoagent-next/actions/runs/49277907860/job/151612822361)、[macOS](https://github.com/lilislight/autoagent-next/actions/runs/49277907860/job/151612822994) 和 [Windows](https://github.com/lilislight/autoagent-next/actions/runs/49277907860/job/151612822925)。本轮保留原有性能证据，未重跑基准。
