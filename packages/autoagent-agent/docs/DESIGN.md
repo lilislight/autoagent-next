@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 设计已确认，Skills 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Skills 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -727,7 +727,7 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 ## 9. MCP Integration
 
-*状态：负责人确认设计，待实现与验收（Phase 5，2026-12-14）。*
+*状态：Phase 5 已独立验收（2026-12-14），详见 [最终验收](reviews/PHASE5-ACCEPTANCE.md)。*
 
 直接采用官方 MCP Python SDK 2.x Client；本模块不是 MCP 客户端框架或管理平台。连接、协议协商、Stdio/Streamable HTTP/旧 SSE、认证与客户端回调由官方 SDK 实现；Host/Agent App 或调用者负责连接所有权及 context 生命周期、用户认证交互、Token 持久化、配置、启停、重连、工具刷新及权限。AutoAgent 借用已经连接的 Client，不创建/关闭连接、不修改配置或注册回调。
 
