@@ -19,7 +19,7 @@
 | 3 | Tools & Policy | 否 | 3.1–3.3 已验收（3.3：2026-12-14） |
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 已独立验收（2026-12-14）；Rules 与独立 Environment 暂缓 |
 | 5 | MCP Integration | 否（基础接入） | 已独立验收（2026-12-14） |
-| 6 | Skills | 否（独立资源访问） | 设计已确认，待实现（2026-12-14） |
+| 6 | Skills | 否（独立资源访问） | 已独立验收（2026-12-14） |
 | 7 | Context Engineering | 视实际接口而定 | 待设计 |
 | 8 | Agent Orchestration | 视 Core 进度及前序模块而定 | 暂缓，待设计 |
 
@@ -56,7 +56,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 - **目标**：补充实际可复用工具，先完成本地文件、命令及进程能力；独立 Environment 与 Rules 暂缓，不预建抽象。使用已有 Tool/ToolSet，按 AD-013 独立组件验证。
 - **Phase 4.1 — File Tools**：已验收（2026-12-14），最终代码基线 `7555216`；首次实现撤回后按 AD-012 重新实现，按 AD-013 独立验证。七个工具（read/write/edit/list/glob/grep/manage_files）、Workspace 绑定、Python 原生文件操作与 regex/pathspec、FileChange/Diff 回调和独立使用示例。前置 Provider 小增量：Responses 图片工具结果编码及 Chat Completions 非文本结果转文本错误。参见 [正式需求](requirements/PHASE4.1.md)、[历史评审草案](requirements/PHASE4.1-FILE-TOOLS-DRAFT.md)、[实现报告](reports/REPORT-PHASE4.1-FILE-TOOLS.md)、[最终验收](reviews/PHASE4.1-ACCEPTANCE.md)、DESIGN §5.9–5.10/§7–8 与 AD-009–013。
-- **Phase 4.2 — CommandTools**：已独立验收（2026-12-14），最终代码基线 `999e00c`。两个工具 execute_command/manage_process；str 或 argv 直接执行、可配置 Shell/env、yield 与硬超时、合并有界输出及显式 Cursor、实例持有进程及清理。以 V2 execution 固定源码为复用起点，删去旧 Host/Session/Backend/Service 等层。见 [正式需求](requirements/PHASE4.2.md)、[实现报告](reports/REPORT-PHASE4.2-COMMAND-TOOLS.md)、[复审](reviews/PHASE4.2-REVIEW.md)、[最终验收](reviews/PHASE4.2-ACCEPTANCE.md)、DESIGN §8.5、AD-014/015。Agent 三平台包测试及五个示例通过；Windows Core 仍有独立缺陷，整个 SDK 三平台验收待 Core 修复。
+- **Phase 4.2 — CommandTools**：已独立验收（2026-12-14），最终代码基线 `999e00c`。两个工具 execute_command/manage_process；str 或 argv 直接执行、可配置 Shell/env、yield 与硬超时、合并有界输出及显式 Cursor、实例持有进程及清理。以 V2 execution 固定源码为复用起点，删去旧 Host/Session/Backend/Service 等层。见 [正式需求](requirements/PHASE4.2.md)、[实现报告](reports/REPORT-PHASE4.2-COMMAND-TOOLS.md)、[复审](reviews/PHASE4.2-REVIEW.md)、[最终验收](reviews/PHASE4.2-ACCEPTANCE.md)、DESIGN §8.5、AD-014/015。当时 Agent 三平台包测试及五个示例通过，Windows Core 存在独立缺陷，按 AD-015 分离验收；后续同步 Core timing correctness，最新矩阵见 Phase 6。
 - **后续**：负责人确认先进入 MCP；Web/HTTP、Python、Task 等其他 Built-in Tools 按实际需求再设计。Rule Policy、内置 OperationResolver、文件资源权限与独立 Environment 暂缓，讨论方案不作为实施要求。
 - **状态**：4.1、4.2 已验收，当前 Phase 4 基础工具范围收口；其他工具按需增补。旧 FileTools 实现/审查保存在 agent-rebuild-filetools-first-attempt，不计入现行验收。
 
@@ -70,7 +70,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 - **目标**：统一 Skill Protocol、SkillMetadata、DirectorySkill 本地实现、显式目录发现与 Catalog 文本渲染。普通 Python 资源访问接口可供任意 Workflow 使用；ReAct 复用 FileTools/CommandTools。
 - **约束**：仅实现目录来源；不新增 SkillSource/SkillSet/Snapshot/Runner/专用 LLM Tool/Operator，外部负责安装、选择、权限、Prompt 注入。可选 PyYAML extra，独立测试与三平台 CI。
-- **状态**：负责人确认设计（2026-12-14），待实现与验收。参见 [正式需求](requirements/PHASE6.md)、DESIGN §10、AD-017。
+- **状态**：负责人确认独立验收（2026-12-14），最终代码基线 `a388abb`；三平台 Skills 各 40 passed、Core 各 845 passed，Linux 双 extra 全仓 976 passed, 1 skipped。参见 [正式需求](requirements/PHASE6.md)、[实现报告](reports/REPORT-PHASE6-SKILLS.md)、[复审](reviews/PHASE6-REVIEW.md)、[最终验收](reviews/PHASE6-ACCEPTANCE.md)、DESIGN §10、AD-017。
 
 ### Phase 7 — Context Engineering（待设计）
 
@@ -86,5 +86,6 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 1. Phase 1–2 已验收，保持精简 Models 与组合式 Provider；其他协议/模型差异按需适配。
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
-3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围收口，按需增补其他工具，进入 Phase 5 MCP Integration。Windows Core 缺陷由 core-dev 独立处理，后续同步 main 复验 SDK。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
-4. Phase 5 已独立验收（代码基线 81bea5c）；Phase 6 Skills 设计已确认，按 PHASE6.md 实现并验收，随后推进 Context Engineering、Agent Orchestration，当前不进入编排实现。
+3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围已收口，其他工具按需增补。Core timing correctness 已同步；最新 Skills 修复矩阵三平台通过，但历史 Windows Stream 间歇性超时仍由 Core 负责人独立分析，不以重跑通过代替根因修复。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
+4. Phase 5 已独立验收（代码基线 81bea5c）；Phase 6 已独立验收（代码基线 a388abb），当前 Phase 1–6 基础范围已收口。最新三平台矩阵 Run 49319764080 全部通过；Linux 双 extra 全仓 976 passed, 1 skipped。
+5. 进入 Phase 7 Context Engineering 设计，先明确可供任意自定义 Workflow 复用的基本上下文契约，再确定具体子阶段；Phase 8 Agent Orchestration 随后设计。当前不预设未确认的接口或进入编排实现。
