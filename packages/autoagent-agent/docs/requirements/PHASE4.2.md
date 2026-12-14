@@ -11,7 +11,7 @@
 - 复用已验收的 FunctionTool、ToolSet、LLMToolCall/Result。普通 CommandTools class 持有资源、稳定的两个 FunctionTool 属性及 Iterable，不新增 ToolGroup、Service/Backend/ProcessHandle Protocol、ExecutionCapabilities、ToolContext、通用 ToolOutput 或配置框架。
 - 优先 Python 3.12+ 标准库 asyncio、subprocess、pathlib、shutil、codecs、collections、os、signal 等。异步子进程直接 await，不在线程中阻塞执行整条命令，不新建执行线程池；无需新增依赖。若确需额外依赖，先说明具体问题及获得负责人确认。
 - 不依赖 Core/Host/Session/Invocation；不预建 Environment、远程 Backend、PTY/ConPTY、持久 Shell、进程持久化/重连、日志管理器、Cache/Temp 专用管理、Preview Engine、Rule Policy 或 OperationResolver。保留现有通用 Policy 绑定能力但不默认安装策略。FileTools 不改动。
-- V2 execution 十个文件约 1207 行（含 logs/preview）；简化后以其规模为参照，不设 LOC 硬限制，不为缩短代码删掉真实能力或压缩格式。优先可读的成熟实现，仅为实际边界增加必要代码。
+- V2 execution 十个文件约 1209 行（含 logs/preview）；简化后以其规模为参照，不设 LOC 硬限制，不为缩短代码删掉真实能力或压缩格式。优先可读的成熟实现，仅为实际边界增加必要代码。
 
 ## 2. 公共接口
 
