@@ -115,7 +115,7 @@ async def execute_segment(
             deadline = started_ns + duration_ns(budget)
             body_raised_timeout = False
             try:
-                async with deadline_timeout(deadline):
+                async with deadline_timeout(deadline) as stop_timeout_if_due:
                     try:
                         result = await _invoke(
                             node,
@@ -126,6 +126,7 @@ async def execute_segment(
                             deadline,
                             call,
                             on_chunk,
+                            stop_timeout_if_due,
                         )
                     except TimeoutError:
                         body_raised_timeout = True
@@ -201,6 +202,7 @@ async def _invoke(
     deadline: int | None,
     call: CallTrace | None,
     on_chunk: Callable[[Any], None] | None,
+    stop_timeout_if_due: Callable[[], None] | None = None,
 ) -> Any:
     try:
         result = (
@@ -226,7 +228,15 @@ async def _invoke(
             raise
         del result
         return await _reduce(
-            node, kind, stream, input_value, context, deadline, call, on_chunk
+            node,
+            kind,
+            stream,
+            input_value,
+            context,
+            deadline,
+            call,
+            on_chunk,
+            stop_timeout_if_due,
         )
     # Only exact built-ins can skip checking the returned object's protocols.
     kind = type(result)
@@ -261,6 +271,7 @@ async def _reduce(
     deadline: int | None,
     call: CallTrace | None,
     on_chunk: Callable[[Any], None] | None,
+    stop_timeout_if_due: Callable[[], None] | None,
 ) -> Any:
     reducer = node.definition.stream.reducer
     ctx = StreamContext(context, None if input_value is UNSET else input_value)
@@ -309,6 +320,8 @@ async def _reduce(
         failed = False
         return result
     finally:
+        if kind == "async" and stop_timeout_if_due is not None:
+            stop_timeout_if_due()
         await _close_stream(source, kind, suppress=failed)
 
 

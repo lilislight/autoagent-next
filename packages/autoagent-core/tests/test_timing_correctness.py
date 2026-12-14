@@ -429,3 +429,110 @@ async def test_native_cancellation_is_preserved_when_attempt_time_has_elapsed(
     assert (
         invocation.result.state.status == "cancelled" and not invocation.result.errors
     )
+
+
+@pytest.mark.parametrize("expires_in", ["pull", "add", "finish", "close"])
+async def test_async_stream_cleanup_respects_when_timeout_is_confirmed(
+    monkeypatch, expires_in
+):
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    now = time.perf_counter_ns()
+    close_started, release_close = asyncio.Event(), asyncio.Event()
+    calls = []
+    timers = []
+
+    def schedule(delay, callback, *args, **kwargs):
+        if delay == 0.01:
+            handle = loop.call_soon(callback, *args, **kwargs)
+            timers.append(handle)
+            return handle
+        return call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", schedule)
+    monkeypatch.setattr(unit, "perf_counter_ns", lambda: now)
+    monkeypatch.setattr(time, "perf_counter_ns", lambda: now)
+
+    class Source:
+        def __init__(self, value: int):
+            self.value = value
+            self.sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            nonlocal now
+            if self.sent:
+                calls.append("exhausted")
+                raise StopAsyncIteration
+            calls.append("pull")
+            self.sent = True
+            if expires_in == "pull":
+                now += 20_000_000
+                # Let the due wakeup queue cancellation before the pull returns.
+                await asyncio.sleep(0)
+            return self.value
+
+        async def aclose(self):
+            nonlocal now
+            calls.append("close started")
+            if expires_in == "close":
+                now += 20_000_000
+            close_started.set()
+            await release_close.wait()
+            calls.append("close completed")
+
+    def chunks(value: int) -> AsyncIterator[int]:
+        return Source(value)
+
+    class Reducer(Last):
+        def add(self, ctx: StreamContext, state: int, chunk: int) -> int:
+            nonlocal now
+            calls.append("add")
+            if expires_in == "add":
+                now += 20_000_000
+            return chunk
+
+        def finish(self, ctx: StreamContext, state: int) -> int:
+            nonlocal now
+            calls.append("finish")
+            if expires_in == "finish":
+                now += 20_000_000
+            return state
+
+    def bind(ctx: OutputBindingContext) -> None:
+        calls.append("bound")
+
+    invocation = Invocation(
+        single(
+            Operator("chunks", chunks),
+            stream=Stream(Reducer()),
+            timeout=TimeoutPolicy(0.01),
+            output_binding=bind,
+        ),
+        input=7,
+    )
+    async with asyncio.timeout(2):
+        driving = asyncio.create_task(invocation.run())
+        await close_started.wait()
+        # Let both the due wakeup and its scheduled cancellation run while
+        # aclose is waiting. Only then let the cleanup complete.
+        await asyncio.sleep(0)
+        release_close.set()
+        result = await driving
+
+    assert len(timers) == 1
+    assert result.state.status == "failed" and result.outputs == {}
+    assert [(err.phase, err.type) for err in result.errors] == [
+        ("timeout", "UnitTimeoutError")
+    ]
+    expected = ["pull"]
+    if expires_in != "pull":
+        expected.append("add")
+    if expires_in in ("finish", "close"):
+        expected.extend(("exhausted", "finish"))
+    expected.append("close started")
+    if expires_in != "close":
+        expected.append("close completed")
+    assert calls == expected

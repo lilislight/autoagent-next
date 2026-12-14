@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from math import ceil
 
@@ -16,7 +16,7 @@ def duration_ns(seconds: float) -> int:
 
 
 @asynccontextmanager
-async def deadline_timeout(deadline_ns: int) -> AsyncIterator[None]:
+async def deadline_timeout(deadline_ns: int) -> AsyncIterator[Callable[[], None]]:
     loop = asyncio.get_running_loop()
     timer = asyncio.timeout(None)
     handle: asyncio.TimerHandle
@@ -33,10 +33,17 @@ async def deadline_timeout(deadline_ns: int) -> AsyncIterator[None]:
                 remaining_ns / NS_PER_SECOND + _LOOP_RESOLUTION, wake
             )
 
+    def stop_if_due() -> None:
+        if time.perf_counter_ns() >= deadline_ns:
+            handle.cancel()
+            if not timer.expired():
+                # A wakeup may already have queued the timeout cancellation.
+                timer.reschedule(None)
+
     async with timer:
         delay = max(0, deadline_ns - time.perf_counter_ns()) / NS_PER_SECOND
         handle = loop.call_later(delay, wake)
         try:
-            yield
+            yield stop_if_due
         finally:
             handle.cancel()
