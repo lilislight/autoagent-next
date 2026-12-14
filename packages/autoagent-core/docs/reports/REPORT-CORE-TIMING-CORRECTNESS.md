@@ -83,3 +83,26 @@ git diff --check
 固定核复测中，无 Timeout 策略的三类工作负载在各级别变化为 +0.1% 至 +4.6%，首轮为 −3.2% 至 +4.3%。带 Timeout 的 Stream 在两轮各级别均变慢，固定核增加 10.3% 至 13.7%，与新增的逐次拉取期限检查一致。带 Timeout 的短 Backoff Retry 固定核增加 13.2% 至 23.3%，该端到端数据包含实际等待及期限校验，未拆分 timer 成本。固定核原生 Checkpoint 三步变化在 −2.9% 至 +0.5% 之间。这些测量为单机微基准，涵盖原生转换和恢复，未测历史 JSON 编码成本及其他平台的性能。
 
 复现脚本接受 `--revision` 和 `--output`。用 `git archive 73909bf packages/autoagent-core/src` 提取基线并将其 `src` 置于 `PYTHONPATH`，候选用工作区 Core 源码。通过 `uv run --offline --locked --no-sync python packages/autoagent-core/benchmarks/core-timing-correctness/run_timing.py` 运行。固定核组在 uv 前使用 `taskset -c 1`，两组均使用默认 9 次样本。
+
+## Review 补丁 · 已到期 Stream 的异步清理
+
+基线为 `c83ee3d48c9acf7fb03353e2599cd8ccf3d558ea`，修复及 CI 提交为 `097aaa10ba245cd2cc8ad06a341e6d9260dfadff`。
+
+使用完整 Core Workflow 复现。设置 10 ms Attempt Timeout，让同步 Reducer 在 `add` 中阻塞 20 ms，异步迭代器的 `aclose()` 等待 30 ms。基线 Invocation 以 `UnitTimeoutError` 失败且没有输出，清理只记录 `close started`。修复后仍以 `UnitTimeoutError` 失败且没有输出，清理记录 `close started`、`close completed`。
+
+确定性回归使用受控时钟和事件，在 pull 已排队超时取消、同步 `add` 耗尽预算、同步 `finish` 返回迟到结果三个场景下，验证必要的清理均完成，迟到结果和 Output Binding 均未提交。另有一个对照先进入异步清理，再耗尽预算，验证现有 timer 仍能触发 Timeout。相同的四个用例在基线为 3 个失败和 1 个通过，在候选均通过。单独保留唤醒句柄的取消并去掉 `reschedule(None)` 的临时对照也验证了 pull 场景会重现中断。见 [定向测试](../../tests/test_timing_correctness.py)。
+
+进入异步 Stream 清理时，若实际期限已到，取消 Core 的待执行唤醒和已排队但尚未发出的 Timeout 取消。已发出的取消由原 `asyncio.Timeout` 上下文处理。迭代器仍由原任务直接关闭，native cancellation 仍走现有路径。Attempt 预算、迟到结果判定、异常分类和 Retry 沿用原逻辑。见 [_timing.py](../../src/autoagent/core/_timing.py) 和 [unit.py](../../src/autoagent/core/executor/unit.py)。
+
+| 验证 | 实际结果 |
+| --- | --- |
+| Timing 文件 | 15 项通过 |
+| Timing、Stream、Policy、Execution、Suspension、Checkpoint、SubWorkflow、Runtime Event、User Event | 412 项通过 |
+| 本地 Core 全量、Workspace 全量 | 各 841 项通过 |
+| Ruff、Core Python 格式、diff 检查 | 通过 |
+| Linux、macOS Intel、Windows Core CI | 各 841 项通过 |
+| Windows 五轮定向 | 每轮 21 项通过，零失败 |
+
+各平台已核对实际 Job 日志。见 [三平台运行](https://github.com/lilislight/autoagent-next/actions/runs/49274494698)、[Linux](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972475)、[macOS](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972816) 和 [Windows](https://github.com/lilislight/autoagent-next/actions/runs/49274494698/job/151600972866)。
+
+本地使用 `uv run --offline --locked --no-sync pytest -q -p no:cacheprovider -W error::RuntimeWarning`，分别选择上述文件、Core 测试目录及 Workspace。此次补丁以正确性验证为范围，性能数据沿用前次报告，未重跑基准。
