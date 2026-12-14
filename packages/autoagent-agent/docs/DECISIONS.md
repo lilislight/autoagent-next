@@ -101,3 +101,9 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 ## AD-015 — Agent 组件独立验收与 SDK 三平台 CI（2026-12-14）
 
 负责人确认 CommandTools Phase 4.2 独立验收，沿用 AD-013 基础组件独立验证原则。GitHub Actions 长期矩阵覆盖 Linux/macOS/Windows Python 3.12 的 Core、Agent 包测试与独立示例；保留 Linux 全仓、隔离包、lint/format/build。Agent 三平台实际通过，但 Windows Core 有独立时钟、超时及 Stream 缺陷。组件验收与整个 SDK 跨平台验收分离；此决策仅解除 PHASE4.2-REVIEW §4.3/6.3 中独立 Core 失败对本次 CommandTools 验收的阻塞，不降低任何公共契约、平台测试或 SDK 整体通过要求。Core 问题由 core-dev 专项调查、修复验收后合 main，再同步 agent-rebuild 复验；不通过跳过测试掩盖失败。详见 [最终验收](reviews/PHASE4.2-ACCEPTANCE.md)。
+
+## AD-016 — 官方 MCP Client 与薄工具适配（2026-12-14）
+
+负责人确认当前 Phase 4 以已验收 FileTools/CommandTools 收口，其他内置工具按需增补，Rules、内置 OperationResolver、独立 Environment 暂缓，进入 Phase 5 MCP Integration。
+
+直接借用官方 MCP Python SDK 2.x Client，不自建 MCPClient 或重复包装协议、Transport、Resources、Prompts、回调、OAuth 等能力。连接所有权、配置、用户交互、Token 持久化、断线重连、刷新、管理及权限由 Host/Agent App 或调用者控制。仅提供 MCPTool 与 load_mcp_tools，复用现有 Tool Protocol/ToolSet/Models/Policy，按远端 JSON Schema 离线校验及适配原内容，结构化结果使用 native，无普通 content 时转 JSON 文本；不增加公共 DTO、不隐式读取资源、不额外业务重试。支持官方 Stdio/Streamable HTTP/旧 SSE，不创建多服务 Registry、自动刷新、流式进度引擎或 Core Operator 包装。使用可选 mcp extra 与懒加载，复用 V2 适配、内容转换和分页源码。依据 AD-013/015 独立包测试及真实三平台 CI；具体契约见 DESIGN §9、[PHASE5.md](requirements/PHASE5.md)。
