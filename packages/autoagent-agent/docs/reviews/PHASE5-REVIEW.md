@@ -3,7 +3,7 @@
 - 日期：2026-12-14；分支 agent-rebuild。
 - 审查提交 `32468036a06351eef7576afe6d2304ab2fb67306`；真实代码及 CI 基线 `6e4227a1fc37dc50dbaa8c6c04823dab8ddaf40f`。两提交之间仅新增实现报告。
 - 对照 [PHASE5.md](../requirements/PHASE5.md)、DESIGN §6/9、AD-013/015/016、V2 固定源码及现有 Tool/Models。
-- **状态：架构通过，局部修复后复验；暂未验收。**
+- **状态：F1–F3 修复复审通过，建议独立验收，待负责人确认。**
 
 ## 1. 架构与验证
 
@@ -42,3 +42,29 @@ _content.py:60–71、79–89、93–95。embedded resource 的外层 content bl
 ## 4. 交付
 
 只修复 F1–F3 及报告准确性，保留原架构、公开契约、可选依赖、连接所有权与原有功能。不新建 SDK 层、不新增无关规则/参数限制，不修改 Core 或已验收 Models/Tools/Providers。补包内针对性回归，运行无 extra/带 extra Agent 测试与隔离验证、Linux 全仓、lint/format、build、独立示例及现有三平台 CI；记录实际提交/Run/Job、通过数与独立 Core 问题。更新 REPORT-PHASE5-MCP.md，提交 agent-rebuild，等待复审，不自行验收、不合 main、不改正式需求/设计/路线图/决策。
+
+## 5. 修复后复审（2026-12-14）
+
+复审基线 `a6f6abb7369f74e89330d87a0a061c1c73530928`，实际生产/测试基线 `81bea5cf7825f501d2b5725234019dff7f1091a8`。两者仅实现报告差异。相对前次审查只修改 tools.py、_content.py、test_mcp_tools.py 和实现报告；生产源码 454 行（235+214+5），净增 46 行，无新增依赖、公共契约、连接管理架构或 Core 改动。
+
+| 问题 | 复审结论 |
+| --- | --- |
+| F1 指数溢出 | 通过。tools.py:49–53、153–158，parse_float 使用 math.isfinite；回归覆盖正负指数溢出、嵌套结构、Policy 未收到非法数据、零远端调用、有限科学计数法和大整数。 |
+| F2 校验异常 | 通过。tools.py:163–193 将验证运行期普通异常与参数不匹配区分，ainvoke 返回 is_error 并保留 call_id/name；不捕获 BaseException。回归验证死循环引用产生 RecursionError 的原因链及合法树形递归 Schema 正常通过/非法树失败。 |
+| F3 资源元信息 | 通过。_content.py:52–66、89–121，内层放 native["resource"]，外层保留独立 meta/annotations，文本及媒体数据不重复，其他二进制保留原 blob。测试覆盖文本、图片、PDF 内外层同名 _meta。 |
+| Base64/重复拷贝 | 通过。官方 2.3.0 模型允许非法 base64 字符串的事实由构造实际 SDK 对象的回归及三平台测试间接验证；新增 ASCII 字符、长度和填充检查，不解码分配大字节缓冲，不验证具体媒体文件格式；去除逐块重复 deepcopy。 |
+| 报告 | 已核正 V2 函数引用、validator_for、实际 Content 类型、空成功 content=[] 及 Base64 证据。 |
+
+## 6. 修复后 CI 与结论
+
+Review Agent 直接读取 [Run 49275269400](https://github.com/lilislight/autoagent-next/actions/runs/49275269400) Job 状态与原始日志：
+
+| 平台 | Agent 基础 | MCP extra 专项 | 六个独立示例 | Core |
+| --- | --- | --- | --- | --- |
+| [Linux](https://github.com/lilislight/autoagent-next/actions/runs/49275269400/job/151603662244) | 85 passed, 7 skipped | 7 passed | 通过 | 826 passed |
+| [macOS](https://github.com/lilislight/autoagent-next/actions/runs/49275269400/job/151603661700) | 85 passed, 7 skipped | 7 passed | 通过 | 826 passed |
+| [Windows](https://github.com/lilislight/autoagent-next/actions/runs/49275269400/job/151603662344) | 85 passed, 7 skipped | 7 passed | 通过 | 824 passed, 2 failed |
+
+基础测试跳过六项可选 MCP 测试和一项平台专属测试；带 extra 时专项测试全部执行，无 MCP skip。Linux 无 extra 隔离 85/7、带 extra 隔离 91/1、全仓 917 passed, 1 skipped，lint、Python format、sdist/wheel 构建步骤通过。Windows Core 仍为既有 test_stream.py:292（超时后 finish）及 test_subworkflow.py:784（elapsed_ns=0），非本轮 MCP 变更引入；按 AD-015 组件独立验收，不宣称 SDK 全平台通过。公网 MCP/TLS/交互式 OAuth 与大规模性能未单独测试，符合当前范围；本轮未独立安装 SDK 或本地重跑全仓，证据来自实际源码、回归与 CI 日志，wheel 元数据核对来自实现报告。
+
+结论：前次审查阻塞项全部解决，保持薄适配层，无需继续改生产代码。建议负责人确认 Phase 5 独立验收后推进 Phase 6 Skills。此次仅更新审查记录，不修改正式需求/验收状态、不合 main。
