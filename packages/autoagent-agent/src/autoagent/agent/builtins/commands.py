@@ -23,6 +23,7 @@ from ._process import LocalProcess, settle, spawn_local_process
 __all__ = ["CommandTools"]
 
 _SUPPORTED_SHELLS = frozenset({"bash", "pwsh", "powershell"})
+_WINDOWS_DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.JS;.WS;.MSC"
 _WRITE_TIMEOUT_SECONDS = 5.0
 _COMMAND_PREVIEW_CHARS = 512
 
@@ -80,15 +81,6 @@ def _is_explicit_path(program: str) -> bool:
     )
 
 
-def _path_value(env: Mapping[str, str]) -> str:
-    if _is_windows():
-        for key, value in env.items():
-            if key.upper() == "PATH":
-                return value
-        return os.defpath
-    return env.get("PATH", os.defpath)
-
-
 def _env_get_ci(env: Mapping[str, str], name: str) -> str | None:
     target = name.upper()
     for key, value in env.items():
@@ -97,16 +89,80 @@ def _env_get_ci(env: Mapping[str, str], name: str) -> str | None:
     return None
 
 
-def _search_path_for_cwd(path_env: str, cwd: Path) -> str:
-    parts: list[str] = []
-    for entry in path_env.split(os.pathsep):
+def _windows_pathext(env: Mapping[str, str], *, pathsep: str = os.pathsep) -> list[str]:
+    raw = _env_get_ci(env, "PATHEXT") or _WINDOWS_DEFAULT_PATHEXT
+    return [ext.rstrip(".") for ext in raw.split(pathsep) if ext]
+
+
+def _windows_candidate_names(
+    name: str,
+    exts: list[str],
+    *,
+    explicit_path: bool,
+) -> list[str]:
+    upper = name.upper()
+    has_listed_ext = any(upper.endswith(ext.upper()) for ext in exts)
+    candidates = [name + ext for ext in exts]
+    if has_listed_ext:
+        candidates.insert(0, name)
+    elif (explicit_path and Path(name).suffix) or upper.endswith(".EXE"):
+        # Allow explicit file extensions and .exe executables even if PATHEXT was narrowed.
+        candidates.append(name)
+    return candidates
+
+
+def _search_path_dirs(
+    path_env: str,
+    cwd: Path,
+    *,
+    windows: bool | None = None,
+    pathsep: str = os.pathsep,
+) -> list[Path]:
+    if not path_env:
+        return []
+    is_win = _is_windows() if windows is None else windows
+    dirs: list[Path] = []
+    for raw_entry in path_env.split(pathsep):
+        entry = raw_entry.strip('"') if is_win else raw_entry
         if not entry:
-            parts.append(str(cwd))
-        elif os.path.isabs(entry):
-            parts.append(entry)
+            dirs.append(cwd)
         else:
-            parts.append(os.path.normpath(str(cwd / entry)))
-    return os.pathsep.join(parts)
+            path = Path(entry)
+            dirs.append(path if path.is_absolute() else cwd / path)
+    return dirs
+
+
+def _resolve_windows_program(program: str, cwd: Path, env: Mapping[str, str]) -> str:
+    exts = _windows_pathext(env)
+    if _is_explicit_path(program):
+        raw = Path(program).expanduser()
+        if raw.anchor and not raw.is_absolute():
+            raise ValueError(
+                "Ambiguous drive-relative program path; provide a complete path."
+            )
+        candidate = raw if raw.is_absolute() else cwd / raw
+        search_dirs = [candidate.parent]
+        names = _windows_candidate_names(candidate.name, exts, explicit_path=True)
+    else:
+        path_env = _env_get_ci(env, "PATH")
+        if path_env is None:
+            path_env = os.defpath
+        search_dirs = _search_path_dirs(path_env, cwd, windows=True)
+        if _env_get_ci(env, "NoDefaultCurrentDirectoryInExePath") is None:
+            search_dirs.insert(0, cwd)
+        names = _windows_candidate_names(program, exts, explicit_path=False)
+
+    seen: set[str] = set()
+    for directory in search_dirs:
+        key = os.path.normcase(str(directory))
+        if key in seen:
+            continue
+        seen.add(key)
+        for filename in names:
+            target = directory / filename
+            if target.exists() and not target.is_dir() and os.access(target, os.X_OK):
+                return str(target)
+    raise FileNotFoundError(f"Executable is not available: {program}")
 
 
 @dataclass
@@ -281,30 +337,28 @@ class CommandTools:
     def _resolve_program(self, program: str, cwd: Path, env: Mapping[str, str]) -> str:
         if not program or "\x00" in program:
             raise ValueError("Program must be a non-empty path or executable name.")
+        if _is_windows():
+            return _resolve_windows_program(program, cwd, env)
         if _is_explicit_path(program):
             raw = Path(program).expanduser()
-            if raw.anchor and not raw.is_absolute():
-                raise ValueError(
-                    "Ambiguous drive-relative program path; provide a complete path."
-                )
             candidate = raw if raw.is_absolute() else cwd / raw
-            normalized = Path(os.path.normpath(str(candidate)))
-            if _is_windows():
-                found = shutil.which(str(normalized))
-                if found is None:
-                    raise FileNotFoundError(f"Executable is not available: {program}")
-                return os.path.normpath(found)
-            if not normalized.exists():
+            if not candidate.exists():
                 raise FileNotFoundError(f"Executable is not available: {program}")
-            if not normalized.is_file() or not os.access(normalized, os.X_OK):
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
                 raise PermissionError(f"Program is not executable: {program}")
-            return str(normalized)
+            return str(candidate)
 
-        search_path = _search_path_for_cwd(_path_value(env), cwd)
+        path_env = env.get("PATH")
+        if path_env is None:
+            path_env = os.defpath
+        search_dirs = _search_path_dirs(path_env, cwd, windows=False)
+        if not search_dirs:
+            raise FileNotFoundError(f"Executable is not available: {program}")
+        search_path = os.pathsep.join(str(directory) for directory in search_dirs)
         found = shutil.which(program, path=search_path)
         if found is None:
             raise FileNotFoundError(f"Executable is not available: {program}")
-        return os.path.normpath(found)
+        return found
 
     def _resolve_shell_executable(
         self, dialect: str, spec: str | None, cwd: Path, env: Mapping[str, str]

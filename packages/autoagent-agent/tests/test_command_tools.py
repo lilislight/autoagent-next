@@ -1,6 +1,7 @@
 """Public built-in command execution and process management tests."""
 
 import asyncio
+import gc
 import json
 import os
 import shutil
@@ -8,6 +9,7 @@ import signal
 import stat
 import sys
 import time
+import tracemalloc
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +22,7 @@ from autoagent.agent.models import LLMToolCall, LLMToolResult, TextContent
 from autoagent.agent.tools import FunctionTool, ToolSet
 
 _IS_POSIX = os.name == "posix"
+_IS_WINDOWS = os.name == "nt"
 _HAS_BASH = _IS_POSIX and shutil.which("bash") is not None
 
 
@@ -48,7 +51,7 @@ def error_text(result: LLMToolResult) -> str:
 
 
 def py_cmd(code: str) -> list[str]:
-    return [sys.executable, "-u", "-c", code]
+    return [sys.executable, "-X", "utf8", "-u", "-c", code]
 
 
 def test_command_tools_exports_schema_and_validation(tmp_path: Path) -> None:
@@ -117,6 +120,8 @@ async def test_argv_literal_arguments_shell_and_missing_shell(tmp_path: Path) ->
                 api.execute_command,
                 command=[
                     sys.executable,
+                    "-X",
+                    "utf8",
                     "-c",
                     "import json, sys; print(json.dumps(sys.argv[1:], ensure_ascii=False))",
                     "",
@@ -323,7 +328,7 @@ async def test_short_nonzero_yield_read_and_wait_do_not_restart(tmp_path: Path) 
         )
         assert w2["state"] == "exited" and w2["exit_code"] == 0
         combined = started["output"] + r1["output"] + w1["output"] + w2["output"]
-        assert combined == "first\nsecond\ndone\n"
+        assert combined.replace("\r\n", "\n") == "first\nsecond\ndone\n"
         assert marker.read_text(encoding="utf-8") == "x"
 
         # Silent long command yields cleanly with empty output, and cursor=None waits for first output.
@@ -471,7 +476,7 @@ async def test_output_merging_utf8_eviction_cursors_and_pagination(
             next_cur = page["next_cursor"]
             if not page["has_more"]:
                 break
-        assert "3999你\n" in "".join(tail_parts)
+        assert "3999你\n" in "".join(tail_parts).replace("\r\n", "\n")
 
 
 async def test_stdin_initial_interactive_writes_close_and_backpressure(
@@ -544,7 +549,7 @@ async def test_stdin_initial_interactive_writes_close_and_backpressure(
         )
         assert done["state"] == "exited" and done["exit_code"] == 0
         all_out = reader["output"] + w1["output"] + w2["output"] + done["output"]
-        assert all_out == "ECHO:first\nECHO:second\nEOF\n"
+        assert all_out.replace("\r\n", "\n") == "ECHO:first\nECHO:second\nEOF\n"
 
         # Writing to closed stdin returns clear error.
         assert (
@@ -921,3 +926,286 @@ def test_unclosed_instance_rejects_different_event_loop(tmp_path: Path) -> None:
     assert res.is_error and "event loop" in error_text(res).lower()
     with pytest.raises(RuntimeError, match="event loop"):
         asyncio.run(api.aclose())
+
+
+async def test_symlink_parent_traversal_in_explicit_path_and_path_env(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    sub = outside / "sub"
+    workspace.mkdir()
+    sub.mkdir(parents=True)
+    link_dir = workspace / "link"
+    try:
+        link_dir.symlink_to(sub, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symbolic links unavailable: {exc}")
+
+    if _IS_WINDOWS:
+        (workspace / "run.cmd").write_text("@echo WRONG\r\n", encoding="utf-8")
+        (outside / "run.cmd").write_text("@echo EXPECTED\r\n", encoding="utf-8")
+        explicit_cmd = [".\\link\\..\\run"]
+        path_entry = "link\\.."
+    else:
+        for directory, label in ((workspace, "WRONG"), (outside, "EXPECTED")):
+            script = directory / "run"
+            script.write_text(
+                f"#!{sys.executable}\nprint({label!r})\n", encoding="utf-8"
+            )
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        explicit_cmd = ["./link/../run"]
+        path_entry = "link/.."
+
+    async with CommandTools(workspace) as api:
+        direct = payload(await invoke(api.execute_command, command=explicit_cmd))
+        assert direct["state"] == "exited" and direct["exit_code"] == 0
+        assert direct["output"].strip() == "EXPECTED"
+
+    # Relative PATH entry containing symlink + '..' must also follow OS resolution.
+    env_path = f"{path_entry}{os.pathsep}{os.environ.get('PATH', '')}"
+    async with CommandTools(workspace, env={"PATH": env_path}) as api:
+        via_path = payload(await invoke(api.execute_command, command=["run"]))
+        assert via_path["state"] == "exited" and via_path["exit_code"] == 0
+        assert via_path["output"].strip() == "EXPECTED"
+
+    # Preserving the final symlink path keeps venv-style interpreter identity intact.
+    if _IS_POSIX:
+        alias = workspace / "py_alias"
+        alias.symlink_to(Path(sys.executable))
+        async with CommandTools(workspace) as api:
+            argv0 = payload(
+                await invoke(
+                    api.execute_command,
+                    command=[
+                        str(alias),
+                        "-c",
+                        "import sys; print(sys.executable)",
+                    ],
+                )
+            )
+            assert argv0["state"] == "exited" and argv0["exit_code"] == 0
+            assert Path(argv0["output"].strip()).name == "py_alias"
+
+
+def test_windows_program_lookup_helpers(tmp_path: Path) -> None:
+    # Unit coverage for Windows PATHEXT candidate ordering and PATH parsing.
+    exts = commands_mod._windows_pathext({"pathext": ".CMD;.BAT"}, pathsep=";")
+    assert exts == [".CMD", ".BAT"]
+    assert commands_mod._windows_candidate_names("tool", exts, explicit_path=False) == [
+        "tool.CMD",
+        "tool.BAT",
+    ]
+    assert commands_mod._windows_candidate_names(
+        "tool.cmd", exts, explicit_path=False
+    ) == ["tool.cmd", "tool.cmd.CMD", "tool.cmd.BAT"]
+    assert commands_mod._windows_candidate_names(
+        "python.exe", exts, explicit_path=True
+    ) == ["python.exe.CMD", "python.exe.BAT", "python.exe"]
+    assert commands_mod._windows_candidate_names(
+        "pwsh.exe", exts, explicit_path=False
+    ) == ["pwsh.exe.CMD", "pwsh.exe.BAT", "pwsh.exe"]
+
+    cwd = tmp_path / "ws"
+    dirs = commands_mod._search_path_dirs(
+        '"link/..";;bin', cwd, windows=True, pathsep=";"
+    )
+    assert dirs == [cwd / "link/..", cwd, cwd / "bin"]
+    assert commands_mod._search_path_dirs("", cwd, windows=True, pathsep=";") == []
+
+
+@pytest.mark.skipif(not _IS_WINDOWS, reason="Windows real execution and PowerShell")
+async def test_windows_effective_cwd_pathext_env_powershell_and_taskkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host_dir = tmp_path / "host cwd"
+    child_dir = tmp_path / "child cwd 你好"
+    host_dir.mkdir()
+    child_dir.mkdir()
+
+    (host_dir / "tool.cmd").write_text("@echo FROM_HOST\r\n", encoding="utf-8")
+    (child_dir / "tool.cmd").write_text("@echo FROM_CHILD_CMD\r\n", encoding="utf-8")
+    (child_dir / "tool.bat").write_text("@echo FROM_CHILD_BAT\r\n", encoding="utf-8")
+    (child_dir / "onlycmd.cmd").write_text("@echo ONLY_CMD\r\n", encoding="utf-8")
+
+    monkeypatch.chdir(host_dir)
+
+    # Effective child cwd + PATHEXT override (.BAT before .CMD) beats host cwd and parent PATHEXT.
+    async with CommandTools(
+        tmp_path,
+        env={"PATHEXT": ".BAT;.CMD", "aa_case_var": "from_override"},
+    ) as api:
+        res_bat = payload(
+            await invoke(api.execute_command, command=["tool"], cwd=str(child_dir))
+        )
+        assert res_bat["state"] == "exited" and res_bat["exit_code"] == 0
+        assert res_bat["output"].strip() == "FROM_CHILD_BAT"
+
+        # Explicit path inside directory with spaces and Unicode works.
+        res_explicit = payload(
+            await invoke(
+                api.execute_command,
+                command=[".\\onlycmd"],
+                cwd=str(child_dir),
+            )
+        )
+        assert res_explicit["state"] == "exited" and res_explicit["exit_code"] == 0
+        assert res_explicit["output"].strip() == "ONLY_CMD"
+
+    # Reversed PATHEXT (.CMD before .BAT) selects tool.cmd in child_dir.
+    async with CommandTools(tmp_path, env={"PATHEXT": ".CMD;.BAT"}) as api:
+        res_cmd = payload(
+            await invoke(api.execute_command, command=["tool"], cwd=str(child_dir))
+        )
+        assert res_cmd["state"] == "exited" and res_cmd["exit_code"] == 0
+        assert res_cmd["output"].strip() == "FROM_CHILD_CMD"
+
+    # Narrow PATHEXT (.BAT only) rejects bare lookup for onlycmd.cmd.
+    async with CommandTools(tmp_path, env={"PATHEXT": ".BAT"}) as api:
+        err = error_text(
+            await invoke(api.execute_command, command=["onlycmd"], cwd=str(child_dir))
+        )
+        assert "not available" in err.lower()
+
+    # Case-insensitive env override on Windows replaces existing mixed-case key cleanly.
+    monkeypatch.setenv("AA_MIXED_CASE", "parent")
+    async with CommandTools(tmp_path, env={"aa_mixed_case": "overridden"}) as api:
+        env_check = payload(
+            await invoke(
+                api.execute_command,
+                command=py_cmd("import os; print(os.environ['AA_MIXED_CASE'])"),
+            )
+        )
+        assert env_check["output"].strip() == "overridden"
+
+    # Verify available PowerShell interpreters (pwsh and/or Windows PowerShell 5.1).
+    tested_shells = 0
+    for shell_name in ("pwsh", "powershell"):
+        async with CommandTools(tmp_path, shell=shell_name) as sh_api:
+            desc = sh_api.execute_command.definition.description or ""
+            if "unavailable" in desc.lower():
+                continue
+            tested_shells += 1
+            if shell_name == "powershell":
+                assert "&&" in desc
+            ps_res = payload(
+                await invoke(
+                    sh_api.execute_command,
+                    command="Write-Output '你好 PowerShell' | ForEach-Object { $_ }",
+                )
+            )
+            assert ps_res["state"] == "exited" and ps_res["exit_code"] == 0
+            assert "你好 PowerShell" in ps_res["output"]
+    assert tested_shells >= 1
+
+    # Verify Windows terminate/taskkill stops a parent + grandchild cleanly.
+    grandchild_pid_file = tmp_path / "win_grandchild.pid"
+    tree_code = (
+        "import pathlib, subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(p.pid), encoding='utf-8')\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    async with CommandTools(tmp_path) as api:
+        started = payload(
+            await invoke(
+                api.execute_command, command=py_cmd(tree_code), yield_seconds=0
+            )
+        )
+        pid = started["process_id"]
+        ready = payload(
+            await invoke(
+                api.manage_process,
+                operation="read",
+                process_id=pid,
+                cursor=started["next_cursor"],
+                wait_seconds=5,
+            )
+        )
+        assert "ready" in (started["output"] + ready["output"])
+        stopped = payload(
+            await invoke(api.manage_process, operation="terminate", process_id=pid)
+        )
+        assert stopped["state"] == "terminated"
+        assert grandchild_pid_file.exists()
+
+
+async def test_initial_stdin_is_released_after_delivery(tmp_path: Path) -> None:
+    size = 4 * 1024 * 1024
+    async with CommandTools(tmp_path) as api:
+        # 1. Completed record no longer retains the 4 MiB initial stdin payload.
+        tracemalloc.start()
+        try:
+            res = payload(
+                await invoke(
+                    api.execute_command,
+                    command=py_cmd("import sys; print(len(sys.stdin.read()))"),
+                    stdin="s" * size,
+                )
+            )
+            assert res["state"] == "exited" and res["output"].strip() == str(size)
+            handle = api._records[res["process_id"]].handle
+            assert handle is not None
+            assert not hasattr(handle, "_stdin_data")
+            assert handle._feed is None
+            gc.collect()
+            current_bytes, _ = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert current_bytes < size // 2
+        for obj in gc.get_referents(handle.__dict__):
+            if isinstance(obj, (bytes, bytearray, str)):
+                assert len(obj) < 1024 * 1024
+
+        # 2. Running process with keep_stdin_open=True also releases initial stdin once written.
+        running = payload(
+            await invoke(
+                api.execute_command,
+                command=py_cmd(
+                    "import sys\n"
+                    f"data = sys.stdin.read({size})\n"
+                    "print(f'READ:{len(data)}', flush=True)\n"
+                    "rest = sys.stdin.read()\n"
+                    "print(f'REST:{rest}', flush=True)\n"
+                ),
+                stdin="k" * size,
+                keep_stdin_open=True,
+                yield_seconds=0,
+            )
+        )
+        pid = running["process_id"]
+        got = payload(
+            await invoke(
+                api.manage_process,
+                operation="read",
+                process_id=pid,
+                cursor=running["next_cursor"],
+                wait_seconds=5,
+            )
+        )
+        assert f"READ:{size}" in (running["output"] + got["output"])
+        run_handle = api._records[pid].handle
+        assert run_handle is not None
+        assert run_handle._feed is None
+        for obj in gc.get_referents(run_handle.__dict__):
+            if isinstance(obj, (bytes, bytearray, str)):
+                assert len(obj) < 1024 * 1024
+        # Subsequent write and close still work in order.
+        await invoke(
+            api.manage_process,
+            operation="write",
+            process_id=pid,
+            text="tail",
+            close_stdin=True,
+        )
+        done = payload(
+            await invoke(
+                api.manage_process,
+                operation="wait",
+                process_id=pid,
+                cursor=got["next_cursor"],
+                wait_seconds=5,
+            )
+        )
+        assert done["state"] == "exited" and "REST:tail" in done["output"]

@@ -1,0 +1,66 @@
+name: SDK Cross-Platform Tests
+
+on:
+  push:
+    branches:
+      - main
+      - agent-rebuild
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        python-version:
+          - "3.12"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync workspace dependencies
+        run: uv sync --locked --all-packages
+
+      - name: Print runner environment
+        run: |
+          uv --version
+          uv run python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+
+      - name: Run Core and Agent package tests
+        run: uv run pytest -rs packages/autoagent-core/tests packages/autoagent-agent/tests
+
+      - name: Run standalone Agent examples
+        run: |
+          uv run python packages/autoagent-agent/examples/models.py
+          uv run python packages/autoagent-agent/examples/providers.py
+          uv run python packages/autoagent-agent/examples/tools.py
+          uv run python packages/autoagent-agent/examples/file_tools.py
+          uv run python packages/autoagent-agent/examples/commands.py
+
+      - name: Run Linux isolated package test, workspace test, lint, format, and build
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          uv run --isolated --package autoagent-agent --no-dev --with pytest --with pytest-asyncio pytest -rs packages/autoagent-agent/tests
+          uv run pytest -rs
+          uv run ruff check .
+          uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples packages/autoagent-agent/benchmarks packages/autoagent-core/src packages/autoagent-core/tests
+          uv build --package autoagent-agent

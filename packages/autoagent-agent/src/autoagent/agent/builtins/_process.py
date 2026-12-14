@@ -78,7 +78,6 @@ class LocalProcess:
         self._protocol = protocol
         self._timeout = timeout
         self._max_retained_bytes = max_retained_bytes
-        self._stdin_data = stdin_data
         self._keep_stdin_open = keep_stdin_open
 
         self.started = time.monotonic()
@@ -99,7 +98,7 @@ class LocalProcess:
         assert process.stdout is not None
         self._reader = asyncio.create_task(self._collect(process.stdout))
         self._feed: asyncio.Task[None] | None = (
-            asyncio.create_task(self._initial_input())
+            asyncio.create_task(self._initial_input(stdin_data))
             if process.stdin is not None
             and (stdin_data is not None or not keep_stdin_open)
             else None
@@ -170,14 +169,19 @@ class LocalProcess:
             index += 1 if forward else -1
         return self._start + index
 
-    async def _initial_input(self) -> None:
+    async def _initial_input(self, data: bytes | None) -> None:
         try:
+            payload = b"" if data is None else data
+            data = None
             await self._write_locked(
-                b"" if self._stdin_data is None else self._stdin_data,
+                payload,
                 close_stdin=not self._keep_stdin_open,
             )
+            payload = b""
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            self._feed = None
 
     async def _write_locked(self, data: bytes, *, close_stdin: bool) -> None:
         async with self._input_lock:
@@ -203,12 +207,9 @@ class LocalProcess:
 
     async def write(self, data: bytes, *, close_stdin: bool = False) -> None:
         """Write UTF-8 bytes to open stdin and/or close it, serialized with initial input."""
-        if (
-            self._feed is not None
-            and asyncio.current_task() is not self._feed
-            and not self._feed.done()
-        ):
-            await asyncio.shield(self._feed)
+        feed = self._feed
+        if feed is not None and asyncio.current_task() is not feed and not feed.done():
+            await asyncio.shield(feed)
         await self._write_locked(data, close_stdin=close_stdin)
 
     def _close_stdin_nowait(self) -> None:
