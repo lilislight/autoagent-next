@@ -73,3 +73,43 @@ Linux CI 复核通过全部隔离环境、全仓两种安装方式、lint、格�
 ## 验证边界
 
 资源归属检查采用调用时的路径解析，设计范围为普通目录文件访问。测试未验证恶意并发替换下的文件系统隔离。Catalog 遇到 XML 1.0 无法表达的字符时在渲染时明确报错，元数据加载仍遵守自身契约。正文和资源保持实时读取。性能基准不在本阶段交付范围内。
+
+## F1 / F2 复审修复
+
+修复以审查提交 `f4f324c` 为基线，生产代码和回归测试提交为 `a388abb`。本节记录本次验证，前文保留首次实现的证据。[复审意见](../reviews/PHASE6-REVIEW.md) · [修复提交](https://github.com/lilislight/autoagent-next/commit/a388abbb9a4aada8f3013c9bb827e25fa5786734)
+
+- **F1。** 使用锁定的 PyYAML `6.0.4` 复现 `!!bool maybe` 的 `KeyError`，以及 `!!int ""`、`!!float ""` 的 `IndexError`。仅在 `yaml.load` 边界将这两类构造异常转换为带 `SKILL.md` 路径的 `ValueError`，保留原始 cause。回归覆盖直接构造、默认发现报错和 `on_error` 收到错误后继续发现有效 Skill。合法显式标签、alias 和 merge 的用例通过。
+- **F2。** 复现了原根目录移动后被外部目录链接替换，列表返回外部文件而读取拒绝该文件的情况。`list_resources()` 在遍历前重新解析根目录路径，解析结果离开原根路径时明确报错。回归同时验证同路径普通目录替换后，正文、列表和资源仍实时读取，元数据仍为构造时的值。构造时通过目录链接定位 Skill 和读取内部资源链接的用例通过。
+
+新增四个回归用例在修复前均失败，修复后全部通过。改动集中在现有解析和列举边界，继续使用锁定依赖和现有公开接口。
+
+### 本地验证
+
+Linux，Python 3.12.16，uv 0.13.12。
+
+| 验证项 | 结果 |
+| --- | --- |
+| Agent 基础安装 | 89 通过，43 跳过。 |
+| MCP / Skills 专项 | 分别 7 和 40 通过，均无跳过。 |
+| 隔离 Agent，基础安装 | 89 通过，43 跳过。 |
+| 隔离 Agent，开启 `mcp` | 95 通过，37 跳过。 |
+| 隔离 Agent，开启 `skills` | 125 通过，7 跳过。 |
+| 全仓，基础安装 | 934 通过，43 跳过。 |
+| 全仓，同时开启 `mcp` 和 `skills` | 976 通过，1 跳过。 |
+| 七个独立示例 | `models.py`、`providers.py`、`tools.py`、`file_tools.py`、`commands.py`、`mcp_tools.py`、`skills.py` 均通过。 |
+| lint、format 和 lock | `ruff check .`、排除 Markdown 的全仓格式检查（154 个文件）、现有 CI 范围格式检查（118 个文件）及 `uv lock --check` 均通过。 |
+| 构建与产物元数据 | wheel 与 sdist 构建成功，两个产物均只在 `skills` extra 声明 PyYAML。 |
+
+基础和单 extra 安装按依赖配置跳过对应可选用例。Linux 双 extra 全仓测试中跳过的是既有 Windows PowerShell 专用用例。
+
+### 三平台 CI
+
+修复提交 `a388abb` 的三平台矩阵通过。首次 push 触发的运行中 Linux、Windows 通过，macOS 持续等待 runner。对同一提交手动触发既有工作流，三平台均通过后取消首次运行中仍排队的作业。[通过的 Run 49319764080](https://github.com/lilislight/autoagent-next/actions/runs/49319764080) · [首次 Run 49319043687](https://github.com/lilislight/autoagent-next/actions/runs/49319043687)
+
+| 平台 | Agent 基础 | MCP 专项 | Skills 专项 | Core | 独立示例 | Job |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Linux，Python 3.12.16 | 89 通过，43 跳过 | 7 通过 | 40 通过 | 845 通过 | 7 通过 | [151759453292](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759453292) |
+| macOS，Python 3.12.10 | 89 通过，43 跳过 | 7 通过 | 40 通过 | 845 通过 | 7 通过 | [151759452588](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759452588) |
+| Windows，Python 3.12.10 | 89 通过，43 跳过 | 7 通过 | 40 通过 | 845 通过 | 7 通过 | [151759453267](https://github.com/lilislight/autoagent-next/actions/runs/49319764080/job/151759453267) |
+
+三个平台的 Skills 专项均执行了符号链接回归。Linux CI 的隔离环境、两种全仓安装、lint、format、构建及产物元数据检查均通过，与本地结果一致。Windows Core 本次通过，历史超时问题仍由 Core 负责人独立处理。
