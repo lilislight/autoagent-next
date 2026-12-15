@@ -20,8 +20,8 @@
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 已独立验收（2026-12-14）；Rules 与独立 Environment 暂缓 |
 | 5 | MCP Integration | 否（基础接入） | 已独立验收（2026-12-14） |
 | 6 | Skills | 否（独立资源访问） | 已独立验收（2026-12-14） |
-| 7 | Context Engineering | 视实际接口而定 | 待设计 |
-| 8 | Agent Orchestration | 视 Core 进度及前序模块而定 | 暂缓，待设计 |
+| 7 | Context Engineering | 视实际接口而定 | 与 Phase 8 联合设计，按 Workflow 需求推进 |
+| 8 | Agent Orchestration | 视 Core 进度及前序模块而定 | 联合阶段，优先设计 Agent Workflow |
 
 Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 Phase 5 上下文已分别调整为 Phase 8 和 Phase 7；新的 Phase 4–6 对应 Harness 能力。历史文档保留当时编号与语义。
 
@@ -75,12 +75,12 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ### Phase 7 — Context Engineering（待设计）
 
 - **目标**：Conversation 与 Prompt/Request 组织、Token 预算、上下文压缩、工具输出管理、信息源、记忆及 Cache 策略；不承担宿主 Session 和持久化管理。
-- **状态**：规划确认，具体契约在 Agent 编排前讨论。参见 DESIGN §11。
+- **状态**：负责人确认与 Phase 8 联合推进（2026-12-15）；优先设计 Agent Workflow，按实际编排需求确定最小 Conversation、Context 与 Request 契约，再逐步设计压缩、预算、缓存、记忆等能力。不要求先完成全部 Context Engineering。Session 生命周期与持久化仍属宿主。参见 DESIGN §11、AD-018。
 
-### Phase 8 — Agent Orchestration（暂缓，待设计）
+### Phase 8 — Agent Orchestration（与 Phase 7 联合推进，Workflow 优先）
 
 - **目标**：复用 Core 运行能力，将 Provider、Tool、Policy、Context 等组合为实际 Agent Workflow；后续讨论审批、Agent Loop、ReAct、Plan 与多 Agent 交互。
-- **状态**：暂停原编排开发计划，待前序能力推进后再定义范围和接口。基础组件采用包内测试和独立示例；正式编排完成后再开展真实跨包端到端验证（AD-013）。参见 DESIGN §12。
+- **状态**：进入 Agent Workflow 设计；与 Phase 7 联合推进，不等待高级 Context 能力。基础组件继续独立验证；实际编排产生后增加真实跨包端到端测试（AD-013）。具体节点、状态、公共接口和实施子阶段待确认。参见 DESIGN §12、AD-018。
 
 ## 5. 下一步
 
@@ -88,4 +88,4 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
 3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围已收口，其他工具按需增补。Core timing correctness 已同步；最新 Skills 修复矩阵三平台通过，但历史 Windows Stream 间歇性超时仍由 Core 负责人独立分析，不以重跑通过代替根因修复。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
 4. Phase 5 已独立验收（代码基线 81bea5c）；Phase 6 已独立验收（代码基线 a388abb），当前 Phase 1–6 基础范围已收口。最新三平台矩阵 Run 49319764080 全部通过；Linux 双 extra 全仓 976 passed, 1 skipped。
-5. 进入 Phase 7 Context Engineering 设计，先明确可供任意自定义 Workflow 复用的基本上下文契约，再确定具体子阶段；Phase 8 Agent Orchestration 随后设计。当前不预设未确认的接口或进入编排实现。
+5. Phase 7/8 联合推进（AD-018），保留原编号以维持历史引用。先设计最小可用 Agent Workflow，再由实际数据流与执行需求反推 Context；逐步完善高级上下文能力。当前处于 Workflow 设计讨论，不预设未确认的契约或进入实现。
