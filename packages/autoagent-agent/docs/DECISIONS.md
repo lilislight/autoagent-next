@@ -111,3 +111,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 ## AD-017 — Skill 统一资源访问 Protocol 与目录实现（2026-12-14）
 
 负责人确认 Skills 是通用知识/指令/资源访问对象，而不是 LLM Tool 或执行系统。保留 SkillMetadata 及统一 Skill Protocol（metadata/name/description/location、read、list_resources、read_text、read_bytes），当前仅 DirectorySkill；未来 HTTP 等来源可直接实现相同接口，不预建双层 SkillSource 或其他 Backend。location 为通用字符串引用，本地实现额外提供 directory/path；资源路径相对 Skill，不与 FileTools workspace 或权限绑定。普通同步 Python 方法供任意自定义 Workflow 使用；ReAct/Coding Agent 可仅用显式目录发现和 Catalog 生成，将路径交给现有 FileTools/CommandTools，无需 Skill 专用工具。metadata 构造时解析，正文与资源实时读取，不实施 allowed-tools 等扩展语义。发现返回普通列表、错误回调，Catalog 返回纯文本而不自动注入 Prompt。删除 V2 SkillSet、Snapshot、Freeze、Runner、资源分页/DTO、Core Operator 及管理架构。可选 PyYAML extra、懒加载，按 AD-013/015 验证，完整契约见 DESIGN §10、[PHASE6.md](requirements/PHASE6.md)。
+
+## AD-018 — Context Engineering 与 Agent Orchestration 联合推进，Workflow 优先（2026-12-15）
+
+负责人确认 Phase 7 与 Phase 8 不再严格串行：先设计实际 Agent Workflow，再根据具体数据流与执行需求确定 Context、Conversation、Request 组织及后续压缩等能力，联合迭代。不以高级 Context Engineering 全部完成作为编排前置条件。保留 Phase 7/8 编号以维持历史文档引用，具体交付子阶段、节点及公开契约待后续确认。此决定替代先完成 Context 再设计编排的原顺序，不改变已验收 Phase 1–6、Core Runtime 与 Host/产品层边界；Session 生命周期与持久化仍由外部负责，正式编排使用真实跨包测试（AD-013）。
