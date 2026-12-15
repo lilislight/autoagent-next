@@ -751,20 +751,20 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 11. 长对话历史与上下文工程（Context Engineering）
 
-*状态：功能范围已确认，具体设计待定（Phase 7）。*
+*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；具体 Context 契约待定。*
 
 - Conversation 原生对话数据及视图、历史投影/替换、Prompt 与 LLMRequest 构建。
 - Token 统计/估算与上下文预算、长历史摘要和压缩、工具输出裁剪与替换、Prompt Cache 友好的上下文组织。
 - 文件、MCP Resources、Skill 等信息来源的按需组合；记忆提取、检索、注入等通用能力，不绑定具体存储或数据库。Conversation 属于 SDK 数据，Session 的管理、持久化及用户产品行为属于 Application/Host。
-- 在 Agent Orchestration 前明确基本上下文契约，避免先实现 Agent Loop 再重复重构。具体数据结构、策略及交付子阶段待设计。
+- 先设计实际 Agent Workflow，根据其数据流与执行需求确定最小 Conversation、Context 和 Request 契约，与编排共同迭代；不以全部 Context Engineering 完成为编排前置条件。高级压缩、预算、Cache、Memory 按实际需求推进。具体数据结构、策略及交付子阶段待设计。
 
 ## 12. Core 集成与 Agent 编排（Agent Orchestration）
 
 **现行测试边界（AD-013）**：Phase 1–7 基础组件以包内功能/组合测试及独立使用示例为主，不强制构建临时 Core Workflow、StreamReducer、工具路由、权限分支或根目录跨包测试。真正的跨包端到端测试留到正式 Orchestration/Host 功能产生时。上文及历史阶段需求的 Core 集成验证条款仅作历史证据，不再作为现行交付要求；不改变组件本身与 Core 原生数据/执行契约的兼容目标。
 
-*状态：暂缓具体设计（Phase 8）。此前 ROADMAP 的 Phase 4 已重新编号；Phase 1 起使用真实 Core 验证基础设施的组合不受影响。*
+*状态：Phase 8 与 Phase 7 联合推进，优先设计 Agent Workflow（AD-018）；具体编排契约待确认。此前 ROADMAP 的 Phase 4 已重新编号；历史验证证据不受影响。*
 
 - 基于 Core 的 Operator、Stream、Map、Condition、Suspension、Workflow 等组合 Provider/LLM 调用、ToolSet 查找、Policy 路由、Tool 执行、Context 与结果聚合；审批/挂起及恢复使用 Core 能力，由上层组织实际授权与执行的关联。
 - 后续讨论可复用 Agent Loop、ReAct、Plan、Agent Workflow Builder、多 Workflow/多 Agent 调用与交互，不预设产品级父子 Agent、Host 或 Session 继承机制。
-- Core 是通用 Runtime；不在 Agent 内再实现 Runtime、Scheduler、Recovery 或持久化引擎。待前序能力设计/交付后明确具体编排需求，不要求提前实现所有可选扩展。
+- Core 是通用 Runtime；不在 Agent 内再实现 Runtime、Scheduler、Recovery 或持久化引擎。基于已验收 Phase 1–6 组件先明确实际编排需求，再与必要 Context 能力联合设计，不要求提前实现所有可选扩展。
 
