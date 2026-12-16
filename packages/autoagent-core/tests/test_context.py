@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 import pytest
@@ -15,6 +16,7 @@ from autoagent.core import (
     Edge,
     InputMappingContext,
     Invocation,
+    InvocationResult,
     Map,
     Node,
     Operator,
@@ -51,6 +53,101 @@ class FullEventRecorder:
 
 def identity(value: int) -> int:
     return value
+
+
+async def test_result_context_is_read_only_and_independent_of_exit_outputs() -> None:
+    workflow = Workflow("one", (Node("exit", Operator("id", identity)),), ())
+    inv = Invocation(workflow, input=7)
+    assert inv.result.context == {}
+    result = await inv.run()
+    assert result.context == {} and result.outputs == {"exit": 7}
+    assert InvocationResult(inv.id, result.state).context == {}
+    with pytest.raises(TypeError):
+        result.context["exit"] = 1  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "case", ["none", "empty", "missing", "replace", "same", "delete"]
+)
+async def test_watch_only_wakes_for_effective_intermediate_context_commits(
+    case: str,
+) -> None:
+    class Value:
+        def __eq__(self, other: object) -> bool:
+            pytest.fail("Committing a patch must not compare business values.")
+
+    original, replacement = Value(), Value()
+    patches = {
+        "none": None,
+        "empty": ContextPatch(),
+        "missing": ContextPatch(delete=("missing",)),
+        "replace": ContextPatch(
+            set={"key": replacement, "nullable": None}, delete=("old",)
+        ),
+        "same": ContextPatch(set={"key": original}),
+        "delete": ContextPatch(delete=("old",)),
+    }
+    entered, commit, committed, finish = (asyncio.Event() for _ in range(4))
+
+    async def first(value: int) -> int:
+        entered.set()
+        await commit.wait()
+        return value
+
+    def bind(ctx: OutputBindingContext) -> ContextPatch | None:
+        assert ctx.context is live.context
+        return patches[case]
+
+    async def last(value: int) -> int:
+        committed.set()
+        await finish.wait()
+        return value
+
+    workflow = Workflow(
+        "watch-context",
+        (
+            Node("first", Operator("first", first), output_binding=bind),
+            Node("exit", Operator("last", last)),
+        ),
+        (Edge("next", "first", "exit"),),
+    )
+    inv = Invocation(workflow, input=7, context={"key": original, "old": None})
+    live = inv.result
+    assert live.context["key"] is original
+    with pytest.raises(TypeError):
+        del live.context["key"]  # type: ignore[attr-defined]
+    async with (
+        asyncio.timeout(3),
+        aclosing(inv.watch()) as watch,
+        asyncio.TaskGroup() as tasks,
+    ):
+        drive = tasks.create_task(inv.run())
+        await entered.wait()
+        assert (await anext(watch)).context is live.context
+        pending = tasks.create_task(anext(watch))
+        commit.set()
+        await committed.wait()
+        if case in ("none", "empty", "missing"):
+            await asyncio.sleep(0)
+            assert not pending.done()
+        else:
+            view = await pending
+            assert (
+                view.state.status == "running"
+                and view.outputs == {}
+                and not view.errors
+            )
+            assert view.context is live.context is inv.result.context
+            pending = tasks.create_task(anext(watch))
+        assert live.context["key"] is (replacement if case == "replace" else original)
+        assert ("old" in live.context) == (case not in ("delete", "replace"))
+        if case == "replace":
+            assert live.context["nullable"] is None
+        finish.set()
+        final = await drive
+        assert await pending is final is inv.result
+        assert final.context is live.context
+        assert final.outputs == {"exit": 7}
 
 
 async def test_live_context_updates_visible_to_running_stream_and_preserves_prior_subvalues() -> (
@@ -214,6 +311,7 @@ async def test_live_context_updates_visible_across_retry_and_map_aggregation() -
     assert seen_in_stream == [1, 2]
     assert seen_in_agg == [2]
     assert result.outputs == {"mapped": 7, "peer_end": 5}
+    assert result.context == {"stage": 2}
 
 
 async def test_initial_context_is_isolated_from_caller_and_across_invocations() -> None:
@@ -432,6 +530,7 @@ async def test_invalid_patch_is_rejected_atomically_without_partial_commit(
     assert result.errors[0].phase == "output_binding"
     assert order == ["bad_failed", "peer_condition", "peer_read"]
     assert result.outputs["peer"] == {"drop": "stay", "orig": 1}
+    assert result.context == result.outputs["peer"]
 
 
 async def test_invalid_patch_fail_fast_stops_peer_and_preserves_context() -> None:
@@ -603,10 +702,14 @@ async def test_condition_failure_does_not_rollback_committed_patch() -> None:
     assert result.state.status == "failed"
     assert result.errors[0].phase == "condition"
     assert result.outputs == {"good_branch": 9}
+    assert result.context == {"committed": 9}
     assert seen == [{"committed": 9}]
 
 
-async def test_live_context_persists_across_pause_suspend_and_resume() -> None:
+@pytest.mark.parametrize("cancel_at", [None, "suspended", "paused"])
+async def test_live_context_persists_across_pause_suspend_and_resume(
+    cancel_at: str | None,
+) -> None:
     def first_bind(ctx: OutputBindingContext) -> ContextPatch:
         return ContextPatch(set={"step": 1})
 
@@ -617,7 +720,9 @@ async def test_live_context_persists_across_pause_suspend_and_resume() -> None:
         return output + response
 
     def second_bind(ctx: OutputBindingContext) -> ContextPatch:
-        return ContextPatch(set={"step": ctx.context["step"] + ctx.output})
+        return ContextPatch(
+            set={"step": ctx.context["step"] + ctx.output}, delete=("old",)
+        )
 
     def read_step(ctx: InputMappingContext) -> int:
         return ctx.context["step"]
@@ -636,15 +741,33 @@ async def test_live_context_persists_across_pause_suspend_and_resume() -> None:
         ),
         (Edge("ab", "a", "b"), Edge("bc", "b", "c")),
     )
-    inv = Invocation(workflow, input=2, context={"step": 0})
+    value = object()
+    inv = Invocation(
+        workflow, input=2, context={"step": 0, "old": None, "value": value}
+    )
+    live = inv.result
     suspended = await inv.run()
     assert suspended.state.status == "suspended"
+    assert suspended.context == live.context == {"step": 1, "old": None, "value": value}
+    if cancel_at == "suspended":
+        assert (await inv.cancel()).context == suspended.context
+        return
     paused = await inv.pause()
     assert paused.state.status == "paused"
+    if cancel_at == "paused":
+        assert (await inv.cancel()).context == paused.context
+        return
     [sid] = paused.state.suspensions
     final = await inv.resume({sid: 3})
     assert final.state.status == "completed"
     assert final.outputs == {"c": 6}
+    assert live.context is final.context
+    assert final.context == {"step": 6, "value": value}
+    for snapshot in (suspended, paused):
+        assert snapshot.context == {"step": 1, "old": None, "value": value}
+        assert snapshot.context["value"] is value
+        with pytest.raises(TypeError):
+            snapshot.context["step"] = 0  # type: ignore[index]
 
 
 async def test_cyclic_and_arbitrary_values_in_context_and_patch_succeed() -> None:
@@ -677,6 +800,7 @@ async def test_cyclic_and_arbitrary_values_in_context_and_patch_succeed() -> Non
     ).run()
     assert res.state.status == "completed", res.errors
     assert res.outputs == {"b": 1}
+    assert res.context["cyclic"]["self"] is res.context["cyclic"]
 
 
 async def test_cancel_preserves_committed_patch_and_skips_cancelled_branch_binding() -> (
@@ -722,6 +846,7 @@ async def test_cancel_preserves_committed_patch_and_skips_cancelled_branch_bindi
     assert cancel.result() is drive.result()
     assert cancel.result().state.status == "cancelled"
     assert cancel.result().outputs == {"fast": 4}
+    assert cancel.result().context == {"done": 4}
     assert not cancelled_binding_ran
 
 

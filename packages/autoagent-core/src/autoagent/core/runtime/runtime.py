@@ -765,7 +765,6 @@ async def _cleanup(state: RuntimeState, drive: _Drive) -> None:
 
     try:
         state.discard_execution()
-        state.clear_context()
         if (events := state.events) is not None:
             reason = (
                 "invocation_cancelled"

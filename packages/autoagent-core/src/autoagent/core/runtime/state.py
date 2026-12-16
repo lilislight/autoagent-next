@@ -27,7 +27,6 @@ from ..scheduler.models import (
     ResolutionKey,
     SchedulerDelta,
 )
-from ..values import EMPTY_CONTEXT
 from .result import Observation, SuspensionID
 
 if TYPE_CHECKING:
@@ -120,10 +119,10 @@ class RuntimeState:
         self.parked_events: EventProgress | None = None
         self.parked_events_at_ns = 0
         self.entry = entry
-        self.observation = Observation(workflow.exit_node_ids)
         self.input = input_value
         self._context_data = context
         self.context: MappingProxyType[str, Any] = MappingProxyType(context)
+        self.observation = Observation(workflow.exit_node_ids, self.context)
         self.ready: deque[OccurrenceKey] = deque()
         self.executions: dict[OccurrenceKey, NodeExecution] = {}
         self.runnable: OrderedDict[OccurrenceKey, None] = OrderedDict()
@@ -164,11 +163,9 @@ class RuntimeState:
                 deleted.append(key)
         if sets:
             self._context_data.update(sets)
+        if sets or deleted:
+            self.observation.publish()
         return deleted
-
-    def clear_context(self) -> None:
-        self._context_data = {}
-        self.context = EMPTY_CONTEXT
 
     def activate_due_retries(self, now: int) -> None:
         while self.retries and self.retries[0][0] <= now:

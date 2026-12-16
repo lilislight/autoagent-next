@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1–5 及后续维护均已验收。最新验收提交 `236e43539316335db66f0d0e96a9ce4f23f512fa`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`。2026-12-16 负责人授权本次 SubWorkflow Group Metadata 合入 main，并由 agent-rebuild 与 host 通过 main 同步；core-dev 继续作为 Core 开发分支。Review 核对源码、测试及 CI 原始日志，未独立重跑完整测试或编译微基准。
+Phase 1–5 及后续维护均已验收。最新源码验收提交 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`，生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`。2026-12-17 负责人授权 Invocation Result Context 合入 main，并由 agent-rebuild 与 host 通过 main 同步；core-dev 继续作为 Core 开发分支。Review 核对源码、测试与 CI 原始日志，未独立重跑完整测试或性能基准。
 
 ## 2. 里程碑总览
 
@@ -223,3 +223,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### SubWorkflow Group Metadata（定向维护）
 
 **状态：已验收（2026-12-16 负责人确认）。** 基线 main `d5b35d86c601ddb852017e62f51632ccd03fb9ef`，开发分支 core-dev，Group 实现 `5ab5e526f7ce3aa94a4fabc80033b233934e86c0`，最终测试修复与验收源码 `236e43539316335db66f0d0e96a9ce4f23f512fa`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`。WorkflowIR.groups 提供真实静态 placement 层级及最终直接 Node 归属；公开 frozen/slots WorkflowGroupIR，保留既有构造、展开、运行与恢复语义。实现方报告 Core/Workspace 各 851 passed，隔离无 Pydantic 846 passed/5 skipped、wheel/sdist 成功，lint、Python format、diff 通过（9 份既有 Markdown format 差异未修改）。最终 [三平台 CI](https://github.com/lilislight/autoagent-next/actions/runs/49810993783) Linux/macOS Intel/Windows 各 851 passed，Windows 既有 Timing 五轮各 25 passed；本次修复的 Stream 测试由全量覆盖。Windows 原失败的受控复现支持提前唤醒导致测试前提失效，未改变 Runtime。编译微基准成本已接受，不开展无关优化。见 DESIGN §4.3.1、DEC-040、[需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)、[实现报告](reports/REPORT-SUBWORKFLOW-GROUP-METADATA.md)、[最终验收](reviews/SUBWORKFLOW-GROUP-METADATA-ACCEPTANCE.md)。负责人授权合 main 后同步 Host、Agent；Host 可消费已验收 groups，不改变其既定实现顺序。
+
+### Invocation Result Context（定向维护）
+
+**状态：已验收（2026-12-17 负责人确认）。** 基线 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283`，开发分支 core-dev，最终实现 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`，生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`。默认公开 Context，复用唯一 Live Context、非终态稳定边界浅快照、终态保留真实已提交产物，Context Patch 纳入 Watch；不改变原有 Patch、业务值所有权、Event/Checkpoint 格式、控制和恢复协议。生产代码净增 0 行，无新增依赖。实现方报告 277 定向、Core/Workspace 各 864 passed、隔离 859 passed/5 skipped、sdist/wheel、lint/Python format/diff 通过（9 份既有只读 Markdown 格式差异保留）。[最终三平台 CI](https://github.com/lilislight/autoagent-next/actions/runs/49839537362) Linux/macOS Intel/Windows 各 864 passed；Windows 原有 Timing 五轮各 25 passed。接受终态 Context 引用寿命及稳定边界顶层复制成本；不增加可选配置或 Session/Host 逻辑。见 DEC-041、DESIGN §11–12、[维护需求](requirements/INVOCATION-RESULT-CONTEXT.md)、[实现报告](reports/REPORT-INVOCATION-RESULT-CONTEXT.md)、[最终验收](reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。负责人授权合 main 后同步 Agent、Host；Host 后续设计 Result 时纳入可消费的原生 Context。
