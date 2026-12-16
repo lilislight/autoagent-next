@@ -63,3 +63,15 @@ Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Reside
 Workflow Metadata 参考 V2 的 Workflow Definition Snapshot 与 Trace UI，保留图、节点及边的检查与输入表单所需信息，裁剪不适用于新 Core 的数据和重复描述。尽可能提供入口输入的结构化描述，以支持未来 UI 的输入示例和表单；具体字段、类型 Schema 生成与外部输入转换契约待确认，不将 UI Schema 变成 Core 运行限制。
 
 待决：是否引入 Revision、历史身份及恢复匹配策略；运行中新增 Workflow 的契约（Agent 生成 Workflow 是候选用例）；Metadata 字段清单、SubWorkflow 分组来源、入口 InputMapping/Map/零参和未知类型的描述方式。V2 的 source/manifest 注册、Session 与旧资源/Command 模型不是自动继承的功能。
+
+### 7.1 Metadata 字段设计稿（2026-12-16，待最终确认）
+
+依据新版 Core main `d5b35d86` 的 workflow.py、compiler/ir.py、compiler/expansion.py、compiler/compiler.py、runtime/runtime.py，以及 V2 AutoAgent/refactor `63a22a0` 的 compiler/snapshot.py、UI WorkflowGraph、DefinitionDetails、RunWorkflowForm、jsonSchema 等实际消费者。以下为功能数据需求，不是 ORM schema、最终 DTO 或实现授权。
+
+- 一份逻辑 Workflow Metadata 支持 Summary、轻量 Graph、按需 Workflow/Node/Edge/Group Definition、Entry Input Schema 查询，不为查询视图重复持久化数据。是否可执行由 Registry 动态判断。
+- Workflow：workflow_id、version、failure_policy、entry_node_ids、exit_node_ids、nodes、edges、loop_regions、groups；Metadata 格式版本可考虑。Version/Revision、历史唯一键与注册时间语义仍待确认。
+- Node：实际编译 node_id、Operator ID、entry handler 名称/is_async/stream_kind、OperatorContract 的 input/output/chunk 描述及可得 Schema、unit_output_type 与 output_type（仅表达不同语义的阶段结果）、Continuation 名称及 HandlerIR.inputs/is_async/stream_kind；InputMapping、OutputBinding、Map aggregate、Stream reducer、UserEvent mapper 的可读身份或配置存在性；Map max_concurrency、Retry max_attempts/backoff_seconds/retry_on 类型名称、Timeout seconds。只保存描述，不保存 Callable、源码、运行对象或完整 Hook 固定协议 Schema；不重复保存同义 schema。
+- Edge：id、source、target、condition 描述/是否配置、是否 control edge（IR.control_edges）。不继承 V2 on=complete/error。LoopRegionIR：id/header_node_id/node_ids/entry_edge_ids/back_edge_id/exit_edge_ids/parent_loop_region_id。
+- Group：需要 Core 编译期间输出真实 SubWorkflow placement 身份、parent_group_id、label（placement.id）、child workflow_id/version、直接归属的实际展开 node_ids。保留嵌套与重复 placement 区分，成员以最终保留图为准；不以 slash 前缀猜测。当前 Core IR 无此数据，需独立 Core 改动并经 main 同步。仅描述，不参与执行/恢复。
+- Entry Input：零参表示不接收 input；普通无 InputMapping 入口描述 contract.input；Map 无 InputMapping 时描述 list[单元输入类型]；存在 InputMapping 时不将 Operator 输入类型冒充 Invocation 输入，回退到无约束 JSON 描述或后续确认的显式入口 Schema；未知/不可表达类型保留可读描述。Schema 与 Python 对象转换、执行契约分离，Schema 提取失败不阻止合法 Workflow 注册。Pydantic TypeAdapter 是候选方案，不在 Core 添加依赖。
+- 不继承 V2 的 Capability/SystemCommand、Signal、Resource、Recovery Mode、Session、旧 Hook Version、重复 contract、私有索引、源码部署；完整原始 Workflow 图不是必需内容。Event、结果、执行计数不属于定义 Metadata。具体 Schema 生成与外部输入转换待确认。
