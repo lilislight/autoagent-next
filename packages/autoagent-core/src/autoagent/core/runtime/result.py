@@ -83,6 +83,7 @@ class Observation:
     """Share live observation state with observers without holding execution state."""
 
     exit_ids: tuple[str, ...]
+    context: MappingProxyType[str, Any]
     status: InvocationStatus = "created"
     suspensions: dict[SuspensionID, SuspensionInfo] = field(default_factory=dict)
     outputs: dict[str, Any] = field(default_factory=dict)
@@ -101,6 +102,7 @@ class Observation:
     def boundary(self) -> Observation:
         return Observation(
             tuple(key for key in self.exit_ids if key in self.outputs),
+            MappingProxyType(self.context.copy()),
             self.status,
             self.suspensions.copy(),
             self.outputs.copy(),
@@ -149,6 +151,11 @@ class InvocationResult:
     @property
     def outputs(self) -> Mapping[str, Any]:
         return _ExitOutputs(self.state._data)
+
+    @property
+    def context(self) -> Mapping[str, Any]:
+        """Read committed Context live or at the returned control boundary."""
+        return self.state._data.context
 
     @property
     def errors(self) -> tuple[ErrorInfo, ...]:

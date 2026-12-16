@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from types import MappingProxyType
 from typing import Any
 
 from .errors import ContractError
-
-EMPTY_CONTEXT: MappingProxyType[str, Any] = MappingProxyType({})
 
 
 def prepare_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
