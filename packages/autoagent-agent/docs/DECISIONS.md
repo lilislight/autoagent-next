@@ -119,3 +119,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 ## AD-019 — 可选 Session 与 Local 历史模式（2026-12-16）
 
 负责人确认 Agent Workflow 构建时以是否传入 session 对象选择历史模式：不传则默认 Local，在 Invocation Context 记录当前 Turn 的聊天历史，不需要外部对象即可完成多轮 LLM/Tool/审批交互；默认不跨 Invocation 自动延续历史。传入外部 session 则使用其历史，执行过程中实时记录，支持跨 Invocation 连续聊天，不同时维护两份完整历史。两种模式复用同一 Agent Workflow 业务编排，不额外要求 history_mode 参数。SDK 提供历史能力及默认实现，但不接管宿主 Session 生命周期、持久化、并发调度。具体 Session/Conversation Protocol、写入节点与幂等/恢复/Fork 处理待设计。先研究实际压缩实现（触发、范围、摘要复用及状态归属），再确定压缩和 session 是否拆分；本决策不确认任何压缩接口、内部数据结构或策略。继续 AD-018 联合设计，不进入实现。
+
+## AD-020 — 实时工作历史直接压缩替换，与用户历史分离（2026-12-16）
+
+负责人确认 Conversation 是供后续 LLM 调用使用的实时工作历史，不负责完整聊天归档；压缩成功后直接替换当前历史，后续交互继续追加。Local 由 Invocation Context 保存当前工作历史，Session 使用外部对象。完整用户展示与历史回顾独立使用 User Events 记录，可靠持久化由外部负责，不将当前 Core 尽力投递语义解释为完整归档保证。无需维护原始历史与压缩视图的双份 Conversation、历史范围替换映射或压缩版本系统；不限制外部自行保存历史或既有 Checkpoint/Fork 语义。沿用 AD-019，两种模式的具体写入与恢复边界、Session/Compaction 是否分离、预算、触发、范围选择、算法及 Protocol 尚待确认。
