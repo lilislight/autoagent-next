@@ -751,9 +751,11 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 11. 长对话历史与上下文工程（Context Engineering）
 
-*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；具体 Context 契约待定。*
+*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；历史模式已确认（AD-019），压缩及具体接口待定。*
 
-- Conversation 原生对话数据及视图、历史投影/替换、Prompt 与 LLMRequest 构建。
+- Agent Workflow 构建时未传入 session 对象，默认采用 Local 模式，当前 Turn 的聊天历史存于 Invocation Context；一个 Turn 可包含任意多轮模型调用、工具执行和审批，不自动跨 Invocation 延续历史。传入外部 session 对象则采用 Session 模式，实时读取及追加其聊天历史，支持跨 Invocation 连续对话；不再在 Invocation Context 维护另一份完整聊天历史。暂时节点输入输出仍由 Core 管理。两种模式共用 Agent Workflow 的业务编排，按是否提供 session 选择，不要求独立 mode 参数。
+- session 在此指外部提供的历史能力对象，不代表 SDK 接管宿主 Session 生命周期、持久化或调度；SDK 应提供历史接口与默认实现，具体 Protocol、写入边界、Retry/Recovery/Fork 一致性及压缩状态归属待设计。
+- Conversation 原生对话数据及视图、历史投影/替换、Prompt 与 LLMRequest 构建。先研究实际压缩算法、触发与状态复用，再确定压缩是否与 session 分离及具体契约；当前不预设统一 Compactor 或 Processor 接口。
 - Token 统计/估算与上下文预算、长历史摘要和压缩、工具输出裁剪与替换、Prompt Cache 友好的上下文组织。
 - 文件、MCP Resources、Skill 等信息来源的按需组合；记忆提取、检索、注入等通用能力，不绑定具体存储或数据库。Conversation 属于 SDK 数据，Session 的管理、持久化及用户产品行为属于 Application/Host。
 - 先设计实际 Agent Workflow，根据其数据流与执行需求确定最小 Conversation、Context 和 Request 契约，与编排共同迭代；不以全部 Context Engineering 完成为编排前置条件。高级压缩、预算、Cache、Memory 按实际需求推进。具体数据结构、策略及交付子阶段待设计。
