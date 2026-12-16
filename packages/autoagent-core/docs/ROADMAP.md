@@ -6,7 +6,7 @@ Core 是独立、AI-agnostic、可控制、可观测、支持稳定边界显式�
 
 仅 Plan Agent / Review Agent 在阶段设计、交付进度或验收状态有明确依据时更新；负责人确认后才标为已验收。Phase 编号只是开发里程碑，不是生产概念或 API。历史需求、报告、审查保留，不反复修改以匹配新设计。
 
-Phase 1–5 及后续维护均已验收。最新源码验收提交 `39592d1a81343cd89e3eaf6c136bd18272443a36`，生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`。2026-12-14 负责人授权本次 Core Timing Correctness 合入 main，并由 agent-rebuild 和 host 通过 main 同步；core-dev 继续作为 Core 开发分支。Review 核对源码、测试、CI 原始日志和 Benchmark 原始数据，未独立重跑完整测试。
+Phase 1–5 及后续维护均已验收。最新验收提交 `236e43539316335db66f0d0e96a9ce4f23f512fa`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`。2026-12-16 负责人授权本次 SubWorkflow Group Metadata 合入 main，并由 agent-rebuild 与 host 通过 main 同步；core-dev 继续作为 Core 开发分支。Review 核对源码、测试及 CI 原始日志，未独立重跑完整测试或编译微基准。
 
 ## 2. 里程碑总览
 
@@ -219,3 +219,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### Core Timing Correctness（跨平台定向维护）
 
 **状态：已验收（2026-12-14 负责人确认）。** 基线 `eca12dd941381ff78f6e52a8b0f382b7534ce904`，开发分支 `core-dev`，最终源码 `39592d1a81343cd89e3eaf6c136bd18272443a36`，生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`。统一高精度实际计时与期限判断，修复 C1–C3、Retry/Checkpoint 计时和 R1 异步资源清理入口；不扩展功能，不改变公开 API/Checkpoint 格式或执行模型。初版隔离测试含 Pydantic 837 passed、不含 832 passed/5 skipped；最终实现方报告 Core/workspace 各 845 passed、442 定向、19 Timing 专项、ruff/format/diff 通过。最终 [Core CI](https://github.com/lilislight/autoagent-next/actions/runs/49277907860) Linux/macOS Intel/Windows 各 845 passed，Windows 五轮各 25 passed；Review 核对原始日志及源码树一致。此前基准普通路径变化较小，带 Timeout Stream 与短 Backoff Retry 有可接受的额外开销；最终清理补丁未重跑基准。macOS ARM 及 SDK 集成仍待验证。详见 [需求](requirements/CORE-TIMING-CORRECTNESS.md)、DEC-039、[实现报告](reports/REPORT-CORE-TIMING-CORRECTNESS.md)、[最终验收](reviews/CORE-TIMING-CORRECTNESS-ACCEPTANCE.md)。负责人授权合入 main 后同步 agent-rebuild、host；本次不改变其他包独立开发契约。
+
+### SubWorkflow Group Metadata（定向维护）
+
+**状态：已验收（2026-12-16 负责人确认）。** 基线 main `d5b35d86c601ddb852017e62f51632ccd03fb9ef`，开发分支 core-dev，Group 实现 `5ab5e526f7ce3aa94a4fabc80033b233934e86c0`，最终测试修复与验收源码 `236e43539316335db66f0d0e96a9ce4f23f512fa`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`。WorkflowIR.groups 提供真实静态 placement 层级及最终直接 Node 归属；公开 frozen/slots WorkflowGroupIR，保留既有构造、展开、运行与恢复语义。实现方报告 Core/Workspace 各 851 passed，隔离无 Pydantic 846 passed/5 skipped、wheel/sdist 成功，lint、Python format、diff 通过（9 份既有 Markdown format 差异未修改）。最终 [三平台 CI](https://github.com/lilislight/autoagent-next/actions/runs/49810993783) Linux/macOS Intel/Windows 各 851 passed，Windows 既有 Timing 五轮各 25 passed；本次修复的 Stream 测试由全量覆盖。Windows 原失败的受控复现支持提前唤醒导致测试前提失效，未改变 Runtime。编译微基准成本已接受，不开展无关优化。见 DESIGN §4.3.1、DEC-040、[需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)、[实现报告](reports/REPORT-SUBWORKFLOW-GROUP-METADATA.md)、[最终验收](reviews/SUBWORKFLOW-GROUP-METADATA-ACCEPTANCE.md)。负责人授权合 main 后同步 Host、Agent；Host 可消费已验收 groups，不改变其既定实现顺序。

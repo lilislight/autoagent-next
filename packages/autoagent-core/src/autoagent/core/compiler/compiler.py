@@ -65,8 +65,9 @@ class WorkflowCompiler:
         edges = tuple(workflow.edges)
         local_edge_ids: dict[str, str] = {}
         local_condition_sources: dict[str, str] = {}
+        groups = ()
         if any(isinstance(node, SubWorkflow) for node in nodes):
-            nodes, edges, local_edge_ids, local_condition_sources = expand(
+            nodes, edges, local_edge_ids, local_condition_sources, groups = expand(
                 workflow, nodes, edges
             )
         node_ids: dict[str, None] = {}
@@ -226,6 +227,7 @@ class WorkflowCompiler:
             loops,
             failure_policy=workflow.failure_policy,
             version=workflow.version,
+            groups=groups,
             _condition_sources=(
                 MappingProxyType(local_condition_sources)
                 if local_condition_sources
