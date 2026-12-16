@@ -56,7 +56,7 @@ Workflow Metadata 与入口输入表单参考 V2 UI，尽可能提供展示所�
 
 ## HD-007 — Workflow Registry 版本与描述数据收口
 
-**状态：Phase 1.1 功能设计收口（2026-12-16），实现待 Phase 4.1；Core Group 支持尚待同步。**
+**状态：Phase 1.1 功能设计收口（2026-12-16），实现待 Phase 4.1；Core Group 支持已验收并经 main 同步。**
 
 采用 Core 的 Workflow ID + Version，不额外引入 V2 自动 Revision；版本由开发者负责，多个版本可以共存。当前注册重复报错；历史版本重新注册不等同于重复，历史 Metadata 不覆盖。V2 Revision 基于定义描述 Hash，不能证明 Python 实现相同，因此不增加独立恢复身份或指纹机制。结构冲突检查的精确范围与格式演进留待统一数据模型和 Storage 设计。
 
