@@ -80,7 +80,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ### Phase 8 — Agent Orchestration（与 Phase 7 联合推进，Workflow 优先）
 
 - **目标**：复用 Core 运行能力，将 Provider、Tool、Policy、Context 等组合为实际 Agent Workflow；后续讨论审批、Agent Loop、ReAct、Plan 与多 Agent 交互。
-- **状态**：进入 Agent Workflow 设计；与 Phase 7 联合推进，不等待高级 Context 能力。基础组件继续独立验证；实际编排产生后增加真实跨包端到端测试（AD-013）。具体节点、状态、公共接口和实施子阶段待确认。参见 DESIGN §12、AD-018。
+- **状态**：进入 Agent Workflow 设计；与 Phase 7 联合推进，不等待高级 Context 能力。基础组件继续独立验证；实际编排产生后增加真实跨包端到端测试（AD-013）。已确认可选 Session/Local 历史模式（AD-019）；具体节点、状态、公共接口和实施子阶段待确认。参见 DESIGN §11–12、AD-018/019。
 
 ## 5. 下一步
 
