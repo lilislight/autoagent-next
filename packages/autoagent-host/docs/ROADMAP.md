@@ -6,14 +6,14 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对公共接口与分支包含关系。当前基线为原生 Checkpoint、独立同步 Event Handler，见 [DESIGN](DESIGN.md) §4 与 [DECISIONS](DECISIONS.md) HD-004。
 
-2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。Phase 1.1 Workflow Registry 功能设计已收口（HD-006、HD-007）；下一步 Phase 1.2。Core Group Metadata 已验收并经 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步；Phase 4.1 的该项依赖已满足。阶段划分不构成未确认功能的实现授权。
+2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。Phase 1.1 Workflow Registry 功能设计已收口（HD-006、HD-007），独立部分获准先行开发（HD-008）；下一设计步骤 Phase 1.2。Core Group Metadata 已验收并经 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步；Phase 4.1 的该项依赖已满足。阶段划分不构成未确认功能的实现授权。
 
 ## 2. 阶段总览
 
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | Initialization | 工程骨架、lockfile、Core 同步已完成；未独立构建验收 |
-| 1.1 | Workflow Registry | 功能设计完成；Core Group 实现依赖已满足 |
+| 1.1 | Workflow Registry | 功能设计完成；独立部分待先行实现 |
 | 1.2 | Invocation、Task、Result 与执行控制 | 下一步：详细设计 |
 | 1.3 | Runtime Event / User Event 管理 | 待设计 |
 | 1.4 | Checkpoint、Recovery 与 Residency | 待设计 |
@@ -39,11 +39,11 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 ## 4. Phase 1 — Host Functional Design
 
-目标：仅进行功能详细设计，不编写生产代码。每个功能域确定对外能力、对象及关联关系、数据产生/更新/释放时机、持久化需求、消费与查询需求、所有权及异常语义。不提前确定 ORM 表、数据库字段类型或具体编码算法。逐项确认并保存结论，允许跨功能域回看和校正，不将讨论中的提案当成已批准契约。
+目标：进行功能详细设计，默认不编写生产代码；负责人明确授权的 Phase 1.1 独立实现是局部例外。每个功能域确定对外能力、对象及关联关系、数据产生/更新/释放时机、持久化需求、消费与查询需求、所有权及异常语义。不提前确定 ORM 表、数据库字段类型或具体编码算法。逐项确认并保存结论，允许跨功能域回看和校正，不将讨论中的提案当成已批准契约。
 
 ### 1.1 Workflow Registry
 
-功能设计已收口，见 [DESIGN §7](DESIGN.md#7-workflow-registry) 与 HD-006/HD-007。注册、身份、编译共享、历史 Metadata、Graph/Inspector 查询与 Entry Schema 的功能契约已记录。Core Group Metadata 已验收并同步，Phase 4.1 的该项实现依赖已满足；具体存储、外部输入转换与格式演进由后续阶段确定。未实施 Host 功能。
+功能设计已收口，见 [DESIGN §7](DESIGN.md#7-workflow-registry) 与 HD-006/HD-007。注册、身份、编译共享、历史 Metadata、Graph/Inspector 查询与 Entry Schema 的功能契约已记录。Core Group Metadata 已验收并同步，Phase 4.1 的该项实现依赖已满足；具体存储、外部输入转换与格式演进由后续阶段确定。先行实现的范围及验收见 [PHASE1.1](requirements/PHASE1.1.md)：仅进程内 Registry、Metadata 与 Entry Schema，不含 Storage；尚未实施或验收。
 
 ### 1.2 Invocation、Task、Result 与执行控制
 
@@ -133,7 +133,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 ### 4.1 Workflow Registry
 
-按 DESIGN §7 实现注册、查询、版本身份、编译共享、Graph Metadata、Entry Schema 与 Storage 集成；不提供注销接口。Core Group Metadata 依赖已满足，直接消费 WorkflowIR.groups；开始实施前仍按既定路线形成 Phase 4.1 requirements。
+按 DESIGN §7 完成 Registry 全部契约。复用 Phase 1.1 先行实现，补齐 Storage 集成、历史查询、跨重启一致性及完整 Host 生命周期；不提供注销接口。Core Group Metadata 依赖已满足。开始实施前形成剩余 Phase 4.1 requirements。
 
 ### 4.2 Invocation、Task、Result 与执行控制
 
@@ -166,5 +166,5 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 - Host 仅提供创建、查询、控制和等待多个 Invocation 的通用能力；不内置父子关系、Spawn/Await 编排协议或跨 Worker 路由。
 - Session、Conversation、LLM/Tool/Skills、用户权限、Cron、Worker 与分布式调度、Server、CLI、UI、Evaluation 均不属于本路线图。Artifact Store 和自动故障恢复不作为已确认功能；内容去重需求在 1.6 评估，不引入 Event Replay 恢复。
 - 不等待整个 Phase 结束才落文档。每个重要功能或数据语义获得负责人确认后，及时更新 DESIGN，必要时追加 DECISIONS；明确标记未决提案。
-- 进入每个实现阶段前，根据已确认设计创建对应 requirements，明确增量范围与验收标准。ROADMAP 记录范围、进度与验收，不替代功能契约。Phase 1 为设计阶段，不因路线图更新而授权生产代码实现。
+- 进入每个实现阶段前，根据已确认设计创建对应 requirements，明确增量范围与验收标准。ROADMAP 记录范围、进度与验收，不替代功能契约。Phase 1 原则上为设计阶段；只实施负责人明确授权且已形成 requirements 的独立范围，不因路线图更新而授权其他生产代码。
 - Coding Agent 记录实现与验证报告，Plan/Review Agent 维护路线图；仅负责人确认后标记验收。保留历史要求、审查和报告，不用新设计重写历史证据。
