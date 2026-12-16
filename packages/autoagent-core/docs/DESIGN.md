@@ -114,6 +114,13 @@ Compiler 负责定义合法性、标识和引用、Hook/Handler 调用协议、�
 
 具体公开定义、展开与测试要求见 [Phase 5](requirements/PHASE5.md)、DEC-035。实现细节以最小机制为原则；不引入动态 Operator、Spawn/Await 或 V2 旧架构。
 
+#### 4.3.1 SubWorkflow Group Metadata（已确认设计，待实现）
+
+- WorkflowIR 增加 `groups: tuple[WorkflowGroupIR, ...] = ()`，保留既有构造兼容性。公开只读 WorkflowGroupIR 包含 id、parent_group_id、label、workflow_id、workflow_version、node_ids；表示一次静态 SubWorkflow placement，不是 Workflow 注册身份、普通 Node 或执行 Scope。
+- id 由真实 placement 路径确定性、无歧义地生成，在所属 WorkflowIR 内唯一；顶层 parent_group_id 为 None，嵌套指向直接父 Group。label 为 placement 原始 ID，workflow_id/version 为被引用定义的声明值，仅作描述，不增加编译合法性或类型校验。Group 和 Node 处于不同身份空间。
+- node_ids 为直接归属该 Group 且在最终展开图中实际保留的 Node ID，按确定性声明顺序；不包含子 Group 直接拥有的节点。根层普通 Node 无 Group。随既有逐层展开、可达裁剪传递真实归属；不得仅从最终全局 ID 或 slash 前缀推导归属。保留有有效后代的无直接节点 Group，移除整棵无保留节点的 Group 子树；Exit 选择不裁剪其他可达出口。
+- Metadata 仅存在编译结果，供 Host/UI 消费，不参与 Scheduler、Executor、Invocation、Event、Checkpoint 或恢复；不新增运行期状态、每 Invocation 的 Group 复制、独立索引或管理器。共享已有 IR，不改变合法图、实际 Node/Edge/Loop ID、Hook 局部身份或执行契约。保持现有迭代式深层展开能力。具体见 DEC-040、[维护需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)。
+
 ## 5. Scheduler 与 Scope
 
 Scheduler 在已编译拓扑上解析依赖，决定 ready 工作、路由、Join、循环及其 Scope 的进入、推进、关闭，不负责执行 Operator。
