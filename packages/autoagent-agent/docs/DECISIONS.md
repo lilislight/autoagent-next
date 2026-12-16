@@ -115,3 +115,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 ## AD-018 — Context Engineering 与 Agent Orchestration 联合推进，Workflow 优先（2026-12-15）
 
 负责人确认 Phase 7 与 Phase 8 不再严格串行：先设计实际 Agent Workflow，再根据具体数据流与执行需求确定 Context、Conversation、Request 组织及后续压缩等能力，联合迭代。不以高级 Context Engineering 全部完成作为编排前置条件。保留 Phase 7/8 编号以维持历史文档引用，具体交付子阶段、节点及公开契约待后续确认。此决定替代先完成 Context 再设计编排的原顺序，不改变已验收 Phase 1–6、Core Runtime 与 Host/产品层边界；Session 生命周期与持久化仍由外部负责，正式编排使用真实跨包测试（AD-013）。
+
+## AD-019 — 可选 Session 与 Local 历史模式（2026-12-16）
+
+负责人确认 Agent Workflow 构建时以是否传入 session 对象选择历史模式：不传则默认 Local，在 Invocation Context 记录当前 Turn 的聊天历史，不需要外部对象即可完成多轮 LLM/Tool/审批交互；默认不跨 Invocation 自动延续历史。传入外部 session 则使用其历史，执行过程中实时记录，支持跨 Invocation 连续聊天，不同时维护两份完整历史。两种模式复用同一 Agent Workflow 业务编排，不额外要求 history_mode 参数。SDK 提供历史能力及默认实现，但不接管宿主 Session 生命周期、持久化、并发调度。具体 Session/Conversation Protocol、写入节点与幂等/恢复/Fork 处理待设计。先研究实际压缩实现（触发、范围、摘要复用及状态归属），再确定压缩和 session 是否拆分；本决策不确认任何压缩接口、内部数据结构或策略。继续 AD-018 联合设计，不进入实现。
