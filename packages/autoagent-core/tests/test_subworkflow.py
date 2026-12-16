@@ -36,7 +36,10 @@ from autoagent.core import (
     Workflow,
     WorkflowCompileError,
     WorkflowCompiler,
+    WorkflowGroupIR,
+    WorkflowIR,
 )
+from autoagent.core.compiler import WorkflowGroupIR as CompilerGroupIR
 
 from .event_helpers import handlers
 
@@ -92,6 +95,117 @@ def embedded(
     )
 
 
+def test_group_exports_and_existing_ir_constructors() -> None:
+    assert CompilerGroupIR is WorkflowGroupIR
+    ir = WorkflowCompiler().compile(Workflow("root", plain("one"), (), version="2"))
+    assert ir.groups == ()
+    assert (
+        WorkflowIR("root", ir.nodes, (), ("one",), ("one",), (), "fail_fast", "2", None)
+        == ir
+    )
+    assert (
+        WorkflowIR(
+            workflow_id="root",
+            nodes=ir.nodes,
+            edges=(),
+            entry_node_ids=("one",),
+            exit_node_ids=("one",),
+            version="2",
+        )
+        == ir
+    )
+
+
+@pytest.mark.parametrize("root_node", [False, True])
+def test_pruned_group_cannot_reclaim_reused_node_id(root_node: bool) -> None:
+    leaf = Workflow("leaf", plain("x"), ())
+    branch = Workflow("branch", (Node("keep", ECHO), SubWorkflow("b", leaf)), ())
+    reuse = Node("a/b/x", ECHO) if root_node else SubWorkflow("a/b", leaf)
+    root = Workflow("root", (SubWorkflow("a", branch, entry_node_id="keep"), reuse), ())
+    ir = WorkflowCompiler().compile(root)
+    assert ir.entry_node_ids == ("a/keep", "a/b/x")
+    expected = [("a", None, ("a/keep",))]
+    if not root_node:
+        expected.append(("a/b", None, ("a/b/x",)))
+    assert [(g.label, g.parent_group_id, g.node_ids) for g in ir.groups] == expected
+
+
+def test_special_placement_paths_are_distinct_and_reproducible() -> None:
+    label = 'b":/雪\\n'
+
+    def definition() -> Workflow:
+        leaf = Workflow("leaf", plain("x"), ())
+        wrapper = Workflow("wrapper", (SubWorkflow(label, leaf),), ())
+        sibling = Workflow("other", plain("y"), ())
+        return Workflow(
+            "root", (SubWorkflow("a", wrapper), SubWorkflow("a/" + label, sibling)), ()
+        )
+
+    compiler = WorkflowCompiler()
+    groups = compiler.compile(definition()).groups
+    assert groups == compiler.compile(definition()).groups
+    outer, nested, direct = groups
+    assert len({g.id for g in groups}) == 3
+    assert outer.node_ids == () and outer.parent_group_id is None
+    assert (nested.label, nested.parent_group_id, nested.node_ids) == (
+        label,
+        outer.id,
+        (f"a/{label}/x",),
+    )
+    assert (direct.label, direct.parent_group_id, direct.node_ids) == (
+        "a/" + label,
+        None,
+        (f"a/{label}/y",),
+    )
+
+
+def test_outer_entry_can_retain_only_part_of_an_inner_group() -> None:
+    leaf = Workflow(
+        "leaf", plain("unused", "start", "end"), (Edge("next", "start", "end"),)
+    )
+    wrapper = Workflow(
+        "wrapper", (SubWorkflow("inner", leaf, entry_node_id="start"),), ()
+    )
+    outer = Workflow(
+        "outer",
+        (
+            Node("begin", ECHO),
+            SubWorkflow("kept", wrapper),
+            SubWorkflow("removed", wrapper),
+            Node("finish", ECHO),
+        ),
+        (Edge("jump", "begin", "kept/inner/end"), Edge("out", "kept", "finish")),
+    )
+    ir = WorkflowCompiler().compile(embedded(outer, entry_node_id="begin"))
+    assert tuple(n.id for n in ir.nodes) == (
+        "box/begin",
+        "box/kept/inner/end",
+        "box/finish",
+    )
+    box, kept, _ = ir.groups
+    assert [(g.label, g.parent_group_id, g.node_ids) for g in ir.groups] == [
+        ("box", None, ("box/begin", "box/finish")),
+        ("kept", box.id, ()),
+        ("inner", kept.id, ("box/kept/inner/end",)),
+    ]
+
+
+async def test_child_identity_is_descriptive_only() -> None:
+    compiler = WorkflowCompiler()
+    child = Workflow("", plain("work"), (), version=" ")
+    ir = compiler.compile(embedded(child))
+    (group,) = ir.groups
+    assert group == WorkflowGroupIR(group.id, None, "box", "", " ", ("box/work",))
+    inv = Invocation(ir, input=3)
+    saved = inv.checkpoint()
+    assert "groups" not in saved
+    assert (saved["workflow_id"], saved["workflow_version"]) == ("root", "1")
+    inv.unload()
+    updated = compiler.compile(embedded(replace(child, id="new", version="99")))
+    inv.load(saved, workflow=updated)
+    assert (await inv.run()).outputs == {"box/work": 3}
+
+
 async def test_compile_reuse_and_rewire_nested_first_and_last_placements() -> None:
     first = Node("prepare", STEP)
     last = Node("finish", STEP)
@@ -114,6 +228,28 @@ async def test_compile_reuse_and_rewire_nested_first_and_last_placements() -> No
     compiler = WorkflowCompiler()
     ir = compiler.compile(workflow)
     assert ir == compiler.compile(workflow)
+    left, first_inner, right, last_inner = ir.groups
+    assert len({g.id for g in ir.groups}) == 4
+    assert ir.groups == (
+        WorkflowGroupIR(left.id, None, "left", "wrapper", "1", ()),
+        WorkflowGroupIR(
+            first_inner.id,
+            left.id,
+            "inner",
+            "child-version-unused",
+            "99",
+            ("left/inner/prepare", "left/inner/finish"),
+        ),
+        WorkflowGroupIR(right.id, None, "right", "wrapper", "1", ()),
+        WorkflowGroupIR(
+            last_inner.id,
+            right.id,
+            "inner",
+            "child-version-unused",
+            "99",
+            ("right/inner/prepare", "right/inner/finish"),
+        ),
+    )
     assert [node.id for node in ir.nodes] == [
         "left/inner/prepare",
         "left/inner/finish",
@@ -136,9 +272,9 @@ async def test_compile_reuse_and_rewire_nested_first_and_last_placements() -> No
     assert ir.node("right/inner/prepare").entry is ir.node("left/inner/prepare").entry
     assert child.nodes == (first, last) and child.edges == (internal,)
     assert first.id == "prepare" and internal.source == "prepare"
-    results = await asyncio.gather(
-        Invocation(ir, input=0).run(), Invocation(ir, input=7).run()
-    )
+    invocations = [Invocation(ir, input=value) for value in (0, 7)]
+    assert all(inv._ir is ir for inv in invocations)
+    results = await asyncio.gather(*(inv.run() for inv in invocations))
     assert [result.outputs for result in results] == [
         {"right/inner/finish": 4},
         {"right/inner/finish": 11},
@@ -150,6 +286,13 @@ def test_references_are_not_limited_by_python_recursion_depth() -> None:
     for _ in range(sys.getrecursionlimit() + 1):
         workflow = Workflow("level", (SubWorkflow("box", workflow),), ())
     ir = WorkflowCompiler().compile(workflow)
+    assert len(ir.groups) == sys.getrecursionlimit() + 1
+    assert ir.groups[0].parent_group_id is None
+    assert all(
+        child.parent_group_id == parent.id and not parent.node_ids
+        for parent, child in zip(ir.groups[:-1], ir.groups[1:], strict=True)
+    )
+    assert ir.groups[-1].node_ids == ir.entry_node_ids
     assert (
         ir.entry_node_ids
         == ir.exit_node_ids
@@ -187,6 +330,7 @@ def test_multiple_boundaries_and_unreachable_exit_selectors() -> None:
         "box/side",
     )
     assert ir.exit_node_ids == ("box/success", "box/side")
+    assert ir.groups[0].node_ids == ("box/left", "box/success", "box/side")
 
 
 async def test_entry_pruning_removes_other_incoming_edges_without_evaluating_conditions() -> (
