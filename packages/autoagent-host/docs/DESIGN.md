@@ -55,3 +55,11 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Residency、Host Lifecycle 的详细契约在 Phase 1 逐步补充到本文件；统一数据模型与内容重复需求在 1.6 汇总。具体 Codec 格式、类型注册、Storage API、ORM schema、索引及实现策略在 Phase 2 按确认需求设计；不提前选定 Artifact Store 或通用引用系统。Phase 1 为设计阶段，不编写生产代码。
 
 每个重要结论经负责人确认后及时更新本文件及必要的 DECISIONS，不必等待整个 Phase 完成；未决问题明确标记。实现前形成相应 requirements，阶段范围与进度以 [ROADMAP](ROADMAP.md) 为准。
+
+## 7. Workflow Registry（Phase 1.1，部分确认）
+
+已确认（2026-12-16）：当前 Registry 中重复注册直接报错，不隐式覆盖；暂不提供注销接口。Workflow 通常随 Host 启动注册，Registry 生命周期随 Host 结束。重复判定的具体身份键待 Version/Revision 讨论确认，不将 Storage 中已有历史记录等同于当前 Registry 重复注册。
+
+Workflow Metadata 参考 V2 的 Workflow Definition Snapshot 与 Trace UI，保留图、节点及边的检查与输入表单所需信息，裁剪不适用于新 Core 的数据和重复描述。尽可能提供入口输入的结构化描述，以支持未来 UI 的输入示例和表单；具体字段、类型 Schema 生成与外部输入转换契约待确认，不将 UI Schema 变成 Core 运行限制。
+
+待决：是否引入 Revision、历史身份及恢复匹配策略；运行中新增 Workflow 的契约（Agent 生成 Workflow 是候选用例）；Metadata 字段清单、SubWorkflow 分组来源、入口 InputMapping/Map/零参和未知类型的描述方式。V2 的 source/manifest 注册、Session 与旧资源/Command 模型不是自动继承的功能。
