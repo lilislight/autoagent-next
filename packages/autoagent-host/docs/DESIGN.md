@@ -58,7 +58,7 @@ Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Reside
 
 ## 7. Workflow Registry
 
-Phase 1.1 功能设计于 2026-12-16 收口，实施安排见 ROADMAP Phase 4.1。依据 Core main `d5b35d86` 的 Workflow、Compiler、IR、Expansion、Invocation 实现，及 V2 AutoAgent/refactor `63a22a0` 的 Definition Snapshot、WorkflowGraph、DefinitionDetails、RunWorkflowForm、jsonSchema。以下为功能契约，不预设最终 Python API、DTO、ORM 表或编码格式。
+Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 ROADMAP Phase 1.1，完整 Storage 集成见 Phase 4.1。依据 Core main `d5b35d86` 的 Workflow、Compiler、IR、Expansion、Invocation 实现，及 V2 AutoAgent/refactor `63a22a0` 的 Definition Snapshot、WorkflowGraph、DefinitionDetails、RunWorkflowForm、jsonSchema。以下为功能契约，不预设最终 Python API、DTO、ORM 表或编码格式。
 
 ### 7.1 身份与版本
 
@@ -99,7 +99,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，实施安排见 ROADMAP Phase 4.1�
 
 保留 V2 UI 的嵌套分组、折叠/展开、Group Inspector 与节点定位能力。分组只描述编译图，不代表独立 Invocation。真实 placement 路径、父子关系及直接节点成员必须由 Core 编译期间提供；同一个 child Workflow 多次 placement 需区分，成员以裁剪后的最终执行图为准，保留仍有后代节点但无直接节点的 Group。不通过 slash 前缀猜测，也不在 Host 重新运行展开算法。
 
-Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](../../autoagent-core/docs/reviews/SUBWORKFLOW-GROUP-METADATA-ACCEPTANCE.md)），通过 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步至 host。Host 可直接读取公开 WorkflowIR.groups（无 SubWorkflow 时为空 tuple），按既定 Metadata 契约投影六个字段；Group ID 作为所属 IR 内不透明的稳定身份，父子关系以 parent_group_id、直接归属以 node_ids 为准。子 Workflow ID/Version 仅描述，不作为注册或恢复身份。Core 依赖已满足，不改变 Host 原有分阶段实施顺序；不得因 Group 改变调度、Checkpoint、执行身份或现有合法图。
+Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](../../autoagent-core/docs/reviews/SUBWORKFLOW-GROUP-METADATA-ACCEPTANCE.md)），通过 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步至 host。Host 可直接读取公开 WorkflowIR.groups（无 SubWorkflow 时为空 tuple），按既定 Metadata 契约投影六个字段；Group ID 作为所属 IR 内不透明的稳定身份，父子关系以 parent_group_id、直接归属以 node_ids 为准。子 Workflow ID/Version 仅描述，不作为注册或恢复身份。Core 依赖已满足；不得因 Group 改变调度、Checkpoint、执行身份或现有合法图。
 
 ### 7.5 Entry Input 描述
 
@@ -120,4 +120,4 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 提供注册、按 ID + Version 获取可执行 IR、列出当前注册项、读取及列出历史 Metadata、轻量 Graph、按需 Definition 与入口描述。历史可由 Storage 独立查询，不需要加载 IR 或初始化 Invocation；当前可执行性由 Host 提供。具体 API 命名及查询契约在统一数据模型和实现阶段确定。
 
-本阶段仅完成设计，不编写生产代码；Phase 4.1 实现前依据上述契约及后续 Storage 设计形成增量 requirements。
+2026-12-17 负责人允许先行开发 Registry 中不依赖 Storage 的部分，见 [PHASE1.1](requirements/PHASE1.1.md)。历史持久化、跨重启一致性与完整生命周期留待后续阶段，不新增临时 Storage 抽象。Phase 4.1 实现前形成剩余增量 requirements。
