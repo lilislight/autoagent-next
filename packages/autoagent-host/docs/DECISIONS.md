@@ -63,3 +63,9 @@ Workflow Metadata 与入口输入表单参考 V2 UI，尽可能提供展示所�
 注册 Workflow 或 IR，编译结果驻留并共享；仅持久化可查询的描述信息，不保存可执行代码。保留 V2 的 Graph/Inspector/输入编辑能力，裁剪旧 Core 功能和重复描述；查询视图不预设物理存储。入口 Schema 根据实际入口语义提取，不作为原生执行的强制类型限制。
 
 SubWorkflow 分组由 Core Compiler 输出真实归属，Host 不猜测节点前缀。Core 变更按独立分支验收后经 main 同步。具体功能数据与查询边界见 DESIGN §7。Phase 1.2 继续 Invocation、Task、Result 与执行控制，外部输入转换与 Schema 扩展可在该阶段讨论。此次不授权 Host 生产实现。
+
+## HD-008 — Registry 独立部分先行实施
+
+**状态：2026-12-17 负责人允许先行开发 Phase 1.1。**
+
+对 HD-005 的实施顺序作局部例外：先开发已确认且无 Storage 依赖的 Registry（编译共享、当前注册项、Metadata/Entry Schema 提取与查询），见 [PHASE1.1](requirements/PHASE1.1.md)。不提前确定 Codec、Storage Contract 或构建临时 Storage，历史与完整生命周期集成留在 Phase 4.1；不改变 HD-006/007 的最终语义。后续设计阶段顺序暂维持，是否进一步调整开发节奏待负责人确认。
