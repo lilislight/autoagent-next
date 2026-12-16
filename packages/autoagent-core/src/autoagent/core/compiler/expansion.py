@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 
 from ..errors import WorkflowCompileError
 from ..workflow import Edge, Node, SubWorkflow, Workflow
+from .ir import WorkflowGroupIR
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,16 +24,24 @@ class _Frame:
     prefix: str
     placement: SubWorkflow | None
     definitions: Iterator[Node | SubWorkflow]
+    group_id: str | None = None
     declared: set[str] = field(default_factory=set)
     endpoints: dict[str, tuple[str, str]] = field(default_factory=dict)
-    nodes: list[Node] = field(default_factory=list)
+    nodes: list[tuple[Node, str | None]] = field(default_factory=list)
     edges: list[_AuthoredEdge] = field(default_factory=list)
 
 
 def expand(
     workflow: Workflow, nodes: tuple[Node | SubWorkflow, ...], edges: tuple[Edge, ...]
-) -> tuple[tuple[Node, ...], tuple[Edge, ...], dict[str, str], dict[str, str]]:
-    """Flatten in declaration order and retain only the Hook identity overrides."""
+) -> tuple[
+    tuple[Node, ...],
+    tuple[Edge, ...],
+    dict[str, str],
+    dict[str, str],
+    tuple[WorkflowGroupIR, ...],
+]:
+    """Flatten in declaration order, retaining Hook identities and placement ownership."""
+    placements: list[tuple[str, str | None, SubWorkflow]] = []
     root = _Frame(workflow, "", None, iter(nodes))
     stack = [root]
     ancestors = {id(workflow)}
@@ -55,10 +64,17 @@ def expand(
                         code="SUBWORKFLOW_RECURSION",
                     )
                 ancestors.add(id(child))
-                stack.append(_Frame(child, node_id + "/", node, iter(child.nodes)))
+                # Length-prefixed segments keep arbitrary labels unambiguous.
+                segment = f"{len(node.id)}:" + node.id
+                group_id = (frame.group_id or "") + segment
+                placements.append((group_id, frame.group_id, node))
+                stack.append(
+                    _Frame(child, node_id + "/", node, iter(child.nodes), group_id)
+                )
                 break
             else:
-                frame.nodes.append(replace(node, id=node_id) if frame.prefix else node)
+                resolved = replace(node, id=node_id) if frame.prefix else node
+                frame.nodes.append((resolved, frame.group_id))
                 frame.endpoints[node.id] = (node_id, node_id)
         else:
             stack.pop()
@@ -69,14 +85,25 @@ def expand(
                 parent = stack[-1]
                 parent.endpoints[frame.placement.id] = (entry, exit)
                 parent.nodes.extend(
-                    node for node in frame.nodes if node.id in reachable
+                    item for item in frame.nodes if item[0].id in reachable
                 )
                 parent.edges.extend(
                     item for item in frame.edges if item.edge.source in reachable
                 )
 
+    # Ownership travels with each node through every selection. A discarded
+    # node's qualified ID may now belong to an unrelated placement.
+    members: dict[str, list[str]] = defaultdict(list)
+    for node, owner in root.nodes:
+        if owner is not None:
+            members[owner].append(node.id)
+    # Reverse declaration order retains the complete parent chain.
+    for group_id, parent_id, _ in reversed(placements):
+        if group_id in members and parent_id is not None:
+            members.setdefault(parent_id, [])
+
     return (
-        tuple(root.nodes),
+        tuple(node for node, _ in root.nodes),
         tuple(item.edge for item in root.edges),
         {
             item.edge.id: item.local_id
@@ -88,12 +115,24 @@ def expand(
             for item in root.edges
             if item.edge.condition is not None and item.edge.source != item.local_source
         },
+        tuple(
+            WorkflowGroupIR(
+                group_id,
+                parent_id,
+                placement.id,
+                placement.workflow.id,
+                placement.workflow.version,
+                tuple(members[group_id]),
+            )
+            for group_id, parent_id, placement in placements
+            if group_id in members
+        ),
     )
 
 
 def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
     node_ids: set[str] = set()
-    for node in frame.nodes:
+    for node, _ in frame.nodes:
         _require_unique(node_ids, node.id, "Node")
     edge_ids: set[str] = set()
     for item in frame.edges:

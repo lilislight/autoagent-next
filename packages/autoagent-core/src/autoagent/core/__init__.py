@@ -1,6 +1,6 @@
 """Core package for AutoAgent."""
 
-from .compiler import WorkflowCompiler, WorkflowIR
+from .compiler import WorkflowCompiler, WorkflowGroupIR, WorkflowIR
 from .contract import OperatorContract
 from .errors import (
     AutoAgentError,
@@ -125,6 +125,7 @@ __all__ = [
     "Workflow",
     "WorkflowCompileError",
     "WorkflowCompiler",
+    "WorkflowGroupIR",
     "WorkflowIR",
     "WorkflowNoOutput",
     "WorkflowStalled",
