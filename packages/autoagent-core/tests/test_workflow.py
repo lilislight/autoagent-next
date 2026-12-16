@@ -755,6 +755,7 @@ async def test_parallel_bindings_read_latest_context_in_completion_order() -> No
     )
     result = await Invocation(workflow, input=0).run()
     assert result.outputs["join"] == [1, 2]
+    assert result.context == {"order": [1, 2]}
 
 
 async def test_zero_argument_entry_is_distinct_from_explicit_none() -> None:

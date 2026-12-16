@@ -80,7 +80,7 @@
 
 原因：长期循环、并行 Map、大业务载荷与未来长时间等待都要求执行状态成本与当前工作相称，而非与历史执行总量一同增长。
 
-后续澄清（Phase 3.1）：累计出口成果和确认错误属于 Invocation 产品，有外部消费者，不能作为无用中间数据回收。
+后续澄清（Phase 3.1）：累计出口成果和确认错误属于 Invocation 产品，有外部消费者，不能作为无用中间数据回收。DEC-041 补充 Context 为默认公开产物。
 
 依据：[数据处理报告](reports/REPORT-DATA-PROCESSING.md)、[Phase 3.1 需求 §11–12](requirements/PHASE3.1.md)。
 
@@ -228,7 +228,7 @@
 
 **状态：已验收（Phase 3.2）。**
 
-决策：watch 返回 AsyncIterator[InvocationResult]，通知四类公开信息的有效提交；初次读取当前值，允许合并，终态返回最终值并结束。观察与 drive 独立，不缓存历史、不等待消费者、不创建新的执行稳定边界，不依赖 Runtime Event。
+决策：watch 返回 AsyncIterator[InvocationResult]，通知四类公开信息的有效提交（DEC-041 补充 Context 为第五类）；初次读取当前值，允许合并，终态返回最终值并结束。观察与 drive 独立，不缓存历史、不等待消费者、不创建新的执行稳定边界，不依赖 Runtime Event。
 
 原因：并行工作中单个 Unit 的 Suspension 可能在其他分支仍运行时需要立即处理；仅等待 run 返回稳定边界无法覆盖这一场景。统一 Result 通知也能反映回复、失效、部分成果与生命周期变化，无需为 Suspension 增加专用协议。采用异步迭代而非在执行路径调用外部 callback 或让消费者驱动生成器执行；不提供可重放流、公开 revision 或通知分类系统。
 
@@ -479,3 +479,15 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 后果：增加公开 IR 字段（默认空 tuple）及类型，不影响已有调用和执行协议；元数据与 IR 共享。Host 自行完成 Metadata 投影、序列化及存储，UI 自行布局和折叠；不增加 Revision、Fingerprint、Group Runtime、Codec 或 Host 依赖。既有 DEC-035 与 Phase 5 执行契约保持有效。
 
 依据：[DESIGN §4.3.1](DESIGN.md#431-subworkflow-group-metadata已实现并验收)、[专项维护需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)。
+
+## DEC-041 — Context 作为 Invocation 默认公开产物
+
+状态：2026-12-16 负责人选择方案 A（默认返回 Context）；2026-12-17 负责人确认最终验收。源码基线 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`，生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`。见 [最终验收](reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。
+
+决策：InvocationResult 增加只读 context: Mapping[str, Any]，始终可读（无值为空 Mapping），不增加 return_context 配置。当前 resident result/watch 使用 Live Context，非终态稳定边界返回独立顶层快照，终态保留最终已提交 Context；completed、failed、cancelled 同一规则。业务值继续共享原生引用、语义只读，不深拷贝、不编码、不校验业务类型。保留单一权威 Context 容器，不维护运行期镜像。Context Patch 的已提交变化纳入现有 Watch 观察；不增加历史或事件协议。
+
+原因：初始 Context 和执行后 Context 同属 Invocation 的业务状态；让调用者直接获得完整结果，无须为输出共享状态额外构造出口 Node 或依赖 Trace/Checkpoint。拒绝可选 return_context 模式的额外配置及恢复语义分支。终态 Context 的业务数据生命周期因 Result 持有而延长，这是负责人接受方案 A 的成本；Host/应用自行管理结果引用、提取、编码、持久化与后续 Invocation 输入，Core 不管理 Session。
+
+后果：补充 DEC-007、016、020、028、031 的产物及观察语义（取代终态必须释放 Context、Context 变化不属于 Watch 的旧描述）；其余 Patch 原子性、稳定边界、调用协议、Event 和 Checkpoint 格式、Unload/Load 及所有权继续有效。不增加 Runtime Event/User Event 类型或数据，不创建终态 Checkpoint，不新增外部 Context 写接口、历史快照管理、缓存或释放 API。
+
+依据：DESIGN §11、§12、§12.1、§12.4，[专项维护需求](requirements/INVOCATION-RESULT-CONTEXT.md)。
