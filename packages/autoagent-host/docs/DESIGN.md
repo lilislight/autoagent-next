@@ -56,22 +56,68 @@ Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Reside
 
 每个重要结论经负责人确认后及时更新本文件及必要的 DECISIONS，不必等待整个 Phase 完成；未决问题明确标记。实现前形成相应 requirements，阶段范围与进度以 [ROADMAP](ROADMAP.md) 为准。
 
-## 7. Workflow Registry（Phase 1.1，部分确认）
+## 7. Workflow Registry
 
-已确认（2026-12-16）：当前 Registry 中重复注册直接报错，不隐式覆盖；暂不提供注销接口。Workflow 通常随 Host 启动注册，Registry 生命周期随 Host 结束。重复判定的具体身份键待 Version/Revision 讨论确认，不将 Storage 中已有历史记录等同于当前 Registry 重复注册。
+Phase 1.1 功能设计于 2026-12-16 收口，实施安排见 ROADMAP Phase 4.1。依据 Core main `d5b35d86` 的 Workflow、Compiler、IR、Expansion、Invocation 实现，及 V2 AutoAgent/refactor `63a22a0` 的 Definition Snapshot、WorkflowGraph、DefinitionDetails、RunWorkflowForm、jsonSchema。以下为功能契约，不预设最终 Python API、DTO、ORM 表或编码格式。
 
-Workflow Metadata 参考 V2 的 Workflow Definition Snapshot 与 Trace UI，保留图、节点及边的检查与输入表单所需信息，裁剪不适用于新 Core 的数据和重复描述。尽可能提供入口输入的结构化描述，以支持未来 UI 的输入示例和表单；具体字段、类型 Schema 生成与外部输入转换契约待确认，不将 UI Schema 变成 Core 运行限制。
+### 7.1 身份与版本
 
-待决：是否引入 Revision、历史身份及恢复匹配策略；运行中新增 Workflow 的契约（Agent 生成 Workflow 是候选用例）；Metadata 字段清单、SubWorkflow 分组来源、入口 InputMapping/Map/零参和未知类型的描述方式。V2 的 source/manifest 注册、Session 与旧资源/Command 模型不是自动继承的功能。
+- 直接采用 Core 的 (workflow_id, version) 作为可执行定义与历史 Metadata 的逻辑身份。version 是开发者提供的非空字符串，沿用 Core 默认值；同一 ID 的不同 Version 可同时注册及执行。Host 不推断 latest、不自动生成版本、不强制 SemVer。
+- 当前范围不引入独立 Revision、Definition Hash 身份或源码指纹。V2 的自动 Revision 只能表达描述变化，不能证明 Python Callable、闭包或外部资源实现一致；不将其作为恢复兼容性保证。开发者负责在不兼容变更时使用新 Version。
+- 当前 Registry 中相同 ID + Version 重复注册直接报错，不隐式覆盖，也不提供 replace 或 unregister。Storage 中已有历史版本不等同于当前 Registry 重复注册，Host 重启后可以重新注册对应定义。
+- 历史 Metadata 不因重新注册而被覆盖；同版本明确存在定义结构冲突时应报错并要求使用新 Version。具体比较字段、Metadata 格式演进与一致性检查策略在 Phase 1.6 / 2 确认，不引入代码等价证明，也不以无法提取 Schema 为非法定义。
+- Invocation 历史与 Checkpoint 应关联对应 Workflow ID + Version；恢复依赖匹配的可执行 IR，不从 Metadata 重建代码。恢复准入与旧 Checkpoint 历史关联在 Phase 1.4 继续细化。
 
-### 7.1 Metadata 字段设计稿（2026-12-16，待最终确认）
+### 7.2 注册及生命周期
 
-依据新版 Core main `d5b35d86` 的 workflow.py、compiler/ir.py、compiler/expansion.py、compiler/compiler.py、runtime/runtime.py，以及 V2 AutoAgent/refactor `63a22a0` 的 compiler/snapshot.py、UI WorkflowGraph、DefinitionDetails、RunWorkflowForm、jsonSchema 等实际消费者。以下为功能数据需求，不是 ORM schema、最终 DTO 或实现授权。
+- 调用方提供已经构建的 Workflow 或已经编译的 WorkflowIR。传入 Workflow 时由 Core WorkflowCompiler 编译一次，传入 IR 时直接复用，不重复实现 Compiler 或执行图。
+- Registry 保存可执行 IR，供多个 Invocation 共享。注册时提取并保存对应 Metadata；注册成功后才可被查询和用于新执行，编译/必要存储失败不得留下半注册的可执行条目。具体同步/异步 API、并发准入与提交机制在 Lifecycle / Storage 设计中确定。
+- 支持启动配置中的注册及 Host 运行期间新增注册；例如 Agent 生成代码、外部加载为 Workflow 后调用注册。两条路径遵守同一注册语义。Host 不负责读取 Python 文件、执行源码、代码部署、更新项目 manifest 或自动扫描。
+- Registry 生命周期随 Host；关闭后释放可执行注册项，不因此删除历史记录。SubWorkflow 是静态展开的 placement，不自动作为独立可执行 Workflow 注册。
+- 可执行定义仅驻留内存，不把 Workflow/IR 中的 Callable、Reducer 等代码对象持久化。历史 Metadata 可独立保存、查询，即使当前 Host 未注册对应版本。
 
-- 一份逻辑 Workflow Metadata 支持 Summary、轻量 Graph、按需 Workflow/Node/Edge/Group Definition、Entry Input Schema 查询，不为查询视图重复持久化数据。是否可执行由 Registry 动态判断。
-- Workflow：workflow_id、version、failure_policy、entry_node_ids、exit_node_ids、nodes、edges、loop_regions、groups；Metadata 格式版本可考虑。Version/Revision、历史唯一键与注册时间语义仍待确认。
-- Node：实际编译 node_id、Operator ID、entry handler 名称/is_async/stream_kind、OperatorContract 的 input/output/chunk 描述及可得 Schema、unit_output_type 与 output_type（仅表达不同语义的阶段结果）、Continuation 名称及 HandlerIR.inputs/is_async/stream_kind；InputMapping、OutputBinding、Map aggregate、Stream reducer、UserEvent mapper 的可读身份或配置存在性；Map max_concurrency、Retry max_attempts/backoff_seconds/retry_on 类型名称、Timeout seconds。只保存描述，不保存 Callable、源码、运行对象或完整 Hook 固定协议 Schema；不重复保存同义 schema。
-- Edge：id、source、target、condition 描述/是否配置、是否 control edge（IR.control_edges）。不继承 V2 on=complete/error。LoopRegionIR：id/header_node_id/node_ids/entry_edge_ids/back_edge_id/exit_edge_ids/parent_loop_region_id。
-- Group：需要 Core 编译期间输出真实 SubWorkflow placement 身份、parent_group_id、label（placement.id）、child workflow_id/version、直接归属的实际展开 node_ids。保留嵌套与重复 placement 区分，成员以最终保留图为准；不以 slash 前缀猜测。当前 Core IR 无此数据，需独立 Core 改动并经 main 同步。仅描述，不参与执行/恢复。
-- Entry Input：零参表示不接收 input；普通无 InputMapping 入口描述 contract.input；Map 无 InputMapping 时描述 list[单元输入类型]；存在 InputMapping 时不将 Operator 输入类型冒充 Invocation 输入，回退到无约束 JSON 描述或后续确认的显式入口 Schema；未知/不可表达类型保留可读描述。Schema 与 Python 对象转换、执行契约分离，Schema 提取失败不阻止合法 Workflow 注册。Pydantic TypeAdapter 是候选方案，不在 Core 添加依赖。
-- 不继承 V2 的 Capability/SystemCommand、Signal、Resource、Recovery Mode、Session、旧 Hook Version、重复 contract、私有索引、源码部署；完整原始 Workflow 图不是必需内容。Event、结果、执行计数不属于定义 Metadata。具体 Schema 生成与外部输入转换待确认。
+### 7.3 Workflow Metadata
+
+一份逻辑 Metadata 支持 Summary、轻量 Graph、按需 Workflow/Node/Edge/Group Definition 及 Entry Input Schema 查询。查询视图不代表多份独立存储。Metadata 描述编译执行图，不保存实际执行 Input/Output、错误、耗时、计数、状态等动态事实；是否 runnable 从当前 Registry 动态判断。
+
+| 范围 | 功能数据 |
+| --- | --- |
+| Workflow | workflow_id、version、failure_policy、entry_node_ids、exit_node_ids、nodes、edges、loop_regions、groups |
+| Node | 实际编译 node_id、Operator ID、entry handler 的可读名称、is_async、stream_kind；OperatorContract input/output/chunk 类型描述及可得 Schema；unit_output_type 与 output_type（不同阶段语义才需要额外描述） |
+| Continuation | 名称、HandlerIR.inputs 类型描述、is_async、stream_kind |
+| Hooks | InputMapping、OutputBinding、Map aggregate、Stream reducer、UserEvent mapper 的配置存在性及可读名称；UserEvents 保留配置的触发阶段 |
+| Policies | Map max_concurrency、Retry max_attempts/backoff_seconds/retry_on 类型名称、Timeout seconds |
+| Edge | id、source、target、condition 描述/存在性、is_control_edge（来自 IR.control_edges） |
+| Loop | id、header_node_id、node_ids、entry_edge_ids、back_edge_id、exit_edge_ids、parent_loop_region_id |
+| Group | placement 的唯一 ID、parent_group_id、label（placement.id）、child workflow_id/version、直接归属的最终编译 node_ids |
+
+类型信息服务于 Inspector、输入示例及外部 UI；相同语义不重复定义 Schema，保留 Operator、Unit 和 Node 最终输出之间的真实差异（例如 Stream reducer / Map aggregation）。保存可读描述而非 Callable、源代码、私有索引或固定 Hook 协议的重复 Schema。允许缺少无法提取的描述，不以 Metadata 生成能力限制 Core 合法类型。完整原始 Workflow 图不是必需内容。
+
+不继承 V2 的 Capability/SystemCommand、Signal、Resource、Recovery Mode、Session、Hook Version、旧 Edge on=complete/error 或源码部署数据。Workflow/Node/Edge 的详细配置可以按需查询，不必随 Graph 一次返回全部数据。具体 DTO、格式版本、注册时间、扩展描述字段、查询分页、字段去重与物理存储留给 Phase 1.6 / 2。
+
+### 7.4 SubWorkflow Group
+
+保留 V2 UI 的嵌套分组、折叠/展开、Group Inspector 与节点定位能力。分组只描述编译图，不代表独立 Invocation。真实 placement 路径、父子关系及直接节点成员必须由 Core 编译期间提供；同一个 child Workflow 多次 placement 需区分，成员以裁剪后的最终执行图为准，保留仍有后代节点但无直接节点的 Group。不通过 slash 前缀猜测，也不在 Host 重新运行展开算法。
+
+Core 当前 main 与 core-dev 均尚无 WorkflowGroupIR/groups（2026-12-16 核对）；需要独立 Core 改动、验收后经 main 同步至 host。该依赖不阻塞 Phase 1 后续功能讨论，但在 Phase 4.1 完整分组实现前必须满足。不得因 Group 改变调度、Checkpoint、执行身份或现有合法图。
+
+### 7.5 Entry Input 描述
+
+入口级 Schema 以 Invocation Input 而非任意 Operator Input 为目标。支持 V2 的输入示例、JSON 编辑提示、字段说明与未来表单；Host 提供描述，不实现 UI。
+
+| 入口 | 描述 |
+| --- | --- |
+| 零参数 Operator | 不接受 Input，区别于显式 null |
+| 普通单参数、无 InputMapping | 使用 OperatorContract.input |
+| Map、无 InputMapping | list[单元输入类型]，包括未知元素类型时的数组形状 |
+| 存在 InputMapping | 真实 Invocation Input 不可由 Operator 合同推断，默认提供无约束输入描述 |
+| 显式 None 类型的单参数 | 支持 null |
+| Any / 不可解析类型 | 尽可能保留可读类型及已知结构，不强行生成 Schema |
+
+优先使用标准 JSON Schema；Pydantic TypeAdapter 是实现候选，不在 Core 引入依赖。生成 Schema 失败时回退描述，不阻止合法注册。Schema 用于描述而非给原生 Python 调用新增强制验证。显式 Entry Schema 扩展、JSON 到 Python 对象的转换/验证在 Phase 1.2 外部输入边界与 Phase 1.6 数据契约继续讨论，不视为本阶段实现授权。
+
+### 7.6 查询功能
+
+提供注册、按 ID + Version 获取可执行 IR、列出当前注册项、读取及列出历史 Metadata、轻量 Graph、按需 Definition 与入口描述。历史可由 Storage 独立查询，不需要加载 IR 或初始化 Invocation；当前可执行性由 Host 提供。具体 API 命名及查询契约在统一数据模型和实现阶段确定。
+
+本阶段仅完成设计，不编写生产代码；Phase 4.1 实现前依据上述契约及后续 Storage 设计形成增量 requirements。

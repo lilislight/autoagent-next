@@ -6,15 +6,15 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对公共接口与分支包含关系。当前基线为原生 Checkpoint、独立同步 Event Handler，见 [DESIGN](DESIGN.md) §4 与 [DECISIONS](DECISIONS.md) HD-004。
 
-2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。当前处于 Phase 1.1 Workflow Registry 详细设计（部分结论见 HD-006）。阶段划分不构成未确认功能的实现授权。
+2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。Phase 1.1 Workflow Registry 功能设计已收口（HD-006、HD-007）；下一步 Phase 1.2。Core Group Metadata 尚待独立实现/验收后经 main 同步，不阻塞 Phase 1 后续设计。阶段划分不构成未确认功能的实现授权。
 
 ## 2. 阶段总览
 
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | Initialization | 工程骨架、lockfile、Core 同步已完成；未独立构建验收 |
-| 1.1 | Workflow Registry | 设计中：重复注册与注销边界已确认 |
-| 1.2 | Invocation、Task、Result 与执行控制 | 待设计 |
+| 1.1 | Workflow Registry | 功能设计完成；Core Group 实现依赖待同步 |
+| 1.2 | Invocation、Task、Result 与执行控制 | 下一步：详细设计 |
 | 1.3 | Runtime Event / User Event 管理 | 待设计 |
 | 1.4 | Checkpoint、Recovery 与 Residency | 待设计 |
 | 1.5 | Host Lifecycle | 待设计 |
@@ -43,10 +43,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 ### 1.1 Workflow Registry
 
-- 讨论注册、查询、Workflow ID + Version / Revision、编译缓存与历史元数据；当前 Registry 重复注册报错，暂不提供注销；运行中新增注册契约待确认。
-- 确定可执行 Workflow/IR 与持久化 Graph Metadata 的边界，以及历史 Invocation 如何关联 Workflow 版本。
-- 参考 V2 Workflow Definition Snapshot 与 UI，确定图元数据对节点、边、Loop、SubWorkflow、Operator Contract 等的适用范围，裁剪冗余并尽可能支持入口输入表单。
-- 不负责代码部署、分发或自动版本迁移。
+功能设计已收口，见 [DESIGN §7](DESIGN.md#7-workflow-registry) 与 HD-006/HD-007。注册、身份、编译共享、历史 Metadata、Graph/Inspector 查询与 Entry Schema 的功能契约已记录。Core Group Metadata 是 Phase 4.1 的实现依赖；具体存储、外部输入转换与格式演进由后续阶段确定。未实施 Host 功能。
 
 ### 1.2 Invocation、Task、Result 与执行控制
 
@@ -136,7 +133,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 ### 4.1 Workflow Registry
 
-实现注册、查询、已确认的版本身份管理、编译缓存、Graph Metadata 和 Storage 集成；不提供注销接口。
+按 DESIGN §7 实现注册、查询、版本身份、编译共享、Graph Metadata、Entry Schema 与 Storage 集成；不提供注销接口。开始前确认 Core Group Metadata 已验收并经 main 同步，形成 Phase 4.1 requirements。
 
 ### 4.2 Invocation、Task、Result 与执行控制
 

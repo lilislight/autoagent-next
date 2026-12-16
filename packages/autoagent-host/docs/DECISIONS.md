@@ -48,8 +48,18 @@ Core 负责其私有运行结构转换、Checkpoint 提取/重建及原生 Event
 
 ## HD-006 — Registry 不隐式替换或注销
 
-**状态：部分设计已确认（2026-12-16）；版本身份等细节待讨论。**
+**状态：已确认（2026-12-16）；版本与 Metadata 收口见 HD-007。**
 
-当前 Registry 重复注册报错，不自动替换；暂不提供注销。通常由 Host 启动时注册，随 Host 生命周期结束。运行中新增 Workflow（例如 Agent 生成的 Workflow）是待确认的使用场景，不因此引入代码加载、部署或注销功能。
+当前 Registry 重复注册报错，不自动替换；暂不提供注销。通常由 Host 启动时注册，随 Host 生命周期结束。支持运行中新增 Workflow（例如 Agent 生成并由外部加载的 Workflow 对象），不因此引入代码加载、部署或注销功能。
 
-Workflow Metadata 与入口输入表单参考 V2 UI，尽可能提供展示所需描述并去除冗余及不再适用的旧 Core 字段。具体字段和 Schema 契约待确认。是否保留 V2 Revision、重复注册键、历史记录及恢复匹配策略尚未决定。
+Workflow Metadata 与入口输入表单参考 V2 UI，尽可能提供展示所需描述并去除冗余及不再适用的旧 Core 字段。具体契约见 DESIGN §7 与 HD-007。
+
+## HD-007 — Workflow Registry 版本与描述数据收口
+
+**状态：Phase 1.1 功能设计收口（2026-12-16），实现待 Phase 4.1；Core Group 支持尚待同步。**
+
+采用 Core 的 Workflow ID + Version，不额外引入 V2 自动 Revision；版本由开发者负责，多个版本可以共存。当前注册重复报错；历史版本重新注册不等同于重复，历史 Metadata 不覆盖。V2 Revision 基于定义描述 Hash，不能证明 Python 实现相同，因此不增加独立恢复身份或指纹机制。结构冲突检查的精确范围与格式演进留待统一数据模型和 Storage 设计。
+
+注册 Workflow 或 IR，编译结果驻留并共享；仅持久化可查询的描述信息，不保存可执行代码。保留 V2 的 Graph/Inspector/输入编辑能力，裁剪旧 Core 功能和重复描述；查询视图不预设物理存储。入口 Schema 根据实际入口语义提取，不作为原生执行的强制类型限制。
+
+SubWorkflow 分组由 Core Compiler 输出真实归属，Host 不猜测节点前缀。Core 变更按独立分支验收后经 main 同步。具体功能数据与查询边界见 DESIGN §7。Phase 1.2 继续 Invocation、Task、Result 与执行控制，外部输入转换与 Schema 扩展可在该阶段讨论。此次不授权 Host 生产实现。
