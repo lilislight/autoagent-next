@@ -11,6 +11,7 @@ import pytest
 from autoagent.core import (
     AggregationContext,
     ConditionContext,
+    ContextPatch,
     Edge,
     InputMappingContext,
     Invocation,
@@ -287,6 +288,36 @@ async def test_cancel_releases_pending_join_payload_before_cleanup_finishes() ->
     assert [error.message for error in result.errors] == ["confirmed branch failure"]
 
 
+async def test_terminal_context_outlives_execution_until_last_result_is_released() -> (
+    None
+):
+    def work(value: int) -> int:
+        return value
+
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"kept": Payload("final")}, delete=("drop",))
+
+    payload = Payload("initial")
+    dropped = weakref.ref(payload)
+    inv = Invocation(
+        single(Operator("work", work), output_binding=bind),
+        input=1,
+        context={"drop": payload},
+    )
+    del payload
+    state = weakref.ref(inv._state)
+    result = await inv.run()
+    assert state() is None and inv._ir is None and dropped() is None
+    kept = weakref.ref(result.context["kept"])
+    del result
+    assert kept() is inv.result.context["kept"]
+    final = inv.result
+    del inv
+    assert kept() is final.context["kept"]
+    del final
+    assert kept() is None
+
+
 async def test_failure_diagnostics_do_not_retain_attempt_input() -> None:
     references = []
 
@@ -295,11 +326,14 @@ async def test_failure_diagnostics_do_not_retain_attempt_input() -> None:
         raise ValueError("failure with a live input")
 
     invocation = Invocation(
-        single(Operator("fail", fail)), input=Payload(content="x" * 1_000_000)
+        single(Operator("fail", fail)),
+        input=Payload(content="x" * 1_000_000),
+        context={"kept": 1},
     )
     result = await invocation.run()
     assert result.state.status == invocation.result.state.status == "failed"
     assert [error.message for error in result.errors] == ["failure with a live input"]
+    assert result.context == {"kept": 1}
     assert references[0]() is None
 
 

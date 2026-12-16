@@ -9,6 +9,7 @@ import pytest
 from autoagent.core import (
     Condition,
     ConditionContext,
+    ContextPatch,
     Edge,
     FailurePolicy,
     InputMappingContext,
@@ -84,6 +85,20 @@ def self_loop(limit: int) -> Workflow:
             Edge("exit", "step", "end", exit_loop),
         ),
     )
+
+
+async def test_loop_context_retains_the_last_commit() -> None:
+    def track(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"total": ctx.context.get("total", 0) + ctx.output})
+
+    workflow = self_loop(3)
+    start, step, end = workflow.nodes
+    workflow = replace(
+        workflow, nodes=(start, replace(step, output_binding=track), end)
+    )
+    result = await Invocation(workflow, input=0).run()
+    assert result.outputs == {"end": 3}
+    assert result.context == {"total": 6}
 
 
 async def test_self_loop_repeated_invocations_share_ir() -> None:

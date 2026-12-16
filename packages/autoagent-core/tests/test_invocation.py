@@ -9,6 +9,7 @@ import pytest
 
 from autoagent.core import (
     AggregationContext,
+    ContextPatch,
     Edge,
     Invocation,
     InvocationControlError,
@@ -62,7 +63,9 @@ async def test_created_observation_and_cancel_are_independent_of_execution() -> 
     def never_run() -> None:
         pytest.fail("Creating or cancelling an invocation cannot dispatch an operator.")
 
-    invocation = Invocation(single(never_run), invocation_id="stable")
+    invocation = Invocation(
+        single(never_run), invocation_id="stable", context={"initial": None}
+    )
     observation = invocation.result
     assert observation.invocation_id == invocation.id == "stable"
     assert observation.state.status == "created"
@@ -72,6 +75,7 @@ async def test_created_observation_and_cancel_are_independent_of_execution() -> 
 
     cancelled = await invocation.cancel()
     assert cancelled is invocation.result
+    assert cancelled.context == observation.context == {"initial": None}
     assert cancelled.state.status == observation.state.status == "cancelled"
     assert cancelled.outputs == {} and cancelled.errors == ()
     await reject_controls(invocation, "run", "pause", "cancel", "resume", "respond")
@@ -204,7 +208,7 @@ async def test_cancel_overrides_accepted_pause_and_awaits_cleanup(native: bool) 
             await release.wait()
             return value
 
-    inv = Invocation(single(work), input=7)
+    inv = Invocation(single(work), input=7, context={"keep": 1})
     async with asyncio.timeout(2):
         drive = asyncio.create_task(inv.run())
         await entered.wait()
@@ -226,6 +230,7 @@ async def test_cancel_overrides_accepted_pause_and_awaits_cleanup(native: bool) 
             assert await drive is await cancel is boundary
     assert boundary is inv.result
     assert boundary.state.status == "cancelled"
+    assert boundary.context == {"keep": 1}
     assert boundary.errors == () and boundary.outputs == {}
 
 
@@ -267,8 +272,9 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
 ) -> None:
     published, entered, cleaning, release = (asyncio.Event() for _ in range(4))
 
-    def publish(ctx: OutputBindingContext) -> None:
+    def publish(ctx: OutputBindingContext) -> ContextPatch:
         published.set()
+        return ContextPatch(set={"committed": ctx.output})
 
     run_segment = core_runtime.execute_segment
 
@@ -321,6 +327,7 @@ async def test_defect_reaches_controls_and_preserves_committed_outputs(
     )
     result = invocation.result
     assert result.state.status == "failed" and result.outputs == {"exit": 12}
+    assert result.context == {"committed": 12}
     assert result.errors == ()
     assert await anext(watch) is result
     with pytest.raises(StopAsyncIteration):

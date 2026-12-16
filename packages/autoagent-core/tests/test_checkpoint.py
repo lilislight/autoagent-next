@@ -266,17 +266,51 @@ async def test_checkpoint_distinguishes_missing_input_and_explicit_none() -> Non
     }
 
 
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_restored_context_is_live_only_for_the_new_residency(fresh: bool) -> None:
+    def bind(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"answer": ctx.output}, delete=("pending",))
+
+    op = Operator("ask", ask, continuations={"answer": answer})
+    workflow = Workflow(
+        "twice",
+        (Node("first", op), Node("second", op, output_binding=bind)),
+        (Edge("next", "first", "second"),),
+    )
+    value = Payload(3)
+    inv = Invocation(workflow, input=3, context={"pending": value})
+    old = inv.result
+    [first] = (await inv.run()).state.suspensions
+    snapshot = await inv.resume({first: 1})
+    [sid] = snapshot.state.suspensions
+    saved = inv.checkpoint()
+    assert saved["context"]["pending"] is value
+    inv.unload()
+    with pytest.raises(InvocationControlError):
+        await anext(inv.watch())
+    restored = Invocation.from_checkpoint(workflow, saved) if fresh else inv.load(saved)
+    live = restored.result
+    assert live.context["pending"] is value
+    result = await restored.resume({sid: 5})
+    assert live.context is result.context
+    assert result.context == {"answer": 9}
+    assert old.context == snapshot.context == saved["context"] == {"pending": value}
+
+
 def test_unload_keeps_business_value_only_in_external_checkpoint() -> None:
     workflow = Workflow("native", (Node("exit", Operator("work", identity)),), ())
     value = Payload(7)
     ref = weakref.ref(value)
-    inv = Invocation(workflow, input=value)
-    del value
+    context_value = Payload(8)
+    context_ref = weakref.ref(context_value)
+    inv = Invocation(workflow, input=value, context={"kept": context_value})
+    del value, context_value
     saved = inv.checkpoint()
     inv.unload()
     assert ref() is saved["input"]
+    assert context_ref() is saved["context"]["kept"]
     del saved
-    assert ref() is None
+    assert ref() is None and context_ref() is None
 
 
 @pytest.mark.parametrize("mapped", [False, True], ids=["direct", "input-mapping"])
