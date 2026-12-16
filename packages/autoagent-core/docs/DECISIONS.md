@@ -482,7 +482,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-041 — Context 作为 Invocation 默认公开产物
 
-状态：2026-12-16 负责人选择方案 A（默认返回 Context），待实现、Review 与最终验收。
+状态：2026-12-16 负责人选择方案 A（默认返回 Context）；2026-12-17 负责人确认最终验收。源码基线 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`，生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`。见 [最终验收](reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。
 
 决策：InvocationResult 增加只读 context: Mapping[str, Any]，始终可读（无值为空 Mapping），不增加 return_context 配置。当前 resident result/watch 使用 Live Context，非终态稳定边界返回独立顶层快照，终态保留最终已提交 Context；completed、failed、cancelled 同一规则。业务值继续共享原生引用、语义只读，不深拷贝、不编码、不校验业务类型。保留单一权威 Context 容器，不维护运行期镜像。Context Patch 的已提交变化纳入现有 Watch 观察；不增加历史或事件协议。
 

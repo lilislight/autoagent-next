@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata 均已验收。当前正式 Core 验收提交为 `236e43539316335db66f0d0e96a9ce4f23f512fa`（Group 实现 `5ab5e526f7ce3aa94a4fabc80033b233934e86c0`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`，2026-12-16 负责人确认）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata，不改变执行与恢复契约。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。DEC-041 Invocation Result Context 已确认设计，待独立实施及验收。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context 均已验收。当前正式 Core 源码验收提交为 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`（生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`，2026-12-17 负责人确认）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -339,7 +339,7 @@ FailurePolicy 在 Runtime 确认最终 Node failure 或 Edge Condition failure �
 - 数据寿命由真实消费者决定。上游值在映射/准备输入完成且无剩余消费者后释放；共享值在所有消费者释放后回收。
 - 仅当 Retry、Aggregation、StreamContext 或其他确定消费者仍需要时保留原 Unit input。Map 输出保留至聚合/结果构造需要结束；Map 内部可释放槽位，但不得修改共享业务 list。悬挂只保存当前请求、必要 Segment Output 和未消费 Response、目标与必要进度，消费/替换/取消后尽早清理。
 - 正常 Node 输出按下游/出口消费关系保留，关闭 Scope 不累积历史；不因调试或潜在需求持有无消费者中间数据。
-- 累计出口输出、当前已提交 Context 与确认错误均为公开 Invocation 产物，不能为内存优化提前丢弃。终态释放不必要执行状态，保留最终产物；外部消费者持有的值寿命由其自身负责（DEC-041，Context 输出待实现）。
+- 累计出口输出、当前已提交 Context 与确认错误均为公开 Invocation 产物，不能为内存优化提前丢弃。终态释放不必要执行状态，保留最终产物；外部消费者持有的值寿命由其自身负责（DEC-041，已验收）。
 
 ### 11.4 执行与序列化分离
 
@@ -366,7 +366,7 @@ InvocationResult
 - SuspensionInfo 暴露 ID 和 request，而非内部 Segment Output。生命周期读取、访问 maintained suspension mapping 为 O(1)，ID 查找预期平均 O(1)；不在每次查询扫描全部节点、复制 RuntimeState 或急切物化全部大值。
 - 业务值查询直接共享原生只读值，调用者负责遵守语义只读。稳定 Result 的结构性快照仍独立，Core 自身不得错误修改已经发布的业务值；开发者主动提供的动态对象保留其动态行为。枚举与编码自然随访问数据量增加。
 - Outputs 始终为结构性出口 ID 映射（声明顺序），区分不存在与显式 None；Errors 为真实确认错误（确认/执行顺序），不包含 Retry 中间错误、派生失败、取消清理伪错误或内部缺陷的伪业务 ErrorInfo。
-- Context 是默认公开产物（DEC-041，设计已确认、待实现）：InvocationResult.context 始终返回 Mapping[str, Any]，无 Context 时为空 Mapping 而非 None，不新增 return_context 或投影配置。created 展示初始 Context；非终态 invocation.result 与 watch 读取当前已提交 Live Context；run/pause/resume 返回的非终态稳定边界 Result 隔离 Context 顶层 Mapping，业务子值原样共享；completed/failed/cancelled 均保留最终已提交 Context，包括初始未删除键与实际 Set/Delete 结果。失败的 Binding、被放弃工作或未提交更新不进入 Result；Condition 失败不回滚此前已提交 Patch。
+- Context 是默认公开产物（DEC-041，已实现并验收）：InvocationResult.context 始终返回 Mapping[str, Any]，无 Context 时为空 Mapping 而非 None，不新增 return_context 或投影配置。created 展示初始 Context；非终态 invocation.result 与 watch 读取当前已提交 Live Context；run/pause/resume 返回的非终态稳定边界 Result 隔离 Context 顶层 Mapping，业务子值原样共享；completed/failed/cancelled 均保留最终已提交 Context，包括初始未删除键与实际 Set/Delete 结果。失败的 Binding、被放弃工作或未提交更新不进入 Result；Condition 失败不回滚此前已提交 Patch。
 - created 的出口与错误为空；running、pausing、cancelling、paused、suspended 均展示当前已提交的累计出口及错误和有效 unresolved requests；终态悬挂集合为空。completed 无确认错误；failed/cancelled 保留此前真实成果。
 - Invocation 执行生命周期与对象/结果生命周期分开。终态释放 RuntimeState、无需求的 IR、挂起数据、调度执行资源和中间值，保留最终 Result、Context 及 ID；终态可直接移交现有 Context 顶层容器，无须复制或清空已发布映射。Result 持有 Context 可能延长业务对象寿命，这是默认返回完整产物的有意语义变化。已返回 Result 可由调用者独立持有且不引用完整 RuntimeState；Core 不保留完整历史或全局 registry/eviction 服务。Unload 后仍不可读取 invocation.result，已返回视图/快照由外部持有，Load 根据现有 Checkpoint 恢复新的当前观察，不将旧观察重绑定到新 RuntimeState。
 
