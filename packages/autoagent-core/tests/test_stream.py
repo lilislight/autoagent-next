@@ -128,12 +128,8 @@ async def test_sync_and_async_stream_parity_with_a_chunk_mapper(
 
             def __anext__(self):
                 if scenario == "timeout":
-
-                    async def delayed():
-                        await asyncio.sleep(0.02)
-                        raise StopAsyncIteration
-
-                    return delayed()
+                    # Keep the read pending until timeout, even if loop timers fire early.
+                    return asyncio.Event().wait()
                 value = self.pull()
 
                 async def ready():
