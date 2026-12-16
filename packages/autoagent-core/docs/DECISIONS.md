@@ -470,7 +470,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-040 — 编译期 SubWorkflow Group Metadata
 
-状态：2026-12-16 负责人确认设计及实施范围，待实现、Review 与最终验收。
+状态：2026-12-16 负责人确认最终验收。验收提交 `236e43539316335db66f0d0e96a9ce4f23f512fa`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`；原 Windows Stream Timeout 测试假设问题已定向修复。见 [最终验收](reviews/SUBWORKFLOW-GROUP-METADATA-ACCEPTANCE.md)。
 
 决策：在 WorkflowIR 中保留轻量只读 Group Metadata，描述实际 SubWorkflow placement 的身份、直接父 Group、原始名称、被引用 Workflow ID/Version 和最终保留的直接 Node 成员。按真实 placement 路径确定性标识，Group ID 在单个 IR 内唯一，与运行 Node ID 分离；展开和逐层裁剪同步保留真实归属，不解析 Node ID 前缀。只保留最终有效 Group（含仅有有效后代者）。不增加原有图合法性检查，不改变现有展开、边界、执行及恢复语义。
 
@@ -478,4 +478,4 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 后果：增加公开 IR 字段（默认空 tuple）及类型，不影响已有调用和执行协议；元数据与 IR 共享。Host 自行完成 Metadata 投影、序列化及存储，UI 自行布局和折叠；不增加 Revision、Fingerprint、Group Runtime、Codec 或 Host 依赖。既有 DEC-035 与 Phase 5 执行契约保持有效。
 
-依据：[DESIGN §4.3.1](DESIGN.md#431-subworkflow-group-metadata已确认设计待实现)、[专项维护需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)。
+依据：[DESIGN §4.3.1](DESIGN.md#431-subworkflow-group-metadata已实现并验收)、[专项维护需求](requirements/SUBWORKFLOW-GROUP-METADATA.md)。

@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness 均已验收。当前正式 Core 源码验收提交为 `39592d1a81343cd89e3eaf6c136bd18272443a36`（生产源码树 `ce0bbb4cd11202c4ffc91ad71bb59602266cdf7b`，2026-12-14 负责人确认）。DEC-038 替代历史 Phase 4.4 JSON Codec 与 Phase 4.3.1 EventSink 接口；DEC-039 统一实际计时与期限判断，保留公共执行、恢复及 Event 契约。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata 均已验收。当前正式 Core 验收提交为 `236e43539316335db66f0d0e96a9ce4f23f512fa`（Group 实现 `5ab5e526f7ce3aa94a4fabc80033b233934e86c0`，生产源码树 `f2686f505c4c0d10b48267f7f568a564131fc7b3`，2026-12-16 负责人确认）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata，不改变执行与恢复契约。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -114,7 +114,7 @@ Compiler 负责定义合法性、标识和引用、Hook/Handler 调用协议、�
 
 具体公开定义、展开与测试要求见 [Phase 5](requirements/PHASE5.md)、DEC-035。实现细节以最小机制为原则；不引入动态 Operator、Spawn/Await 或 V2 旧架构。
 
-#### 4.3.1 SubWorkflow Group Metadata（已确认设计，待实现）
+#### 4.3.1 SubWorkflow Group Metadata（已实现并验收）
 
 - WorkflowIR 增加 `groups: tuple[WorkflowGroupIR, ...] = ()`，保留既有构造兼容性。公开只读 WorkflowGroupIR 包含 id、parent_group_id、label、workflow_id、workflow_version、node_ids；表示一次静态 SubWorkflow placement，不是 Workflow 注册身份、普通 Node 或执行 Scope。
 - id 由真实 placement 路径确定性、无歧义地生成，在所属 WorkflowIR 内唯一；顶层 parent_group_id 为 None，嵌套指向直接父 Group。label 为 placement 原始 ID，workflow_id/version 为被引用定义的声明值，仅作描述，不增加编译合法性或类型校验。Group 和 Node 处于不同身份空间。
