@@ -29,10 +29,14 @@ version = "0.1.0"
 source = { editable = "packages/autoagent-host" }
 dependencies = [
     { name = "autoagent-core" },
+    { name = "pydantic" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "autoagent-core", editable = "packages/autoagent-core" }]
+requires-dist = [
+    { name = "autoagent-core", editable = "packages/autoagent-core" },
+    { name = "pydantic", specifier = ">=2.11,<3" },
+]
 
 [[package]]
 name = "autoagent-workspace"

@@ -7,7 +7,10 @@ name = "autoagent-host"
 version = "0.1.0"
 description = "Worker-local workflow hosting and execution data for AutoAgent"
 requires-python = ">=3.12"
-dependencies = ["autoagent-core"]
+dependencies = [
+    "autoagent-core",
+    "pydantic>=2.11,<3",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/autoagent"]
