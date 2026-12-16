@@ -34,7 +34,7 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 
 待讨论：Memory 事件所有权与编码、数据库 Event 写入与批次模型、缓冲上限及 Backpressure、持久化失败与 flush、实时订阅与历史查询一致性、Checkpoint/Result/Record 的提交边界、数据库连接/事务及扩展方式。未确定具体表结构、接口、默认配置或自动管理策略。
 
-## 4. 最新 Core 公共接口约束（2026-12-13 同步基线）
+## 4. 最新 Core 公共接口约束（2026-12-17 同步基线）
 
 以下记录已验收 Core 的实际契约，不代表新增 Host 实现决策。
 
@@ -42,6 +42,8 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 - Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；所需类型与引用语义在 Phase 1 各功能域及 1.6 汇总确定，Codec 与 Storage 具体支持契约在 Phase 2 确认。
 - RuntimeEvent 与 UserEvent Handler 为独立同步 Callable；不绑定时不生成相应 Event、不调用相应 Mapper、不推进对应序号。两个序号独立，Checkpoint 保留高水位，恢复不补发历史。RuntimeEvent 有 event_type、payload、timing、has_data/data；UserEvent 仅 invocation_id、sequence、timestamp、type、data。两种 timestamp 为 Unix epoch 微秒；Timing duration 为纳秒。普通 Handler 异常被 Core 隔离并记录，不转为业务失败或 Retry。
 - Invocation 构造期间可同步交付 InvocationCreated；Host 接入需考虑 Invocation 尚未登记时的事件。run/resume 可在稳定边界返回而非必然终态；respond 不主动 drive，watch 是当前观察而非历史事件流。Host 应保留 Core 原有控制和 event loop ownership 语义，不能以后台 Task 状态代替 Invocation 状态。
+- Core DEC-041 已正式验收并经 main `f66151725903045a57da89a6b7263d09970babcb` 同步至 host，见 [Invocation Result Context 最终验收](../../autoagent-core/docs/reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。InvocationResult 默认提供原生只读 context: Mapping[str, Any]，与 outputs、errors、state 同为可消费的公开产物，无值时为空 Mapping。resident result/watch 读取当前 Live Context，已提交 Patch 可触发 Watch；非终态稳定边界的控制返回值隔离 Context 顶层 Mapping，业务子值仍共享；completed/failed/cancelled 均保留已提交 Context。Unload/Load 与 Checkpoint 格式及 Event 契约不变，不通过终态 Checkpoint 或 Event 重建 Result Context。
+- Phase 1.2 的 Result 设计须纳入 Context 的原生消费、实时与稳定边界区分、终态引用生命周期以及后续持久化/查询需求。持有 Invocation/Result 或其 Context 视图会延长业务值寿命；Host 自行决定持有、投影、必要隔离/编码、保存及释放策略，不预设全部 Context 必须持久化、不新增 Session 或自动跨 Invocation 传递。具体 DTO、查询 API、存储格式及策略待相应阶段确认，不授权额外生产实现。
 - 待设计（不视为批准）：事件接收失败的可见性与持久化状态、序号空洞及从旧 Checkpoint 恢复时的历史冲突、Memory 历史隔离、原生与编码记录的边界、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
 
 ## 5. 上层边界

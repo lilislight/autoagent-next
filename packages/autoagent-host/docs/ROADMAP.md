@@ -6,7 +6,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对公共接口与分支包含关系。当前基线为原生 Checkpoint、独立同步 Event Handler，见 [DESIGN](DESIGN.md) §4 与 [DECISIONS](DECISIONS.md) HD-004。
 
-2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。Phase 1.1 Workflow Registry 功能设计已收口（HD-006、HD-007），独立部分获准先行开发（HD-008）；下一设计步骤 Phase 1.2。Core Group Metadata 已验收并经 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步；Phase 4.1 的该项依赖已满足。阶段划分不构成未确认功能的实现授权。
+2026-12-13 负责人确认调整路线图（HD-005）：先自顶向下确定功能与数据语义，再自底向上设计和实现数据基础设施、Events 与 Host。原 Storage-first 详细设计顺序被替代，已确认功能边界不变。Phase 1.1 Workflow Registry 功能设计已收口（HD-006、HD-007），独立部分获准先行开发（HD-008）；下一设计步骤 Phase 1.2。Core Group Metadata 已验收并经 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步；Phase 4.1 的该项依赖已满足。Core DEC-041 Invocation Result Context 已验收并经 main `f66151725903045a57da89a6b7263d09970babcb` 同步；Phase 1.2 将 Context 纳入原生 Result 消费与数据生命周期设计。阶段划分不构成未确认功能的实现授权。
 
 ## 2. 阶段总览
 
@@ -49,7 +49,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 - 确定 Invocation 身份、记录与 Core 对象、执行 Task、结果之间的关系；区分运行 Task 结束与 Invocation 终态。
 - 确定创建、运行、后台执行、等待、Run/Pause/Cancel/Respond/Resume 控制语义及 event loop ownership。
-- 确定实时状态、历史记录、结果与错误的保存和查询需求；不复制 Core 状态机。
+- 确定实时状态、历史记录、结果与错误的保存和查询需求；将 Core DEC-041 的 InvocationResult.context 纳入可消费原生产物，明确 live/稳定边界/终态语义、引用生命周期及保存和查询策略，不默认要求全部 Context 持久化；不复制 Core 状态机。
 
 ### 1.3 Runtime Event / User Event 管理
 
