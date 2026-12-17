@@ -116,10 +116,12 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 | 显式 None 类型的单参数 | 支持 null |
 | Any / 不可解析类型 | 尽可能保留可读类型及已知结构，不强行生成 Schema |
 
-优先使用标准 JSON Schema；Pydantic TypeAdapter 是实现候选，不在 Core 引入依赖。生成 Schema 失败时回退描述，不阻止合法注册。Schema 用于描述而非给原生 Python 调用新增强制验证。显式 Entry Schema 扩展、JSON 到 Python 对象的转换/验证在 Phase 1.2 外部输入边界与 Phase 1.6 数据契约继续讨论，不视为本阶段实现授权。
+优先使用标准 JSON Schema；Phase 1.1 使用 Host 中的 Pydantic TypeAdapter 直接生成整体类型 Schema，不在 Core 引入依赖。Map 入口优先生成整体 list 类型 Schema，失败则保留 array 形状。未知类型可简化为安全名称、已知外层形状或 Unknown；不要求自行递归解析类型、拼接子 Schema 或修复引用。生成 Schema 或可读描述失败时回退，不阻止合法注册。Schema 用于描述而非给原生 Python 调用新增强制验证。显式 Entry Schema 扩展、JSON 到 Python 对象的转换/验证在 Phase 1.2 外部输入边界与 Phase 1.6 数据契约继续讨论，不视为本阶段实现授权。
 
 ### 7.6 查询功能
 
 提供注册、按 ID + Version 获取可执行 IR、列出当前注册项、读取及列出历史 Metadata、轻量 Graph、按需 Definition 与入口描述。历史可由 Storage 独立查询，不需要加载 IR 或初始化 Invocation；当前可执行性由 Host 提供。具体 API 命名及查询契约在统一数据模型和实现阶段确定。
 
 2026-12-17 负责人允许先行开发 Registry 中不依赖 Storage 的部分，见 [PHASE1.1](requirements/PHASE1.1.md)。历史持久化、跨重启一致性与完整生命周期留待后续阶段，不新增临时 Storage 抽象。Phase 4.1 实现前形成剩余增量 requirements。
+
+2026-12-17 负责人要求直接重写未验收的 Phase 1.1（HD-009）。Registry 使用简单进程内注册映射，Metadata 优先为普通 JSON 兼容描述数据，语义只读，不建设通用不可变包装、序列化或类型处理框架。查询由一份逻辑 Metadata 派生，不为每个视图或嵌套字段创建专门公开 DTO。旧实现 API/DTO 不构成兼容要求；功能契约不变，具体简化及验收范围以更新后的 PHASE1.1 为准。
