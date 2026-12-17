@@ -42,3 +42,7 @@ TypeAdapter(tuple[RecursiveModel, Opaque]) 失败后，fallback 分别生成 pre
 - 已通过 GitHub 读取实际 Registry、Metadata、Schema、Core Compiler/Contract/IR 及相关测试源码。当前容器无 GitHub DNS，无法克隆仓库独立运行完整 pytest。
 - 在本地 CPython 3.13.5 / Pydantic 2.13.5 对相关代码路径做最小组件复现：未解析 alias 的 TypeAdapter 报错且 __value__ 抛 NameError；递归 alias+opaque 回退重复同一别名路径（用步数截断）；repr 失败直接抛 RuntimeError；使用真实 Pydantic 递归模型 Schema 构造与现有 fallback 相同的 prefixItems 后，Draft202012Validator 验证出现 PointerToNowhere，Map 包装后仍失败。上述是组件复现加源码推导，不宣称已运行完整 Host 端到端测试。
 - 修复后由 Coding Agent 提交回归测试和实际验证报告，Review Agent 复审后再由负责人决定验收；不自行合并 main。Phase 1.2 暂不锁定，待有真实用例再确定。最新 Host 已同步 Core DEC-041，InvocationResult.context 是可消费原生产物，后续 Result 设计以新契约为准，非 Phase 1.1 修复内容。
+
+## 5. 后续处理（2026-12-17）
+
+负责人决定直接重写，不再逐项修补首次实现。本文保留原审查证据；R1/R2/R3 的正确性目标仍需在新版验证，但原文保留部分 tuple 子 Schema 等实现建议已由 [PHASE1.1 重写要求](../requirements/PHASE1.1.md) 替代。旧 API/DTO 不要求兼容，简洁优先，未改变已确认功能。见 HD-009。
