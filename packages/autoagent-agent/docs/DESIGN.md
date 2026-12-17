@@ -751,12 +751,12 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 11. 长对话历史与上下文工程（Context Engineering）
 
-*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；历史模式已确认（AD-019），压缩及具体接口待定。*
+*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；历史模式、工作历史替换与 Invocation 级 Session 绑定已确认（AD-019/020/021），具体接口待定。*
 
-- Agent Workflow 构建时未传入 session 对象，默认采用 Local 模式，当前 Turn 的聊天历史存于 Invocation Context；一个 Turn 可包含任意多轮模型调用、工具执行和审批，不自动跨 Invocation 延续历史。传入外部 session 对象则采用 Session 模式，实时读取及追加其聊天历史，支持跨 Invocation 连续对话；不再在 Invocation Context 维护另一份完整聊天历史。暂时节点输入输出仍由 Core 管理。两种模式共用 Agent Workflow 的业务编排，按是否提供 session 选择，不要求独立 mode 参数。
-- session 在此指外部提供的历史能力对象，不代表 SDK 接管宿主 Session 生命周期、持久化或调度；SDK 应提供历史接口与默认实现，具体 Protocol、写入边界、Retry/Recovery/Fork 一致性及压缩状态归属待设计。
+- Agent Workflow 构建时直接接受默认资源，不绑定 Session 或 SessionStore，也不强制 AgentResources 容器。创建 Invocation 时通过通用 Runtime Bindings 绑定 Session 对象；Agent Operator 在执行期间经 RuntimeAPI 读取该对象，不读取 SessionStore 或 Session ID。未绑定 Session 时使用 Local 模式，工作历史由 Invocation Context 管理；绑定 Session 时实时读取及追加外部工作历史，不维护另一份完整历史。一个 Turn 可包含多轮模型、工具及审批交互，两种模式共用编排。Core Runtime Bindings 尚待实现（AD-021）。
+- Session 提供历史读写及资源查询能力，外部可通过 session.create_invocation(workflow, ...) 便利地绑定 Session；SessionStore 独立于 Workflow，仅由外部管理或由 Session 自行使用。SDK 不接管宿主 Session 生命周期、持久化或调度。Session 资源按需实时读取，已指定项覆盖 Workflow 默认值，未指定项沿用默认值；外部控制更新时机。具体 Protocol、单次调用资源一致性、写入及 Retry/Recovery/Fork 边界待设计。
 - Conversation 是 LLM 使用的实时工作历史，不承担完整用户聊天归档。压缩成功后直接以新历史替换当前工作历史，后续消息继续追加；Local 更新 Invocation Context，Session 更新外部历史。用户展示及历史回顾使用独立 User Events 记录，由外部负责可靠持久化；不假设 Core 的尽力投递 Handler 能保证完整归档。无需为压缩保留另一份完整原始 Conversation、范围映射或版本系统。此语义不要求删除既有 Checkpoint、事件或外部自行保存的数据（AD-020）。
-- 继续研究实际压缩算法、预算估算、触发与范围选择，再确定压缩是否与 session 分离及具体契约；当前不预设统一 Compactor 或 Processor 接口。
+- ContextPolicy 与 Session 历史存储分离，可作为 Workflow 默认配置或 Session 动态覆盖资源；Local 和 Session 均可压缩，结果由编排提交至对应历史所有者（AD-020/021）。具体算法、预算、触发、范围选择、运行统计与接口待设计。
 - Token 统计/估算与上下文预算、长历史摘要和压缩、工具输出裁剪与替换、Prompt Cache 友好的上下文组织。
 - 文件、MCP Resources、Skill 等信息来源的按需组合；记忆提取、检索、注入等通用能力，不绑定具体存储或数据库。Conversation 属于 SDK 数据，Session 的管理、持久化及用户产品行为属于 Application/Host。
 - 先设计实际 Agent Workflow，根据其数据流与执行需求确定最小 Conversation、Context 和 Request 契约，与编排共同迭代；不以全部 Context Engineering 完成为编排前置条件。高级压缩、预算、Cache、Memory 按实际需求推进。具体数据结构、策略及交付子阶段待设计。
