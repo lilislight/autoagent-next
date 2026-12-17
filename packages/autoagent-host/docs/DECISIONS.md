@@ -69,3 +69,11 @@ SubWorkflow 分组由 Core Compiler 输出真实归属，Host 不猜测节点前
 **状态：2026-12-17 负责人允许先行开发 Phase 1.1。**
 
 对 HD-005 的实施顺序作局部例外：先开发已确认且无 Storage 依赖的 Registry（编译共享、当前注册项、Metadata/Entry Schema 提取与查询），见 [PHASE1.1](requirements/PHASE1.1.md)。不提前确定 Codec、Storage Contract 或构建临时 Storage，历史与完整生命周期集成留在 Phase 4.1；不改变 HD-006/007 的最终语义。后续设计阶段顺序暂维持，是否进一步调整开发节奏待负责人确认。
+
+## HD-009 — Phase 1.1 直接重写，描述能力保持最小
+
+**状态：负责人于 2026-12-17 确认重写；尚未实现或验收。**
+
+首次实现审查发现 Schema fallback、类型名称提取可能阻止合法 Core Workflow 注册，部分组合 Schema 引用断裂，且 DTO、freeze/thaw 和类型推断复杂度偏高。负责人要求不再对旧实现逐项补丁，直接依据明确需求重写。保留 HD-006/007/008 功能语义；旧 API、DTO、文件结构不是兼容基线。
+
+Registry 以简单注册映射为基础，Metadata 优先普通 JSON 兼容结构、语义只读；查询同源，不建立通用冻结/序列化/类型框架。Schema 由 TypeAdapter 生成完整类型，失败安全降级，不自行递归解析或组合复杂子 Schema；Map 保留数组形状，未知类型无需精细显示。实现范围、非范围和验收以更新后的 [PHASE1.1](requirements/PHASE1.1.md) 为准。首次实现及审查作为历史证据保留；R1/R2/R3 的正确性目标仍适用，保留旧部分 Schema 的实现建议已被重写要求替代。
