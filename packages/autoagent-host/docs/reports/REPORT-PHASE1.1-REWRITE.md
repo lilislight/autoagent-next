@@ -329,3 +329,32 @@ entry_input = registry.get_entry_input("batch-research", "1.0")
 - **无生命周期与并发控制**：`WorkflowRegistry` 为单进程同步组件，不提供锁、Host 启停关闭清理、注销或替换接口（留 Phase 1.5 / 4.1 / 4.4）。
 - **最佳努力类型描述与 Schema**：未知或不可解析的原生注解仅做非递归降级（保留安全类名/外层 `array`/`object` 形状或 `None`），不解析深层未知泛型结构，也不清洗含非有限浮点默认值的 Schema；不提供外部 JSON 到 Python 对象的反序列化或运行时输入校验。
 - **未涉及执行与上层模块**：不包含 Invocation / Task / Result、Runtime/User Events、Checkpoint / Recovery、源码加载部署及 Server / CLI / UI / Agent。
+
+## 6. 审查后续修复（P1 / P2）
+
+依据 [PHASE1.1-REWRITE-REVIEW.md](../reviews/PHASE1.1-REWRITE-REVIEW.md)，修复提交 `7ae4e13` 对 `metadata.py` 进一步简化并补充回归测试，未改动 Registry 接口、共享 IR 或任何其他模块。
+
+### 删除与简化的逻辑
+
+- **P1（可选类型描述与 Schema 提取统一异常边界）**：
+  - 删除 `_is_type_expression` 前置探测函数；将常规函数/偏函数判定与 `TypeAdapter` 调用统一纳入 `_json_schema` 与 `_map_entry_desc` 各自的单一 `try ... except Exception:` 边界内，避免对象 `__class__` 属性抛异常时在保护边界外阻断注册。
+  - 删除 `_outer_container_shape` 及容器参数解析逻辑（`get_args`、`_ARRAY_ORIGINS`、`_OBJECT_ORIGINS`）；无法由 Pydantic 直接生成完整 Schema 时，普通入口省略 Schema（`None`），Map 入口保留基本数组 Schema（`{"type": "array"}`）。
+  - 删除 `_leaf_name` 与递归/泛型 typing 名称拼接逻辑；`_type_name` 仅安全读取字符串、类名或直接 `origin.__name__`，异常时通过 C 级 `type(obj).__name__` 降级（失败则 `"Unknown"`），`_callable_name` 同步使用 `_safe_class_name`。
+- **P2（Group 描述标量简化）**：
+  - 简化 `_descriptive_scalar`：通过精确 `type(value)` 身份检查直接保留严格 JSON 兼容的内建标量（`None`、`bool`、`int`、`str` 及有限 `float`），删除对 `int()`/`float()`/`bool()`/`str()` 子类转换方法的调用；数值子类或自定义对象直接降级为安全类型名或 `"Unknown"`。
+- 生产代码 `src/autoagent/host/metadata.py` 从 547 行进一步精简至 461 行（全部生产代码共 651 行）。
+
+### 回归测试与最新验证结果
+
+- 新增 P1 回归 `test_p1_broken_class_attr_annotation_workflow_ir_ordinary_and_map`：使用 `@property def __class__` 抛 `RuntimeError` 的原生注解覆盖普通与 Map 入口的 `Workflow` 与预编译 `WorkflowIR` 注册、严格 JSON 序列化及 Core `Invocation` 原生执行。
+- 新增 P2 回归 `test_p2_numeric_subclass_group_metadata_never_calls_user_conversion`：使用 `__int__` / `__float__` 抛 `RuntimeError` 的 `int` / `float` 子类作为子 Workflow 的 `id` / `version`，覆盖父 `Workflow` 与预编译 `WorkflowIR` 注册、Group 降级输出、严格 JSON 序列化及原生执行。
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| Host 包测试（严格警告） | `uv run pytest packages/autoagent-host/tests -v -W error` | 22 passed |
+| Host 隔离依赖测试 | `uv run --isolated --package autoagent-host --with pytest --with pytest-asyncio pytest packages/autoagent-host/tests -v -W error` | 22 passed |
+| Workspace 全量测试 | `uv run pytest` | 886 passed（Core 864 + Host 22） |
+| 全仓 Ruff Lint | `uv run ruff check .` | All checks passed |
+| Host 与全部 Python 源码 Format | `uv run ruff format --check packages/autoagent-host packages/autoagent-core/src packages/autoagent-core/tests` | 76 files already formatted |
+| Package 构建 | `uv build --package autoagent-host` | sdist 与 wheel 构建成功 |
+| 补丁空白检查 | `git diff --check` | 通过 |
