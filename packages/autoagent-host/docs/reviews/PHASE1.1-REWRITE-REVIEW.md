@@ -35,3 +35,25 @@
 | `git diff --check` | 本地重建的改动检查通过 |
 
 重写测试覆盖未解析 alias、递归 alias 与 opaque 类型组合、完整递归模型引用、严格 JSON 和常规原生执行。本次新增复现表明，可选描述仍可能影响 Core 合法 Workflow 的注册。本记录为代码审查，正式验收由项目负责人决定。
+
+## 修复复验（2026-12-18）
+
+- 复验对象为 `host` 的 `65cb6c3890b856954a1814f4724c3aeb738577cb`，修复提交为 `7ae4e13dd15cefa9adec3281c470cd78e128cc2c`。
+- P1 已修复。类型探测和 Schema 生成均在可选描述的异常边界内。独立重复上轮的异常注解复现，普通入口及 Map 入口的 Workflow 与预编译 IR 注册、原生执行及严格 JSON 序列化均成功。
+- P2 已修复。Group 保留内建 JSON 标量，数值子类以安全名称描述，原生对象不再经过自定义数值转换。独立重复上轮复现成功，新增回归也覆盖了浮点子类。
+- 进一步删除了递归 typing 格式化和容器参数解析。普通未知类型省略 Schema、未知 Map 入口返回基本数组 Schema，符合重写要求。已有完整模型与递归 Schema 的引用覆盖仍保留。
+- `metadata.py` 由 547 行减少至 461 行，Host 生产代码合计 651 行。改动范围为 Metadata、相关测试和实施报告。
+
+复用上轮 GitHub 快照并更新改动文件，核对 79 份已取得的跟踪文件均匹配本次提交的 Git blob SHA。CPython 3.12.16、Pydantic 2.14.4。根 tests 目录仅含空占位文件。以下为本地独立验证结果。
+
+| 检查 | 结果 |
+| --- | --- |
+| `uv run --locked pytest packages/autoagent-host/tests -q -W error` | 22 passed |
+| `uv run --isolated --package autoagent-host --with pytest --with pytest-asyncio pytest packages/autoagent-host/tests -q -W error` | 22 passed |
+| `uv run --locked pytest -q` | 886 passed（Core 864 + Host 22） |
+| `uv run --locked ruff check packages/autoagent-host/src packages/autoagent-host/tests packages/autoagent-core/src packages/autoagent-core/tests` | 通过 |
+| `uv run --locked ruff format --check packages/autoagent-host packages/autoagent-core/src packages/autoagent-core/tests` | 70 份文件通过 |
+| `uv build --package autoagent-host`（独立输出目录） | sdist 和 wheel 构建成功 |
+| 四份改动文件逐项 `git diff --no-index --check` | 未发现空白错误 |
+
+本轮审查通过，P1/P2 关闭，未发现新的验收阻塞项。建议结束 Phase 1.1 开发并进入负责人正式验收流程。正式验收和分支合并由负责人确认。
