@@ -125,3 +125,5 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 2026-12-17 负责人允许先行开发 Registry 中不依赖 Storage 的部分，见 [PHASE1.1](requirements/PHASE1.1.md)。历史持久化、跨重启一致性与完整生命周期留待后续阶段，不新增临时 Storage 抽象。Phase 4.1 实现前形成剩余增量 requirements。
 
 2026-12-17 负责人要求直接重写未验收的 Phase 1.1（HD-009）。Registry 使用简单进程内注册映射，Metadata 优先为普通 JSON 兼容描述数据，语义只读，不建设通用不可变包装、序列化或类型处理框架。查询由一份逻辑 Metadata 派生，不为每个视图或嵌套字段创建专门公开 DTO。旧实现 API/DTO 不构成兼容要求；功能契约不变，具体简化及验收范围以更新后的 PHASE1.1 为准。
+
+2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；完整 Host 与 Storage 集成按 Phase 4.1 进行。

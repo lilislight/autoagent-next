@@ -56,7 +56,7 @@ Workflow Metadata 与入口输入表单参考 V2 UI，尽可能提供展示所�
 
 ## HD-007 — Workflow Registry 版本与描述数据收口
 
-**状态：Phase 1.1 功能设计收口（2026-12-16），实现待 Phase 4.1；Core Group 支持已验收并经 main 同步。**
+**状态：Phase 1.1 功能设计收口（2026-12-16）；独立实现已正式验收（2026-12-18，见 HD-008/009），完整实现待 Phase 4.1；Core Group 支持已验收并经 main 同步。**
 
 采用 Core 的 Workflow ID + Version，不额外引入 V2 自动 Revision；版本由开发者负责，多个版本可以共存。当前注册重复报错；历史版本重新注册不等同于重复，历史 Metadata 不覆盖。V2 Revision 基于定义描述 Hash，不能证明 Python 实现相同，因此不增加独立恢复身份或指纹机制。结构冲突检查的精确范围与格式演进留待统一数据模型和 Storage 设计。
 
@@ -66,14 +66,16 @@ SubWorkflow 分组由 Core Compiler 输出真实归属，Host 不猜测节点前
 
 ## HD-008 — Registry 独立部分先行实施
 
-**状态：2026-12-17 负责人允许先行开发 Phase 1.1。**
+**状态：2026-12-17 负责人允许先行开发 Phase 1.1；2026-12-18 独立实现已正式验收，见 HD-009。**
 
 对 HD-005 的实施顺序作局部例外：先开发已确认且无 Storage 依赖的 Registry（编译共享、当前注册项、Metadata/Entry Schema 提取与查询），见 [PHASE1.1](requirements/PHASE1.1.md)。不提前确定 Codec、Storage Contract 或构建临时 Storage，历史与完整生命周期集成留在 Phase 4.1；不改变 HD-006/007 的最终语义。后续设计阶段顺序暂维持，是否进一步调整开发节奏待负责人确认。
 
 ## HD-009 — Phase 1.1 直接重写，描述能力保持最小
 
-**状态：负责人于 2026-12-17 确认重写；尚未实现或验收。**
+**状态：负责人于 2026-12-17 确认重写；2026-12-18 正式验收通过。**
 
 首次实现审查发现 Schema fallback、类型名称提取可能阻止合法 Core Workflow 注册，部分组合 Schema 引用断裂，且 DTO、freeze/thaw 和类型推断复杂度偏高。负责人要求不再对旧实现逐项补丁，直接依据明确需求重写。保留 HD-006/007/008 功能语义；旧 API、DTO、文件结构不是兼容基线。
 
 Registry 以简单注册映射为基础，Metadata 优先普通 JSON 兼容结构、语义只读；查询同源，不建立通用冻结/序列化/类型框架。Schema 由 TypeAdapter 生成完整类型，失败安全降级，不自行递归解析或组合复杂子 Schema；Map 保留数组形状，未知类型无需精细显示。实现范围、非范围和验收以更新后的 [PHASE1.1](requirements/PHASE1.1.md) 为准。首次实现及审查作为历史证据保留；R1/R2/R3 的正确性目标仍适用，保留旧部分 Schema 的实现建议已被重写要求替代。
+
+2026-12-18 负责人确认验收。重写及后续 P1/P2 修复经过独立复验，采用单份静态 Metadata 和 Pydantic 整体 Schema 生成，未知描述局部降级。验收范围及证据见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。HD-006/007/008/009 的功能语义保持有效。

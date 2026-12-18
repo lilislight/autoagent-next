@@ -2,7 +2,7 @@
 
 ## 1. 当前状态
 
-Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e7cc876987bb6`。工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）；Phase 1.1 首次独立实现已提交，未验收；其余 Host 功能尚未实施。
+Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e7cc876987bb6`。工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）；Phase 1.1 独立实现于 2026-12-18 经负责人确认正式验收（[Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)）；下一步为 Phase 1.2 功能详细设计，其余 Host 功能尚未实施。
 
 Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 [PR #7](https://github.com/lilislight/autoagent-next/pull/7) 合入 host（`9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。已核对公共接口与分支包含关系。当前基线为原生 Checkpoint、独立同步 Event Handler，见 [DESIGN](DESIGN.md) §4 与 [DECISIONS](DECISIONS.md) HD-004。
 
@@ -13,7 +13,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 | Phase | 内容 | 状态 |
 | --- | --- | --- |
 | 0 | Initialization | 工程骨架、lockfile、Core 同步已完成；未独立构建验收 |
-| 1.1 | Workflow Registry | 首次实现未验收；按 HD-009 重写 |
+| 1.1 | Workflow Registry | 独立实现已正式验收（2026-12-18），见 [验收记录](reviews/PHASE1.1-ACCEPTANCE.md) |
 | 1.2 | Invocation、Task、Result 与执行控制 | 下一步：详细设计 |
 | 1.3 | Runtime Event / User Event 管理 | 待设计 |
 | 1.4 | Checkpoint、Recovery 与 Residency | 待设计 |
@@ -43,7 +43,7 @@ Core DEC-038 已验收；main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 已经 
 
 ### 1.1 Workflow Registry
 
-功能设计已收口，见 [DESIGN §7](DESIGN.md#7-workflow-registry) 与 HD-006/HD-007。注册、身份、编译共享、历史 Metadata、Graph/Inspector 查询与 Entry Schema 的功能契约已记录。Core Group Metadata 已验收并同步，Phase 4.1 的该项实现依赖已满足；具体存储、外部输入转换与格式演进由后续阶段确定。先行实现的范围及验收见 [PHASE1.1](requirements/PHASE1.1.md)：仅进程内 Registry、Metadata 与 Entry Schema，不含 Storage；首次实现已提交（`058944c`），审查见 [PHASE1.1-REVIEW](reviews/PHASE1.1-REVIEW.md)；负责人要求直接重写，更新后的 requirements 为唯一实施依据（HD-009）。旧实现及报告保留历史证据，重写尚未实施或验收。
+功能设计已收口，见 [DESIGN §7](DESIGN.md#7-workflow-registry) 与 HD-006/HD-007。注册、身份、编译共享、历史 Metadata、Graph/Inspector 查询与 Entry Schema 的功能契约已记录。Core Group Metadata 已验收并同步，Phase 4.1 的该项实现依赖已满足；具体存储、外部输入转换与格式演进由后续阶段确定。先行实现的范围及验收见 [PHASE1.1](requirements/PHASE1.1.md)：仅进程内 Registry、Metadata 与 Entry Schema，不含 Storage；首次实现已提交（`058944c`），审查见 [PHASE1.1-REVIEW](reviews/PHASE1.1-REVIEW.md)；负责人要求直接重写，更新后的 requirements 为唯一实施依据（HD-009）。旧实现及报告保留历史证据。重写实现 `8403f40`、修复 `7ae4e13` 经独立复验（`65cb6c3`，[重写审查](reviews/PHASE1.1-REWRITE-REVIEW.md)）后，于 2026-12-18 获负责人正式验收（[Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)）。进程内 Registry 已可供后续阶段使用；完整 Storage 与生命周期集成继续留在 Phase 4.1。
 
 ### 1.2 Invocation、Task、Result 与执行控制
 

@@ -1,6 +1,6 @@
 # Phase 1.1 — Workflow Registry（重写要求）
 
-状态：首次实现未验收，负责人要求直接重写（2026-12-17）。
+状态：首次实现未验收，负责人要求直接重写（2026-12-17）；重写及后续修复于 2026-12-18 正式验收通过，见 [正式验收记录](../reviews/PHASE1.1-ACCEPTANCE.md)。
 开发分支：host；重写基线：`bb79d4f477af36246610db535d0b7fb6a1849443`。
 依据：[DESIGN §7](../DESIGN.md#7-workflow-registry)、HD-006/007/008/009、根 AGENTS.md。
 本文件替代[首次实现要求](https://github.com/lilislight/autoagent-next/blob/985241137a3895f10aff6bc619a3ffa50ed1d3f5/packages/autoagent-host/docs/requirements/PHASE1.1.md)的实现细节；[首次审查](../reviews/PHASE1.1-REVIEW.md)作为历史证据保留。重写不是对旧实现逐项补丁，不要求兼容未验收的 API、DTO、文件结构或仅验证旧实现细节的测试。已确认的功能语义必须保留。
