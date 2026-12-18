@@ -20,6 +20,7 @@ from autoagent.core import (
     OperatorContract,
     SubWorkflow,
     Workflow,
+    WorkflowCompiler,
 )
 from autoagent.host import (
     WorkflowRegistry,
@@ -35,6 +36,14 @@ UserId = NewType("UserId", int)
 
 class CustomOpaque:
     """Arbitrary runtime class without Pydantic schema support."""
+
+
+class BrokenClassAttr:
+    """Native object whose __class__ property raises RuntimeError."""
+
+    @property
+    def __class__(self) -> type:
+        raise RuntimeError("__class__ unavailable")
 
 
 @dataclass
@@ -367,15 +376,13 @@ async def test_r1_r3_unknown_aliases_recursive_opaque_and_native_execution() -> 
         "schema": {"type": "array"},
     }
 
-    # R3 assertions: clean array degradation with zero dangling $ref
-    assert registry.get_entry_input("rec-tuple-entry", "1")["schema"] == {
-        "type": "array"
-    }
+    # R3 assertions: ordinary entry omits schema, Map entry keeps basic array shape, zero dangling $ref
+    assert registry.get_entry_input("rec-tuple-entry", "1")["schema"] is None
     assert registry.get_entry_input("rec-tuple-map", "1")["schema"] == {"type": "array"}
 
-    # Known direct outer container shapes
-    assert registry.get_entry_input("opaque-list", "1")["schema"] == {"type": "array"}
-    assert registry.get_entry_input("opaque-dict", "1")["schema"] == {"type": "object"}
+    # Unschemable generic containers omit schema on ordinary entry rather than parsing type args
+    assert registry.get_entry_input("opaque-list", "1")["schema"] is None
+    assert registry.get_entry_input("opaque-dict", "1")["schema"] is None
 
     # Non-finite float default omits schema rather than crashing or emitting NaN
     assert registry.get_entry_input("nan-default", "1")["schema"] is None
@@ -395,6 +402,65 @@ async def test_r1_r3_unknown_aliases_recursive_opaque_and_native_execution() -> 
     assert (
         await Invocation(registry.get_ir("int-native", "1"), input="native-str").run()
     ).outputs == {"e": "native-str"}
+
+
+async def test_p1_broken_class_attr_annotation_workflow_ir_ordinary_and_map() -> None:
+    """P1 regression: __class__ throwing annotation in ordinary & Map Workflow/WorkflowIR."""
+    broken_in = BrokenClassAttr()
+    broken_out = BrokenClassAttr()
+    ordinary_op = Operator(
+        "broken-class-op",
+        lambda x: x,
+        contract=OperatorContract(input=broken_in, output=broken_out),
+    )
+    map_op = Operator(
+        "broken-class-map-op",
+        lambda x: x,
+        contract=OperatorContract(input=broken_in, output=int),
+    )
+
+    ordinary_wf = Workflow("p1-ordinary-wf", (Node("e", ordinary_op),), ())
+    ordinary_ir = WorkflowCompiler().compile(
+        Workflow("p1-ordinary-ir", (Node("e", ordinary_op),), ())
+    )
+    map_wf = Workflow("p1-map-wf", (Node("e", map_op, map=Map(max_concurrency=2)),), ())
+    map_ir = WorkflowCompiler().compile(
+        Workflow("p1-map-ir", (Node("e", map_op, map=Map(max_concurrency=2)),), ())
+    )
+
+    registry = WorkflowRegistry()
+    registry.register(ordinary_wf)
+    registry.register(ordinary_ir)
+    registry.register(map_wf)
+    registry.register(map_ir)
+
+    for wid in ("p1-ordinary-wf", "p1-ordinary-ir"):
+        meta = registry.get_metadata(wid, "1")
+        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+        assert registry.get_entry_input(wid, "1") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "contract",
+            "type": "BrokenClassAttr",
+            "schema": None,
+        }
+        sentinel = object()
+        res = await Invocation(registry.get_ir(wid, "1"), input=sentinel).run()
+        assert res.outputs["e"] is sentinel
+
+    for wid in ("p1-map-wf", "p1-map-ir"):
+        meta = registry.get_metadata(wid, "1")
+        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+        assert registry.get_entry_input(wid, "1") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "map",
+            "type": "list[BrokenClassAttr]",
+            "schema": {"type": "array"},
+        }
+        items = [object(), object()]
+        res = await Invocation(registry.get_ir(wid, "1"), input=items).run()
+        assert res.outputs["e"] == items
 
 
 def test_single_source_queries_graph_definitions_and_multi_entry(

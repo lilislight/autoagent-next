@@ -8,27 +8,13 @@ import inspect
 import json
 import math
 import warnings
-from collections.abc import (
-    Collection,
-    Iterable,
-    Mapping,
-    MutableMapping,
-    MutableSequence,
-    MutableSet,
-    Sequence,
-)
-from collections.abc import Set as AbstractSet
-from types import UnionType
 from typing import (
-    Annotated,
     Any,
     ForwardRef,
     Literal,
     NewType,
     TypeAliasType,
     TypeVar,
-    Union,
-    get_args,
     get_origin,
 )
 
@@ -47,19 +33,6 @@ _USER_EVENT_PHASES: tuple[UserEventPhase, ...] = (
     "responded",
     "error",
 )
-_ARRAY_ORIGINS = (
-    list,
-    tuple,
-    set,
-    frozenset,
-    Sequence,
-    MutableSequence,
-    AbstractSet,
-    MutableSet,
-    Collection,
-    Iterable,
-)
-_OBJECT_ORIGINS = (dict, Mapping, MutableMapping)
 _DEFINITION_SECTIONS = {
     "node": "nodes",
     "edge": "edges",
@@ -386,27 +359,19 @@ def _type_desc(annotation: Any) -> dict[str, Any]:
 def _map_entry_desc(unit_annotation: Any) -> dict[str, Any]:
     unit_name = _type_name(unit_annotation)
     schema: dict[str, Any] | None = None
-    if unit_annotation is Any:
-        schema = {"type": "array"}
-    elif _is_type_expression(unit_annotation):
+    if unit_annotation is not Any and type(unit_annotation) is not str:
         try:
-            schema = _pydantic_schema(list[unit_annotation])
-        except Exception:  # noqa: BLE001 - Fall back to plain array shape.
+            if (
+                not inspect.isroutine(unit_annotation)
+                and type(unit_annotation) is not functools.partial
+            ):
+                schema = _pydantic_schema(list[unit_annotation])
+        except Exception:  # noqa: BLE001 - Map entry degrades to basic array schema.
             schema = None
     return {
         "type": f"list[{unit_name}]",
         "schema": schema if schema is not None else {"type": "array"},
     }
-
-
-def _is_type_expression(annotation: Any) -> bool:
-    if annotation is None or annotation is type(None):
-        return True
-    if annotation is Any or isinstance(annotation, str):
-        return False
-    if isinstance(annotation, (type, TypeAliasType, TypeVar, NewType)):
-        return True
-    return get_origin(annotation) is not None
 
 
 def _pydantic_schema(annotation: Any) -> dict[str, Any] | None:
@@ -422,124 +387,73 @@ def _pydantic_schema(annotation: Any) -> dict[str, Any] | None:
 def _json_schema(annotation: Any) -> dict[str, Any] | None:
     if annotation is None or annotation is type(None):
         return {"type": "null"}
-    if not _is_type_expression(annotation):
+    if annotation is Any or type(annotation) is str:
         return None
     try:
+        if inspect.isroutine(annotation) or type(annotation) is functools.partial:
+            return None
         return _pydantic_schema(annotation)
-    except Exception:  # noqa: BLE001 - Best-effort fallback to direct outer shape.
-        return _outer_container_shape(annotation)
+    except Exception:  # noqa: BLE001 - Optional schema extraction degrades to None.
+        return None
 
 
-def _outer_container_shape(annotation: Any) -> dict[str, Any] | None:
-    origin = get_origin(annotation)
-    if any(origin is item for item in _ARRAY_ORIGINS):
-        return {"type": "array"}
-    if any(origin is item for item in _OBJECT_ORIGINS):
-        args = get_args(annotation)
-        if not args or args[0] is str or args[0] is Any:
-            return {"type": "object"}
-    return None
-
-
-def _leaf_name(tp: Any) -> str:
-    if tp is None or tp is type(None):
-        return "None"
-    if tp is Any:
-        return "Any"
-    if tp is Ellipsis:
-        return "..."
-    if isinstance(tp, str):
-        return str.__str__(tp)
-    if isinstance(tp, ForwardRef):
-        arg = tp.__forward_arg__
-        return str.__str__(arg) if isinstance(arg, str) else "Unknown"
-    if isinstance(tp, (TypeAliasType, TypeVar, NewType)):
-        name = tp.__name__
-        return str.__str__(name) if isinstance(name, str) and name else "Unknown"
-    if isinstance(tp, type):
-        name = getattr(tp, "__name__", None)
-        return str.__str__(name) if isinstance(name, str) and name else "Unknown"
-    origin = get_origin(tp)
-    if origin is not None:
-        if origin is Annotated:
-            args = get_args(tp)
-            return _leaf_name(args[0]) if args else "Annotated"
-        if origin is Union or origin is UnionType:
-            return "Union"
-        if origin is Literal:
-            return "Literal"
-        return _leaf_name(origin)
-    cls_name = getattr(type(tp), "__name__", None)
-    return (
-        str.__str__(cls_name) if isinstance(cls_name, str) and cls_name else "Unknown"
-    )
+def _safe_class_name(obj: Any) -> str:
+    try:
+        name = type(obj).__name__
+        return name if type(name) is str and name else "Unknown"
+    except Exception:  # noqa: BLE001 - Best-effort class name only.
+        return "Unknown"
 
 
 def _type_name(annotation: Any) -> str:
+    if annotation is None or annotation is type(None):
+        return "None"
+    if annotation is Any:
+        return "Any"
+    if type(annotation) is str:
+        return annotation
     try:
+        if isinstance(annotation, ForwardRef):
+            arg = annotation.__forward_arg__
+            return arg if type(arg) is str and arg else "Unknown"
+        if isinstance(annotation, (type, TypeAliasType, TypeVar, NewType)):
+            name = annotation.__name__
+            return name if type(name) is str and name else "Unknown"
         origin = get_origin(annotation)
-        if origin is None:
-            return _leaf_name(annotation)
-        args = get_args(annotation)
-        if origin is Annotated and args:
-            inner = args[0]
-            return (
-                _type_name(inner)
-                if get_origin(inner) is not Annotated
-                else _leaf_name(inner)
-            )
-        if (origin is Union or origin is UnionType) and args:
-            return " | ".join(_leaf_name(arg) for arg in args)
-        if origin is Literal:
-            return "Literal"
-        origin_name = _leaf_name(origin)
-        if not args:
-            return origin_name
-        return f"{origin_name}[{', '.join(_leaf_name(arg) for arg in args)}]"
+        if origin is not None:
+            name = getattr(origin, "__name__", None)
+            if type(name) is str and name:
+                return name
     except Exception:  # noqa: BLE001 - Best-effort type name only.
-        return "Unknown"
+        return _safe_class_name(annotation)
+    return _safe_class_name(annotation)
 
 
 def _callable_name(obj: Any) -> str:
     try:
         target = obj
-        while isinstance(target, functools.partial):
+        while type(target) is functools.partial:
             target = target.func
         if inspect.ismethod(target):
-            owner = getattr(type(target.__self__), "__name__", None)
+            owner = _safe_class_name(target.__self__)
             func_name = getattr(target.__func__, "__name__", None)
-            if (
-                isinstance(owner, str)
-                and owner
-                and isinstance(func_name, str)
-                and func_name
-            ):
-                return f"{str.__str__(owner)}.{str.__str__(func_name)}"
+            if type(func_name) is str and func_name:
+                return f"{owner}.{func_name}"
         if inspect.isroutine(target) or isinstance(target, type):
             name = getattr(target, "__name__", None)
-            if isinstance(name, str) and name:
-                return str.__str__(name)
-        cls_name = getattr(type(target), "__name__", None)
-        return (
-            str.__str__(cls_name)
-            if isinstance(cls_name, str) and cls_name
-            else "Unknown"
-        )
+            if type(name) is str and name:
+                return name
     except Exception:  # noqa: BLE001 - Best-effort callable name only.
-        return "Unknown"
+        return _safe_class_name(obj)
+    return _safe_class_name(target)
 
 
 def _descriptive_scalar(value: Any) -> str | int | float | bool | None:
-    if value is None or type(value) is bool:
+    value_type = type(value)
+    if value is None or value_type is bool or value_type is int or value_type is str:
         return value
-    if isinstance(value, bool):
-        return bool(value)
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
-        return float(value) if math.isfinite(value) else "Unknown"
-    if isinstance(value, str):
-        return str.__str__(value)
+    if value_type is float:
+        return value if math.isfinite(value) else "Unknown"
     return _type_name(value)
 
 

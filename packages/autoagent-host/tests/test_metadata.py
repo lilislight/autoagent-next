@@ -103,6 +103,16 @@ class _BrokenAnnotation:
         raise RuntimeError("eq unavailable")
 
 
+class _BadInt(int):
+    def __int__(self) -> int:
+        raise RuntimeError("__int__ unavailable")
+
+
+class _BadFloat(float):
+    def __float__(self) -> float:
+        raise RuntimeError("__float__ unavailable")
+
+
 class _Service:
     async def fetch(self, query: str) -> int | Suspension:
         raise AssertionError("Bound method handler must not execute.")
@@ -302,7 +312,7 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     assert ask["continuations"] == [
         {
             "name": "approved",
-            "inputs": ["dict[str, int]", "bool"],
+            "inputs": ["dict", "bool"],
             "is_async": False,
             "stream_kind": None,
         }
@@ -455,7 +465,7 @@ def test_streaming_continuation_and_map_without_aggregate() -> None:
 
     map_node = registry.get_definition("stream-and-map", "1", "node", "map_list")
     assert "unit_output_type" not in map_node
-    assert map_node["output_type"]["type"] == "list[ChunkBatch]"
+    assert map_node["output_type"]["type"] == "list"
     assert map_node["output_type"]["schema"]["type"] == "array"
 
 
@@ -662,6 +672,57 @@ async def test_broken_repr_and_eq_native_annotation_never_blocks_registration_or
         registry.get_ir("broken-annot-wf", "1"), input=sentinel
     ).run()
     assert result.outputs["n"] is sentinel
+
+
+async def test_p2_numeric_subclass_group_metadata_never_calls_user_conversion() -> None:
+    """P2 regression: int/float subclasses with failing __int__/__float__ in child Workflow."""
+    op = Operator("echo", lambda x: x, OperatorContract(int, int))
+    bad_int_child = Workflow(_BadInt(1), (Node("a", op),), (), version=_BadInt(2))  # type: ignore[arg-type]
+    bad_float_child = Workflow(
+        _BadFloat(1.5),
+        (Node("b", op),),
+        (),
+        version=_BadFloat(2.5),  # type: ignore[arg-type]
+    )
+
+    parent_wf = Workflow(
+        "p2-wf",
+        (
+            SubWorkflow("int_sub", bad_int_child),
+            SubWorkflow("float_sub", bad_float_child),
+        ),
+        (Edge("e", "int_sub", "float_sub"),),
+        version="1",
+    )
+    parent_ir = WorkflowCompiler().compile(
+        Workflow(
+            "p2-ir",
+            (
+                SubWorkflow("int_sub", bad_int_child),
+                SubWorkflow("float_sub", bad_float_child),
+            ),
+            (Edge("e", "int_sub", "float_sub"),),
+            version="1",
+        )
+    )
+
+    registry = WorkflowRegistry()
+    registry.register(parent_wf)
+    registry.register(parent_ir)
+
+    for wid in ("p2-wf", "p2-ir"):
+        meta = registry.get_metadata(wid, "1")
+        _assert_pure_json_primitives(meta)
+        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+        assert [
+            (g["label"], g["workflow_id"], g["workflow_version"], g["node_ids"])
+            for g in meta["groups"]
+        ] == [
+            ("int_sub", "_BadInt", "_BadInt", ["int_sub/a"]),
+            ("float_sub", "_BadFloat", "_BadFloat", ["float_sub/b"]),
+        ]
+        result = await Invocation(registry.get_ir(wid, "1"), input=42).run()
+        assert result.outputs == {"float_sub/b": 42}
 
 
 def test_returned_metadata_views_are_detached_copies() -> None:
