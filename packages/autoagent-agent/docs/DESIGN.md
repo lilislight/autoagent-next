@@ -771,3 +771,160 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 - 后续讨论可复用 Agent Loop、ReAct、Plan、Agent Workflow Builder、多 Workflow/多 Agent 调用与交互，不预设产品级父子 Agent、Host 或 Session 继承机制。
 - Core 是通用 Runtime；不在 Agent 内再实现 Runtime、Scheduler、Recovery 或持久化引擎。基于已验收 Phase 1–6 组件先明确实际编排需求，再与必要 Context 能力联合设计，不要求提前实现所有可选扩展。
 
+## 13. Phase 7/8 联合设计讨论稿：Session、Request 构建与 Agent Loop
+
+> **状态：暂时讨论方案（2026-12-18），未定稿、未批准实施。** 本节记录负责人提出的需求、讨论中的候选接口、流程及尚未解决的问题，供下一轮设计使用。除 §11–12 与 AD-019/020/021 已确认的内容外，本节不构成正式设计契约、开发需求或验收标准，不替代既有决策。特别是历史读写时机、缓存、压缩接口和节点划分仍可以重新设计。
+
+### 13.1 使用方式与绑定边界
+
+讨论希望从 Agent App 的实际使用出发：Workflow 是可复用定义，Session 是聊天历史和 Agent 上下文的管理对象，包含外部可控制的运行资源，但不负责 Workflow 的编排或模型请求构建。Workflow 与 SessionStore 分离；同一 Workflow 可供不同 Session 使用，也可以完全不使用 Session。直接把默认资源传给 Builder，不强制使用 AgentResources 或额外 Runner。
+
+以下为期望的使用体验（示意，非现存 API；SessionStore 的创建、存储及同步/异步接口由实际实现决定）：
+
+```python
+workflow = build_agent_workflow(
+    provider=provider,
+    model=model,
+    instructions=instructions,
+    tools=tools,
+    skills=skills,
+    context_policy=context_policy,
+)
+
+store = InMemorySessionStore()
+session = store.create_session()
+
+invocation = session.create_invocation(workflow, input=user_input)
+
+# Equivalent explicit binding.
+invocation = Invocation(
+    workflow,
+    input=user_input,
+    bindings={"session": session},
+)
+
+# Local mode, still supports context compression.
+invocation = Invocation(workflow, input=user_input)
+```
+
+前两种 Invocation 创建方式应表达相同的绑定语义，而非不同执行模式。其中 `session.create_invocation` 仅是便利入口，不能成为唯一入口；同样可接受 WorkflowIR。Operator 通过拟议中的 Core 通用 RuntimeAPI 读取实际 Session 对象：
+
+```python
+session = RuntimeAPI.current().bindings.get("session")
+```
+
+不暴露 SessionStore、session_id，亦不把绑定身份放进可被 Workflow 修改的 `Invocation.context`。Runtime Bindings 与业务 Context 区分；具体只读映射、外部对象引用生命周期、恢复时重新绑定等属于尚待确认的 Core 通用契约。Agent 不另造绑定、恢复或调度机制。
+
+资源（provider、model、instructions、tools、skills、context_policy 等）可以有构建时默认值，也允许 Session 提供运行期覆盖，外部决定更新的时间。未指定的资源使用 Builder 默认值，明确设置的 None 与未设置需要区分。每个消费边界读取其需要的当前资源；同一次 LLM 调用的 Provider、模型、请求配置需要保持相容，Tool 执行时仍需遵守 AD-006/007 的动态查找及审批关联语义。不因使用 Session 将这些资源永久固定在 Workflow 或 Invocation 的初始快照上。单次调用到底如何固定必要资源及何处重新解析，仍待设计。
+
+### 13.2 Session 与数据模型的候选接口
+
+Session 对 Workflow 提供历史读写及资源访问，不要求 Session 负责 prepare_request，不拆成多个强制实现的 HistoryStore、ResourceStore 等协议，不新设用途不明的 HistoryContext。SessionStore 与生命周期/数据库管理依旧由外部负责。
+
+候选最小 Protocol 示例（方法名、参数、数据返回方式均未确认，用户可以自行实现）：
+
+```python
+class Session(Protocol):
+    async def get_resource(self, name: str, default: Any = None) -> Any: ...
+
+    async def get_history(self) -> list[LLMItem]: ...
+
+    async def append(self, *values: LLMItem | LLMResponse) -> None: ...
+
+    async def replace_history(self, history: list[LLMItem]) -> None: ...
+```
+
+`create_invocation` 可以作为实现上的便利方法；是否写入最小 Protocol 尚待决定。上例中的 `get_resource` 为返回默认值的候选形式，并不规定覆盖值的内部存储或查找策略。
+
+现有 Models（§4）之间的关系：
+
+- `LLMItem = LLMMessage | LLMReasoning | LLMToolCall | LLMToolResult`。它是统一的交互项，而非完整模型调用结果。
+- `LLMRequest.input` 与 `LLMResponse.output` 均为 `list[LLMItem]`；`LLMResponse` 额外持有 model、finish_reason、usage、native 等响应级数据。当前 usage 属于 `LLMResponse`，不属于单个 Item；不因为 Session 设计随意改变已验收 Models。
+- 用户输入转换为相应交互项（通常是 user Message），LLM 返回 Response，其 output 可进入工作历史；Tool 执行结果转换为带对应 call_id 的 LLMToolResult，再进入工作历史。历史中的 Item 可作为下一轮 Request.input 的素材。流式过程以 `LLMStreamCompleted.response` 为最终结果，不把增量 chunk 与最终输出重复追加。
+- 讨论倾向使用同一个 `append` 写入用户输入、完整 LLMResponse、Tool Result 或一批结果，不为 LLM 专设 record_response，也不为 Tool 专设 record_tool_response。接受 Response 可以让实现同时获取 output 和 usage 等元数据；读取 LLMItem 历史时应返回工作交互项，而不是把整个 Response 当作一个 Item。响应级信息的存储、查询、压缩后保留和统计范围，以及是否需要修改 append 的参数形式，尚未确定。
+
+### 13.3 Prepare Request 与 ContextPolicy 的候选流程
+
+负责人指出：Prepare Request 应负责完整的 LLM 输入构建，包括 Prompt、Skills 列表、Tools 列表、历史、最新消息、时间、Todos 等实际需要的信息。不能先随意构造一个混合请求，然后默认把 `request.input` 等同于可持久化历史，直接压缩并替换 Session 历史；这会混淆不同信息的所有权，并可能把临时注入内容写入长期历史。
+
+候选思路：把一次完整的准备操作组织为以下过程，而不是在 Session 中实施 prepare_request：
+
+1. 解析本轮需要的资源，取得当前工作历史及最新输入；最新用户消息若已进入工作历史则不再重复加入。收集本轮实际需要的其他上下文来源，例如 Instructions、Skills/Tools 声明、当前时间、Todos、检索/记忆结果及模型选项。
+2. 明确哪些内容属于可继续用于后续轮次的 Conversation，哪些内容仅用于本轮请求。动态注入的系统信息、工具声明等不因为参与构建请求就自动进入历史；具体内容生命周期由其来源与构建策略决定。
+3. 根据 ContextPolicy 和完整候选请求的 Token 预算，判断是否需要处理可压缩部分。预算需要考虑 Instructions、工具声明、其他输入与输出预留，而不是只计算历史。候选构建可使用同一轮收集的信息反复估算，避免重复读取外部数据或引入副作用。
+4. 历史若发生实际变化，由编排在适当时机更新历史所有者（Local Context 或 Session）；无变化不要求替换。仅替换真正属于 Conversation 的内容，不用整个临时 LLMRequest.input 覆盖它。写入边界、失败行为及是否先提交后调用模型仍待讨论。
+5. 构建并返回要发送给模型的完整 `LLMRequest`，保证与实际执行的模型/Provider 配置一致。
+
+ContextPolicy 与 Session 相互独立。它可随 Workflow 提供默认配置，也可由 Session 动态覆盖；无 Session 时仍可使用相同的压缩能力。配置可表达模型上下文窗口（例如 1M tokens）、压缩/裁剪策略及预算等，何时更新由外部控制。具体配置结构未定。
+
+一个候选接口是让 ContextPolicy 获得工作历史和构建完整候选请求的能力，而不是让它直接查询 Session 或持久化结果：
+
+```python
+class ContextPolicy(Protocol):
+    async def process(
+        self,
+        *,
+        history: list[LLMItem],
+        build_request: Callable[[list[LLMItem]], LLMRequest],
+    ) -> list[LLMItem] | None: ...
+```
+
+其中 `None` 暂表示历史无需替换，返回新列表暂表示候选工作历史。回调闭合本轮已收集的其他信息、接受候选历史并构造完整请求，供策略估算/处理后的请求构建使用，不应隐式写 Session。本原型只覆盖历史压缩场景，不表示已确定 ContextPolicy 的完整能力；如果同时需要处理临时输入、工具输出、响应 usage 或多种预算，应重新审视该接口。ContextPolicy 可调用摘要模型，但不接管 History 所有权或 Workflow 生命周期。
+
+讨论中的可替换性：允许使用者替换请求构建逻辑（例如 Builder 接收可选 request_builder）、上下文策略、历史实现和资源来源，亦可直接组合底层 Operator 构建自行定义的 Workflow。是否抽象独立 RequestBuilder Protocol、其签名及如何插入额外上下文来源仍未定，不要求为了抽象而新建容器或层级。
+
+### 13.4 Agent Workflow 候选数据流
+
+目标是使流程以当次执行的数据为中心：LLM Response 决定是否存在 Tool Call，Tool 执行/审批/聚合产生下一轮结果；不通过回查 Session 历史判断 Agent 是否结束，也不让每一个 Operator 都依赖 Session 才能执行。
+
+以下仅为候选节点关系（不是确认的静态图或强制节点划分）：
+
+```text
+Start / accept input
+    -> Append user input (once)
+    -> Prepare Request
+    -> LLM Call (stream / non-stream)
+    -> Append response
+    -> Route from current LLMResponse
+         | no more tool calls -> Finish
+         | tool calls         -> Tool policy routing
+                                  | allow -> Execute
+                                  | ask   -> Suspend / approve -> Execute or reject
+                                  | deny  -> Error / rejected tool result
+                                -> Aggregate tool results
+                                -> Append tool results
+                                -> Prepare Request (next model round)
+```
+
+- LLM Call 使用 Prepare Request 输出的完整请求；流式输出供 User Events 和最终 Response 使用，工具路由根据本轮权威 Response 的 tool_calls 等实际结果进行。
+- Tool 沿用 ToolSet、Policy 与 Core Map、Suspension 等能力；工具执行、拒绝、错误或审批结果正确关联对应 call_id。并行工具执行后的结果可以聚合后批量追加，不要求每个 Tool Operator 都读写 Session。
+- 上例把 Append 作为可复用的写入步骤分别用于用户输入、Response 和 Tool Result；不是要求不同类型各有一个 Session API。讨论独立写入节点是为了使写历史失败时有机会独立重试而不重做模型调用或工具副作用，不能据此承诺天然 exactly-once；也可以选择在其他边界批量提交。
+- 批量追加需权衡挂起期间的可见性与持久性：若部分并行工具已完成、其他工具仍等待审批，统一聚合后提交会延迟已完成结果的持久化。未来可比较逐项写入、按分支/轮次写入或缓冲方式。
+- Workflow 的执行进度、轮次、当前 Response/Tool Call/聚合结果、结束条件等，应由当前节点数据流及必要的 Invocation Context 承载，不由 Session 聊天记录反推。Invocation 级统计、Todos 等是否进入 Session 取决于其需要的生命周期，不能一概存入聊天历史。
+- 绑定 Session 时使用对应外部历史，Local 时使用 Invocation Context，本节讨论的两者共用同一编排思路；不为 Local 另写一套 Agent Loop。UI 所见 User Events 与模型工作历史仍按 AD-020 分离。
+
+### 13.5 Session I/O 压力与历史同步（方案比较，未决定）
+
+负责人提出：如果 Session 由数据库直接实现且没有内存缓存，所有节点每次立刻读写 Session、甚至查询历史决定流程，会导致不必要的 I/O 和存储压力。即使每轮只全量查询一次历史，历史不断增长且未压缩时，累计读取数据量仍可能随轮次近似二次增长。
+
+| 候选方案 | 运行时历史读取/写入 | 优点与问题 |
+| --- | --- | --- |
+| A. 直接使用 Session | Prepare 阶段每轮读取所需历史；用户输入、模型响应、工具结果等在选定边界写入，避免路由回查 | 符合当前外部历史所有权；若 Session 不缓存，全量读取和细粒度写入较昂贵 |
+| B. Invocation 内工作历史 | 开始时加载一份历史，执行过程消费/更新本地工作副本，在合适边界增量或批量同步外部 Session | 减少重复读取；必须解决副本一致性、外部更新、写入失败、Checkpoint 体积、恢复/并发与历史所有权。可能改变 AD-019/021 当前语义，需负责人另行批准 |
+| C. Session 实现内部缓存 | Session 对外保持相同契约，实现内部缓存工作历史、增量更新存储或选择受控刷新 | Workflow 无须感知缓存/数据库；可先作为实现层优化方向，但缓存失效、跨进程一致性、持久化保障、生命周期由实际实现处理 |
+
+讨论中的初步倾向是让 Session 的存储实现自行决定是否缓存，同时让 Workflow 减少无意义 I/O、避免为分支判断再查历史。并未确定必须选 C，也不要求所有 Session 实现都带缓存。不应为了减少 I/O 就隐式禁止不缓存的 Session 实现或永久保留第二份完整历史。若业务需求更适合 B，需要显式重新讨论现有历史所有权。
+
+写入粒度的示意：以 20 个各有 5 个工具结果的模型轮次、1 条初始用户消息为例（忽略其他消息、压缩、最终无工具模型轮次及异常；假设一次 append 对应一次写操作），逐项追加为 121 次，Response 与整批工具结果分别追加为 41 次，每轮整批提交为 21 次，整个 Invocation 结束后一次提交为 1 次。这只是调用/写入次数的理论比较，不是数据库 benchmark；实际事务、缓存、事件可见性、挂起与恢复要求会影响选择。结束后才提交还可能在运行中断时丢失未提交历史。
+
+### 13.6 下一轮需要继续确认的问题
+
+1. Session Protocol 的最小职责与实际接口，append 如何接收/归档 LLMResponse、Tool Result 和批次；如何访问响应级 usage 及必要元数据，不破坏已确认 Models。
+2. 完整 Request 的构建顺序、扩展点与信息生命周期，ContextPolicy 是否采用上述候选形式，何时压缩、如何预算、压缩工具调用/结果关联及 Provider native 回放。
+3. 历史读写的所有权、读取粒度、持久化时机、缓存是否需要在 Agent 或 Session 实现中处理；实时可见性与 I/O 的取舍，包括无缓存数据库实现。
+4. 实际核对 Core 能力后确定节点划分、InputMapping/OutputBinding 与 async Operator 的责任；避免在同步绑定函数里做异步存储操作。
+5. LLM prepare 与 call 之间、审批与 Tool execute 之间发生资源更改时的调用一致性；资源是否批量读取及一致性范围。
+6. 外部写入的幂等、重复执行、失败与挂起期间的持久化，以及 Retry/Recovery/Fork 和 Runtime Bindings 重新绑定如何协作。不得假设 Core Checkpoint 与外部存储提交原子，也不得仅靠独立 Append 节点宣称 exactly-once。
+7. 结合实际场景确认 Local 与 Session 模式的统一数据流及可替换组件边界，再确定 Phase 7/8 的正式需求、实现顺序与测试范围。
+
+**本节结束仍处于设计讨论状态。** 在负责人确认具体方案前，不将以上原型当作公共 API，不据此启动 Coding Agent 实现，不新增正式 Decision 或推进 Roadmap 验收状态。
