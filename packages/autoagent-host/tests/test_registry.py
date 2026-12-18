@@ -1,11 +1,10 @@
-"""Registration, compilation reuse, multi-version identity, failure isolation, and Core parity tests."""
+"""Registry registration, compilation reuse, versioning, failure isolation, and Core execution tests."""
 
 from __future__ import annotations
 
 import pytest
 
 from autoagent.core import (
-    ContractError,
     Edge,
     Invocation,
     Node,
@@ -20,7 +19,6 @@ from autoagent.core import (
 from autoagent.core.compiler.ir import HandlerIR, NodeIR
 from autoagent.host import (
     HostError,
-    RegisteredWorkflow,
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
     WorkflowRegistry,
@@ -53,21 +51,15 @@ def _linear_workflow(
     )
 
 
-async def test_register_workflow_compiles_once_and_shares_executable_ir() -> None:
+async def test_register_workflow_compiles_once_and_runs_with_core_invocation() -> None:
     registry = WorkflowRegistry()
     workflow = _linear_workflow("math", version="1")
 
-    registered = registry.register(workflow)
-    assert isinstance(registered, RegisteredWorkflow)
-    assert (registered.workflow_id, registered.version) == ("math", "1")
-    assert isinstance(registered.ir, WorkflowIR)
-    assert registry.get_ir("math", "1") is registered.ir
-    assert registry.find_ir("math", "1") is registered.ir
-    assert registry.is_registered("math", "1") is True
-    assert ("math", "1") in registry
+    ir = registry.register(workflow)
+    assert isinstance(ir, WorkflowIR)
+    assert registry.get_ir("math", "1") is ir
     assert len(registry) == 1
 
-    # Shared executable IR drives multiple independent Core Invocations identically.
     first = await Invocation(registry.get_ir("math", "1"), input=5).run()
     second = await Invocation(registry.get_ir("math", "1"), input=10).run()
     direct = await Invocation(workflow, input=5).run()
@@ -76,7 +68,7 @@ async def test_register_workflow_compiles_once_and_shares_executable_ir() -> Non
     assert second.outputs == {"finish": 21}
 
 
-def test_register_ir_reuses_instance_without_recompiling(
+def test_register_ir_reuses_exact_instance_without_recompiling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     compiled = WorkflowCompiler().compile(_linear_workflow("precompiled", version="2"))
@@ -89,11 +81,11 @@ def test_register_ir_reuses_instance_without_recompiling(
 
     monkeypatch.setattr(WorkflowCompiler, "compile", _forbid_compile)
 
-    registered = registry.register(compiled)
-    assert registered.ir is compiled
+    returned = registry.register(compiled)
+    assert returned is compiled
     assert registry.get_ir("precompiled", "2") is compiled
-    assert registered.metadata.workflow_id == "precompiled"
-    assert registered.metadata.version == "2"
+    meta = registry.get_metadata("precompiled", "2")
+    assert (meta["workflow_id"], meta["version"]) == ("precompiled", "2")
 
 
 async def test_multiple_versions_coexist_without_latest_inference() -> None:
@@ -106,23 +98,13 @@ async def test_multiple_versions_coexist_without_latest_inference() -> None:
     registry.register(other_v1)
 
     assert len(registry) == 3
-    assert registry.list_versions("pipeline") == ("1", "2.0-beta+exp")
-    assert registry.list_versions("other") == ("1",)
-    assert registry.list_versions("missing") == ()
-
-    summaries = registry.list_registered()
-    assert [(item.workflow_id, item.version) for item in summaries] == [
+    listed = registry.list_registered()
+    assert [(item["workflow_id"], item["version"]) for item in listed] == [
         ("pipeline", "1"),
         ("pipeline", "2.0-beta+exp"),
         ("other", "1"),
     ]
-    assert all(item.runnable is True for item in summaries)
-
-    pipeline_summaries = registry.list_registered(workflow_id="pipeline")
-    assert [(item.workflow_id, item.version) for item in pipeline_summaries] == [
-        ("pipeline", "1"),
-        ("pipeline", "2.0-beta+exp"),
-    ]
+    assert all(item["runnable"] is True for item in listed)
 
     res_v1 = await Invocation(registry.get_ir("pipeline", "1"), input=4).run()
     res_v2 = await Invocation(
@@ -131,44 +113,43 @@ async def test_multiple_versions_coexist_without_latest_inference() -> None:
     assert res_v1.outputs == {"finish": 9}
     assert res_v2.outputs == {"finish": 6}
 
-    # Unregistered version raises WorkflowNotFoundError even when other versions exist.
     with pytest.raises(WorkflowNotFoundError) as exc_info:
         registry.get_ir("pipeline", "latest")
-    assert exc_info.value.workflow_id == "pipeline"
-    assert exc_info.value.version == "latest"
+    assert (exc_info.value.workflow_id, exc_info.value.version) == (
+        "pipeline",
+        "latest",
+    )
     assert isinstance(exc_info.value, HostError)
     assert isinstance(exc_info.value, LookupError)
-    assert registry.find_ir("pipeline", "latest") is None
-    assert registry.is_registered("pipeline", "latest") is False
-    assert ("pipeline", "latest") not in registry
 
 
 def test_duplicate_registration_raises_and_preserves_original_entry() -> None:
     wf_original = _linear_workflow("dup", version="1", operator=DOUBLE)
-    wf_replacement = _linear_workflow("dup", version="1", operator=INC)
-    ir_replacement = WorkflowCompiler().compile(wf_replacement)
+    wf_other = _linear_workflow("dup", version="1", operator=INC)
+    ir_other = WorkflowCompiler().compile(wf_other)
 
     registry = WorkflowRegistry()
-    original_entry = registry.register(wf_original)
+    original_ir = registry.register(wf_original)
 
     with pytest.raises(WorkflowAlreadyRegisteredError) as wf_exc:
-        registry.register(wf_replacement)
+        registry.register(wf_other)
     assert (wf_exc.value.workflow_id, wf_exc.value.version) == ("dup", "1")
     assert isinstance(wf_exc.value, HostError)
 
     with pytest.raises(WorkflowAlreadyRegisteredError):
-        registry.register(ir_replacement)
+        registry.register(ir_other)
 
     with pytest.raises(WorkflowAlreadyRegisteredError):
-        registry.register(original_entry.ir)
+        registry.register(original_ir)
 
-    # Original IR and metadata remain completely intact.
     assert len(registry) == 1
-    assert registry.get_ir("dup", "1") is original_entry.ir
-    assert registry.get_node_definition("dup", "1", "start").operator_id == "double"
+    assert registry.get_ir("dup", "1") is original_ir
+    assert (
+        registry.get_definition("dup", "1", "node", "start")["operator_id"] == "double"
+    )
 
 
-def test_registry_exposes_no_unregister_replace_or_revision_apis() -> None:
+def test_registry_has_no_unregister_replace_or_latest_apis() -> None:
     registry = WorkflowRegistry()
     for forbidden in (
         "unregister",
@@ -181,63 +162,33 @@ def test_registry_exposes_no_unregister_replace_or_revision_apis() -> None:
         assert not hasattr(registry, forbidden)
 
 
-def test_compile_and_extraction_failures_leave_no_partial_registration() -> None:
+def test_compile_and_extraction_failures_leave_no_partial_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import autoagent.host.registry as registry_mod
+
     registry = WorkflowRegistry([_linear_workflow("healthy", version="1")])
 
-    # 1. Invalid argument type.
     with pytest.raises(TypeError):
         registry.register("not-a-workflow")  # type: ignore[arg-type]
 
-    # 2. Core compile errors preserve WorkflowCompileError & code.
     unreachable = Workflow(
         id="unreachable",
         nodes=(Node("entry", DOUBLE), Node("island", INC)),
         edges=(Edge("island_loop", "island", "island"),),
         version="1",
     )
-    with pytest.raises(WorkflowCompileError) as unreachable_exc:
+    with pytest.raises(WorkflowCompileError) as exc_info:
         registry.register(unreachable)
-    assert unreachable_exc.value.code == "WORKFLOW_UNREACHABLE_NODE"
-    assert not registry.is_registered("unreachable", "1")
-
-    cyclic = Workflow(
-        id="cyclic",
-        nodes=(Node("a", DOUBLE),),
-        edges=(Edge("self", "a", "a"),),
-        version="1",
-    )
-    with pytest.raises(WorkflowCompileError) as compile_exc:
-        registry.register(cyclic)
-    assert compile_exc.value.code == "WORKFLOW_WITHOUT_ENTRY"
-    assert not registry.is_registered("cyclic", "1")
-
-    # 3. Manually forged WorkflowIR failing metadata extraction leaves nothing behind.
-    node_def = Node("n", DOUBLE)
-    mismatched_node_ir = NodeIR(
-        definition=node_def,
-        contract=OperatorContract(input=None, output=int),  # zero-arg contract
-        unit_output_type=int,
-        output_type=int,
-        entry=HandlerIR(_double, is_async=False, stream_kind=None, inputs=(int,)),
-        continuations={},
-    )
-    forged_ir = WorkflowIR(
-        workflow_id="forged",
-        nodes=(mismatched_node_ir,),
-        edges=(),
-        entry_node_ids=("n",),
-        exit_node_ids=("n",),
-        version="1",
-    )
-    with pytest.raises(ContractError):
-        registry.register(forged_ir)
-    assert not registry.is_registered("forged", "1")
+    assert exc_info.value.code == "WORKFLOW_UNREACHABLE_NODE"
+    with pytest.raises(WorkflowNotFoundError):
+        registry.get_ir("unreachable", "1")
 
     empty_version_ir = WorkflowIR(
         workflow_id="empty-ver",
         nodes=(
             NodeIR(
-                definition=node_def,
+                definition=Node("n", DOUBLE),
                 contract=OperatorContract(input=int, output=int),
                 unit_output_type=int,
                 output_type=int,
@@ -254,34 +205,25 @@ def test_compile_and_extraction_failures_leave_no_partial_registration() -> None
     )
     with pytest.raises(ValueError, match="version"):
         registry.register(empty_version_ir)
-    assert not registry.is_registered("empty-ver", "   ")
 
-    # Registry still contains only the initial healthy workflow, and fixed "cyclic" can now register.
-    assert len(registry) == 1
-    assert registry.is_registered("healthy", "1")
-    fixed_cyclic = _linear_workflow("cyclic", version="1")
-    registry.register(fixed_cyclic)
-    assert registry.is_registered("cyclic", "1")
+    # Simulated failure after compile during metadata extraction leaves no partial entry.
+    real_extract = registry_mod.extract_workflow_metadata
 
-
-def test_metadata_extraction_error_after_compile_leaves_no_entry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import autoagent.host.registry as registry_mod
-
-    registry = WorkflowRegistry()
-    wf = _linear_workflow("atomic-check", version="1")
-
-    def _boom(_ir: WorkflowIR) -> None:
-        raise RuntimeError("simulated metadata failure")
+    def _boom(_ir: WorkflowIR) -> dict[str, object]:
+        raise RuntimeError("extraction boom")
 
     monkeypatch.setattr(registry_mod, "extract_workflow_metadata", _boom)
-    with pytest.raises(RuntimeError, match="simulated metadata failure"):
-        registry.register(wf)
+    with pytest.raises(RuntimeError, match="extraction boom"):
+        registry.register(_linear_workflow("atomic", version="1"))
+    monkeypatch.setattr(registry_mod, "extract_workflow_metadata", real_extract)
 
-    assert len(registry) == 0
-    assert not registry.is_registered("atomic-check", "1")
-    assert registry.find_ir("atomic-check", "1") is None
+    with pytest.raises(WorkflowNotFoundError):
+        registry.get_ir("atomic", "1")
+
+    assert len(registry) == 1
+    # Fixing and registering previously failed identity works cleanly.
+    registry.register(_linear_workflow("unreachable", version="1"))
+    assert len(registry) == 2
 
 
 def test_subworkflow_is_not_automatically_registered() -> None:
@@ -292,23 +234,9 @@ def test_subworkflow_is_not_automatically_registered() -> None:
         edges=(Edge("e", "pre", "embedded"),),
         version="1",
     )
-    registry = WorkflowRegistry()
-    registry.register(parent)
+    registry = WorkflowRegistry([parent])
 
-    assert registry.is_registered("parent-wf", "1") is True
-    assert registry.is_registered("child-wf", "3") is False
     assert len(registry) == 1
-
-
-def test_key_type_validation_and_contains_behavior() -> None:
-    registry = WorkflowRegistry([_linear_workflow("wf", version="1")])
-
-    assert ("wf", "1") in registry
-    assert ("wf",) not in registry  # type: ignore[comparison-overlap]
-    assert ("wf", 1) not in registry  # type: ignore[comparison-overlap]
-    assert "wf:1" not in registry  # type: ignore[comparison-overlap]
-
-    with pytest.raises(TypeError):
-        registry.is_registered("wf", 1)  # type: ignore[arg-type]
-    with pytest.raises(TypeError):
-        registry.get_ir(123, "1")  # type: ignore[arg-type]
+    assert registry.get_ir("parent-wf", "1").workflow_id == "parent-wf"
+    with pytest.raises(WorkflowNotFoundError):
+        registry.get_ir("child-wf", "3")

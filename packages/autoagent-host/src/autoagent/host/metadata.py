@@ -1,42 +1,44 @@
-"""JSON-compatible static descriptions and query views extracted from compiled WorkflowIR."""
+"""Static Workflow Metadata extraction and query projections."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
-
-from autoagent.core import (
-    ContractError,
-    FailurePolicy,
-    UserEventPhase,
-    WorkflowGroupIR,
-    WorkflowIR,
+import copy
+import functools
+import inspect
+import json
+import math
+import warnings
+from collections.abc import (
+    Collection,
+    Iterable,
+    Mapping,
+    MutableMapping,
+    MutableSequence,
+    MutableSet,
+    Sequence,
+)
+from collections.abc import Set as AbstractSet
+from types import UnionType
+from typing import (
+    Annotated,
+    Any,
+    ForwardRef,
+    Literal,
+    NewType,
+    TypeAliasType,
+    TypeVar,
+    Union,
+    get_args,
+    get_origin,
 )
 
-from ._schema import (
-    callable_name,
-    exact_str,
-    extract_json_schema,
-    format_type,
-    freeze_json,
-    same_annotation,
-    thaw_json,
-    wrap_array_schema,
-)
+from pydantic import TypeAdapter
+from pydantic.json_schema import PydanticJsonSchemaWarning
 
-if TYPE_CHECKING:
-    from autoagent.core.compiler.ir import LoopRegionIR, NodeIR
+from autoagent.core import UserEventPhase, WorkflowIR
 
-StreamKind = Literal["sync", "async"]
-EntryInputMode = Literal["none", "contract", "map", "unconstrained"]
+DefinitionKind = Literal["workflow", "node", "edge", "group"]
 
-_FAILURE_POLICIES: tuple[FailurePolicy, ...] = (
-    "fail_fast",
-    "continue_running_node",
-    "continue_running_branch",
-)
 _USER_EVENT_PHASES: tuple[UserEventPhase, ...] = (
     "chunk",
     "call_output",
@@ -45,874 +47,501 @@ _USER_EVENT_PHASES: tuple[UserEventPhase, ...] = (
     "responded",
     "error",
 )
-
-
-@dataclass(frozen=True, slots=True)
-class TypeDescription:
-    """Readable type annotation display and optional JSON Schema."""
-
-    display: str
-    json_schema: Mapping[str, Any] | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "display", exact_str(self.display))
-        if self.json_schema is not None:
-            object.__setattr__(self, "json_schema", freeze_json(self.json_schema))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "display": self.display,
-            "json_schema": thaw_json(self.json_schema),
-        }
-
-
-def extract_type_description(annotation: Any) -> TypeDescription:
-    """Build a detached TypeDescription from a Python annotation."""
-    return TypeDescription(
-        display=format_type(annotation),
-        json_schema=extract_json_schema(annotation),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class HookMetadata:
-    """Presence and readable name of a configured hook, mapper, or reducer."""
-
-    name: str
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", exact_str(self.name))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name}
-
-
-@dataclass(frozen=True, slots=True)
-class EntryHandlerMetadata:
-    """Static description of an operator's entry handler."""
-
-    name: str
-    is_async: bool
-    stream_kind: StreamKind | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", exact_str(self.name))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "is_async": self.is_async,
-            "stream_kind": self.stream_kind,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class ContinuationMetadata:
-    """Static description of an operator's continuation handler."""
-
-    name: str
-    inputs: tuple[str, ...]
-    is_async: bool
-    stream_kind: StreamKind | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "name", exact_str(self.name))
-        object.__setattr__(
-            self, "inputs", tuple(exact_str(item) for item in self.inputs)
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "inputs": list(self.inputs),
-            "is_async": self.is_async,
-            "stream_kind": self.stream_kind,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class OperatorContractMetadata:
-    """Static description of an OperatorContract."""
-
-    input: TypeDescription | None
-    output: TypeDescription
-    chunk: TypeDescription | None = None
-
-    @property
-    def accepts_input(self) -> bool:
-        return self.input is not None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "accepts_input": self.accepts_input,
-            "input": None if self.input is None else self.input.to_dict(),
-            "output": self.output.to_dict(),
-            "chunk": None if self.chunk is None else self.chunk.to_dict(),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class MapMetadata:
-    """Static Map concurrency and optional aggregation hook metadata."""
-
-    max_concurrency: int
-    aggregate: HookMetadata | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "max_concurrency": self.max_concurrency,
-            "aggregate": None if self.aggregate is None else self.aggregate.to_dict(),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class StreamMetadata:
-    """Static Stream reducer metadata."""
-
-    reducer: HookMetadata
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"reducer": self.reducer.to_dict()}
-
-
-@dataclass(frozen=True, slots=True)
-class RetryMetadata:
-    """Static RetryPolicy configuration metadata."""
-
-    max_attempts: int
-    backoff_seconds: float
-    retry_on: tuple[str, ...]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "retry_on", tuple(exact_str(item) for item in self.retry_on)
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "max_attempts": self.max_attempts,
-            "backoff_seconds": self.backoff_seconds,
-            "retry_on": list(self.retry_on),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class TimeoutMetadata:
-    """Static TimeoutPolicy configuration metadata."""
-
-    seconds: float
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"seconds": self.seconds}
-
-
-@dataclass(frozen=True, slots=True)
-class UserEventsMetadata:
-    """Configured UserEvent trigger phases and their mapper names."""
-
-    phases: tuple[UserEventPhase, ...]
-    mappers: Mapping[UserEventPhase, HookMetadata]
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.mappers, MappingProxyType):
-            object.__setattr__(self, "mappers", MappingProxyType(dict(self.mappers)))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "phases": list(self.phases),
-            "mappers": {phase: hook.to_dict() for phase, hook in self.mappers.items()},
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class NodeMetadata:
-    """Compiled Node definition metadata without duplicated stage schemas."""
-
-    id: str
-    operator_id: str
-    entry: EntryHandlerMetadata
-    contract: OperatorContractMetadata
-    continuations: tuple[ContinuationMetadata, ...] = ()
-    unit_output: TypeDescription | None = None
-    output: TypeDescription | None = None
-    input_mapping: HookMetadata | None = None
-    output_binding: HookMetadata | None = None
-    map: MapMetadata | None = None
-    stream: StreamMetadata | None = None
-    retry: RetryMetadata | None = None
-    timeout: TimeoutMetadata | None = None
-    user_events: UserEventsMetadata | None = None
-
-    @property
-    def accepts_input(self) -> bool:
-        return self.contract.accepts_input
-
-    @property
-    def is_streaming(self) -> bool:
-        return self.entry.stream_kind is not None or any(
-            item.stream_kind is not None for item in self.continuations
-        )
-
-    @property
-    def is_mapped(self) -> bool:
-        return self.map is not None
-
-    @property
-    def resolved_unit_output(self) -> TypeDescription:
-        return (
-            self.unit_output if self.unit_output is not None else self.contract.output
-        )
-
-    @property
-    def resolved_output(self) -> TypeDescription:
-        return self.output if self.output is not None else self.resolved_unit_output
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "operator_id": self.operator_id,
-            "entry": self.entry.to_dict(),
-            "contract": self.contract.to_dict(),
-            "continuations": [item.to_dict() for item in self.continuations],
-            "unit_output": (
-                None if self.unit_output is None else self.unit_output.to_dict()
-            ),
-            "output": None if self.output is None else self.output.to_dict(),
-            "input_mapping": (
-                None if self.input_mapping is None else self.input_mapping.to_dict()
-            ),
-            "output_binding": (
-                None if self.output_binding is None else self.output_binding.to_dict()
-            ),
-            "map": None if self.map is None else self.map.to_dict(),
-            "stream": None if self.stream is None else self.stream.to_dict(),
-            "retry": None if self.retry is None else self.retry.to_dict(),
-            "timeout": None if self.timeout is None else self.timeout.to_dict(),
-            "user_events": (
-                None if self.user_events is None else self.user_events.to_dict()
-            ),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class EdgeMetadata:
-    """Compiled Edge definition metadata."""
-
-    id: str
-    source: str
-    target: str
-    condition: HookMetadata | None = None
-    is_control_edge: bool = False
-
-    @property
-    def is_conditional(self) -> bool:
-        return self.condition is not None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "source": self.source,
-            "target": self.target,
-            "condition": None if self.condition is None else self.condition.to_dict(),
-            "is_control_edge": self.is_control_edge,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class LoopRegionMetadata:
-    """Compiled LoopRegion structural metadata."""
-
-    id: str
-    header_node_id: str
-    node_ids: tuple[str, ...]
-    entry_edge_ids: tuple[str, ...]
-    back_edge_id: str
-    exit_edge_ids: tuple[str, ...]
-    parent_loop_region_id: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "header_node_id": self.header_node_id,
-            "node_ids": list(self.node_ids),
-            "entry_edge_ids": list(self.entry_edge_ids),
-            "back_edge_id": self.back_edge_id,
-            "exit_edge_ids": list(self.exit_edge_ids),
-            "parent_loop_region_id": self.parent_loop_region_id,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowGroupMetadata:
-    """Static SubWorkflow placement group projected directly from WorkflowIR.groups."""
-
-    id: str
-    parent_group_id: str | None
-    label: str
-    workflow_id: str
-    workflow_version: str
-    node_ids: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "parent_group_id": self.parent_group_id,
-            "label": self.label,
-            "workflow_id": self.workflow_id,
-            "workflow_version": self.workflow_version,
-            "node_ids": list(self.node_ids),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class EntryInputSchema:
-    """Invocation input contract description for a specific structural entry node."""
-
-    entry_node_id: str
-    accepts_input: bool
-    mode: EntryInputMode
-    type_description: str | None = None
-    json_schema: Mapping[str, Any] | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "entry_node_id", exact_str(self.entry_node_id))
-        if self.type_description is not None:
-            object.__setattr__(
-                self, "type_description", exact_str(self.type_description)
-            )
-        if self.json_schema is not None:
-            object.__setattr__(self, "json_schema", freeze_json(self.json_schema))
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "entry_node_id": self.entry_node_id,
-            "accepts_input": self.accepts_input,
-            "mode": self.mode,
-            "type_description": self.type_description,
-            "json_schema": thaw_json(self.json_schema),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowSummary:
-    """Lightweight summary view derived from WorkflowMetadata."""
-
-    workflow_id: str
-    version: str
-    failure_policy: FailurePolicy
-    entry_node_ids: tuple[str, ...]
-    exit_node_ids: tuple[str, ...]
-    node_count: int
-    edge_count: int
-    loop_count: int
-    group_count: int
-    runnable: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "workflow_id": self.workflow_id,
-            "version": self.version,
-            "failure_policy": self.failure_policy,
-            "entry_node_ids": list(self.entry_node_ids),
-            "exit_node_ids": list(self.exit_node_ids),
-            "node_count": self.node_count,
-            "edge_count": self.edge_count,
-            "loop_count": self.loop_count,
-            "group_count": self.group_count,
-            "runnable": self.runnable,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class GraphNode:
-    """Lightweight node projection for Graph rendering without heavy schemas."""
-
-    id: str
-    operator_id: str
-    is_async: bool
-    is_streaming: bool
-    is_mapped: bool
-    has_continuations: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "operator_id": self.operator_id,
-            "is_async": self.is_async,
-            "is_streaming": self.is_streaming,
-            "is_mapped": self.is_mapped,
-            "has_continuations": self.has_continuations,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class GraphEdge:
-    """Lightweight edge projection for Graph rendering."""
-
-    id: str
-    source: str
-    target: str
-    is_conditional: bool
-    is_control_edge: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "source": self.source,
-            "target": self.target,
-            "is_conditional": self.is_conditional,
-            "is_control_edge": self.is_control_edge,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowGraph:
-    """Lightweight Graph topology view derived from WorkflowMetadata."""
-
-    workflow_id: str
-    version: str
-    failure_policy: FailurePolicy
-    entry_node_ids: tuple[str, ...]
-    exit_node_ids: tuple[str, ...]
-    nodes: tuple[GraphNode, ...]
-    edges: tuple[GraphEdge, ...]
-    loop_regions: tuple[LoopRegionMetadata, ...]
-    groups: tuple[WorkflowGroupMetadata, ...]
-    runnable: bool
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "workflow_id": self.workflow_id,
-            "version": self.version,
-            "failure_policy": self.failure_policy,
-            "entry_node_ids": list(self.entry_node_ids),
-            "exit_node_ids": list(self.exit_node_ids),
-            "nodes": [node.to_dict() for node in self.nodes],
-            "edges": [edge.to_dict() for edge in self.edges],
-            "loop_regions": [region.to_dict() for region in self.loop_regions],
-            "groups": [group.to_dict() for group in self.groups],
-            "runnable": self.runnable,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowMetadata:
-    """Single logical static definition metadata of a compiled Workflow."""
-
-    workflow_id: str
-    version: str
-    failure_policy: FailurePolicy
-    entry_node_ids: tuple[str, ...]
-    exit_node_ids: tuple[str, ...]
-    nodes: tuple[NodeMetadata, ...]
-    edges: tuple[EdgeMetadata, ...]
-    loop_regions: tuple[LoopRegionMetadata, ...] = ()
-    groups: tuple[WorkflowGroupMetadata, ...] = ()
-
-    @classmethod
-    def from_ir(cls, ir: WorkflowIR) -> WorkflowMetadata:
-        """Extract detached, JSON-compatible WorkflowMetadata from a WorkflowIR."""
-        return extract_workflow_metadata(ir)
-
-    def to_summary(self, *, runnable: bool = False) -> WorkflowSummary:
-        """Project a lightweight WorkflowSummary view."""
-        return WorkflowSummary(
-            workflow_id=self.workflow_id,
-            version=self.version,
-            failure_policy=self.failure_policy,
-            entry_node_ids=self.entry_node_ids,
-            exit_node_ids=self.exit_node_ids,
-            node_count=len(self.nodes),
-            edge_count=len(self.edges),
-            loop_count=len(self.loop_regions),
-            group_count=len(self.groups),
-            runnable=runnable,
-        )
-
-    def to_graph(self, *, runnable: bool = False) -> WorkflowGraph:
-        """Project a lightweight WorkflowGraph view without detailed schemas or hooks."""
-        return WorkflowGraph(
-            workflow_id=self.workflow_id,
-            version=self.version,
-            failure_policy=self.failure_policy,
-            entry_node_ids=self.entry_node_ids,
-            exit_node_ids=self.exit_node_ids,
-            nodes=tuple(
-                GraphNode(
-                    id=node.id,
-                    operator_id=node.operator_id,
-                    is_async=node.entry.is_async,
-                    is_streaming=node.is_streaming,
-                    is_mapped=node.is_mapped,
-                    has_continuations=bool(node.continuations),
-                )
-                for node in self.nodes
-            ),
-            edges=tuple(
-                GraphEdge(
-                    id=edge.id,
-                    source=edge.source,
-                    target=edge.target,
-                    is_conditional=edge.is_conditional,
-                    is_control_edge=edge.is_control_edge,
-                )
-                for edge in self.edges
-            ),
-            loop_regions=self.loop_regions,
-            groups=self.groups,
-            runnable=runnable,
-        )
-
-    def get_node(self, node_id: str) -> NodeMetadata:
-        """Return detailed NodeMetadata by compiled node ID."""
-        for node in self.nodes:
-            if node.id == node_id:
-                return node
-        raise KeyError(
-            f"Unknown node ID {node_id!r} in workflow {self.workflow_id!r} version {self.version!r}."
-        )
-
-    def get_edge(self, edge_id: str) -> EdgeMetadata:
-        """Return detailed EdgeMetadata by compiled edge ID."""
-        for edge in self.edges:
-            if edge.id == edge_id:
-                return edge
-        raise KeyError(
-            f"Unknown edge ID {edge_id!r} in workflow {self.workflow_id!r} version {self.version!r}."
-        )
-
-    def get_group(self, group_id: str) -> WorkflowGroupMetadata:
-        """Return WorkflowGroupMetadata by opaque placement group ID."""
-        for group in self.groups:
-            if group.id == group_id:
-                return group
-        raise KeyError(
-            f"Unknown group ID {group_id!r} in workflow {self.workflow_id!r} version {self.version!r}."
-        )
-
-    def get_loop(self, loop_id: str) -> LoopRegionMetadata:
-        """Return LoopRegionMetadata by loop region ID."""
-        for region in self.loop_regions:
-            if region.id == loop_id:
-                return region
-        raise KeyError(
-            f"Unknown loop region ID {loop_id!r} in workflow {self.workflow_id!r} version {self.version!r}."
-        )
-
-    def get_entry_input_schema(
-        self, entry_node_id: str | None = None
-    ) -> EntryInputSchema:
-        """Derive EntryInputSchema for a selected or unique structural entry node."""
-        if entry_node_id is None:
-            if len(self.entry_node_ids) != 1:
-                raise ValueError(
-                    "A workflow with multiple entries requires an explicit entry_node_id."
-                )
-            selected_id = self.entry_node_ids[0]
-        else:
-            if entry_node_id not in self.entry_node_ids:
-                raise ValueError(f"{entry_node_id!r} is not a structural entry.")
-            selected_id = entry_node_id
-        return _entry_schema_from_node(self.get_node(selected_id))
-
-    def get_entry_input_schemas(self) -> tuple[EntryInputSchema, ...]:
-        """Derive EntryInputSchema for all structural entry nodes in declaration order."""
-        node_by_id = {node.id: node for node in self.nodes}
-        return tuple(
-            _entry_schema_from_node(node_by_id[entry_id])
-            for entry_id in self.entry_node_ids
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "workflow_id": self.workflow_id,
-            "version": self.version,
-            "failure_policy": self.failure_policy,
-            "entry_node_ids": list(self.entry_node_ids),
-            "exit_node_ids": list(self.exit_node_ids),
-            "nodes": [node.to_dict() for node in self.nodes],
-            "edges": [edge.to_dict() for edge in self.edges],
-            "loop_regions": [region.to_dict() for region in self.loop_regions],
-            "groups": [group.to_dict() for group in self.groups],
-        }
-
-
-def extract_workflow_metadata(ir: WorkflowIR) -> WorkflowMetadata:
-    """Extract complete, detached WorkflowMetadata from a public Core WorkflowIR."""
-    if not isinstance(ir, WorkflowIR):
-        raise TypeError("Expected WorkflowIR.")
-    if not isinstance(ir.workflow_id, str) or not ir.workflow_id.strip():
-        raise ValueError("Workflow ID must be a non-empty string.")
-    if type(ir.version) is not str or not ir.version.strip():
-        raise ValueError("Workflow version must be a non-empty string.")
-    if ir.failure_policy not in _FAILURE_POLICIES:
-        raise ValueError(f"Unknown Workflow failure policy {ir.failure_policy!r}.")
-
-    nodes = tuple(_extract_node_metadata(node) for node in ir.nodes)
-    ordered_node_ids = tuple(node.id for node in nodes)
-    known_nodes = set(ordered_node_ids)
-
-    entry_node_ids = tuple(exact_str(node_id) for node_id in ir.entry_node_ids)
-    exit_node_ids = tuple(exact_str(node_id) for node_id in ir.exit_node_ids)
-    if not entry_node_ids or any(
-        node_id not in known_nodes for node_id in entry_node_ids
-    ):
-        raise ValueError("WorkflowIR entry_node_ids must reference compiled nodes.")
-    if not exit_node_ids or any(
-        node_id not in known_nodes for node_id in exit_node_ids
-    ):
-        raise ValueError("WorkflowIR exit_node_ids must reference compiled nodes.")
-
+_ARRAY_ORIGINS = (
+    list,
+    tuple,
+    set,
+    frozenset,
+    Sequence,
+    MutableSequence,
+    AbstractSet,
+    MutableSet,
+    Collection,
+    Iterable,
+)
+_OBJECT_ORIGINS = (dict, Mapping, MutableMapping)
+_DEFINITION_SECTIONS = {
+    "node": "nodes",
+    "edge": "edges",
+    "group": "groups",
+}
+
+
+def extract_workflow_metadata(ir: WorkflowIR) -> dict[str, Any]:
+    """Project a detached, JSON-compatible static Metadata dict from a compiled WorkflowIR."""
+    entry_ids = [_exact_str(node_id) for node_id in ir.entry_node_ids]
+    entry_set = set(entry_ids)
     control_edges = ir.control_edges
-    edges = tuple(
-        EdgeMetadata(
-            id=exact_str(edge.id),
-            source=exact_str(edge.source),
-            target=exact_str(edge.target),
-            condition=(
+
+    nodes = [_extract_node(node, node.id in entry_set) for node in ir.nodes]
+    node_order = [node["id"] for node in nodes]
+
+    edges: list[dict[str, Any]] = []
+    for edge in ir.edges:
+        item: dict[str, Any] = {
+            "id": _exact_str(edge.id),
+            "source": _exact_str(edge.source),
+            "target": _exact_str(edge.target),
+            "is_control_edge": edge.id in control_edges,
+        }
+        if edge.condition is not None:
+            item["condition"] = _callable_name(edge.condition)
+        edges.append(item)
+
+    loop_regions: list[dict[str, Any]] = []
+    for region in ir.loop_regions:
+        ordered_nodes = [nid for nid in node_order if nid in region.node_ids]
+        if len(ordered_nodes) != len(region.node_ids):
+            seen = set(ordered_nodes)
+            ordered_nodes.extend(
+                sorted(_exact_str(nid) for nid in region.node_ids if nid not in seen)
+            )
+        loop_regions.append(
+            {
+                "id": _exact_str(region.id),
+                "header_node_id": _exact_str(region.header_node_id),
+                "node_ids": ordered_nodes,
+                "entry_edge_ids": [_exact_str(eid) for eid in region.entry_edge_ids],
+                "back_edge_id": _exact_str(region.back_edge_id),
+                "exit_edge_ids": [_exact_str(eid) for eid in region.exit_edge_ids],
+                "parent_loop_region_id": (
+                    None
+                    if region.parent_loop_region_id is None
+                    else _exact_str(region.parent_loop_region_id)
+                ),
+            }
+        )
+
+    groups = [
+        {
+            "id": _exact_str(group.id),
+            "parent_group_id": (
                 None
-                if edge.condition is None
-                else HookMetadata(name=callable_name(edge.condition))
+                if group.parent_group_id is None
+                else _exact_str(group.parent_group_id)
             ),
-            is_control_edge=edge.id in control_edges,
-        )
-        for edge in ir.edges
-    )
+            "label": _exact_str(group.label),
+            "workflow_id": _descriptive_scalar(group.workflow_id),
+            "workflow_version": _descriptive_scalar(group.workflow_version),
+            "node_ids": [_exact_str(nid) for nid in group.node_ids],
+        }
+        for group in ir.groups
+    ]
 
-    loop_regions = tuple(
-        _extract_loop_metadata(region, ordered_node_ids) for region in ir.loop_regions
-    )
-    groups = tuple(_extract_group_metadata(group) for group in ir.groups)
-
-    return WorkflowMetadata(
-        workflow_id=exact_str(ir.workflow_id),
-        version=exact_str(ir.version),
-        failure_policy=cast(FailurePolicy, exact_str(ir.failure_policy)),
-        entry_node_ids=entry_node_ids,
-        exit_node_ids=exit_node_ids,
-        nodes=nodes,
-        edges=edges,
-        loop_regions=loop_regions,
-        groups=groups,
-    )
+    return {
+        "workflow_id": _exact_str(ir.workflow_id),
+        "version": _exact_str(ir.version),
+        "failure_policy": _exact_str(ir.failure_policy),
+        "entry_node_ids": entry_ids,
+        "exit_node_ids": [_exact_str(node_id) for node_id in ir.exit_node_ids],
+        "nodes": nodes,
+        "edges": edges,
+        "loop_regions": loop_regions,
+        "groups": groups,
+    }
 
 
-def _extract_node_metadata(node: NodeIR) -> NodeMetadata:
-    if bool(node.entry.inputs) != node.contract.accepts_input:
-        raise ContractError("Node contract does not match entry handler arity.")
+def workflow_summary(
+    metadata: dict[str, Any], *, runnable: bool = False
+) -> dict[str, Any]:
+    """Project a lightweight Workflow summary from static Metadata."""
+    return {
+        "workflow_id": metadata["workflow_id"],
+        "version": metadata["version"],
+        "failure_policy": metadata["failure_policy"],
+        "entry_node_ids": list(metadata["entry_node_ids"]),
+        "exit_node_ids": list(metadata["exit_node_ids"]),
+        "node_count": len(metadata["nodes"]),
+        "edge_count": len(metadata["edges"]),
+        "loop_count": len(metadata["loop_regions"]),
+        "group_count": len(metadata["groups"]),
+        "runnable": runnable,
+    }
 
-    contract = OperatorContractMetadata(
-        input=(
-            None
-            if not node.contract.accepts_input
-            else extract_type_description(node.contract.input)
-        ),
-        output=extract_type_description(node.contract.output),
-        chunk=(
-            None
-            if node.contract.chunk is None
-            else extract_type_description(node.contract.chunk)
-        ),
+
+def workflow_graph(
+    metadata: dict[str, Any], *, runnable: bool = False
+) -> dict[str, Any]:
+    """Project a lightweight Graph view from static Metadata without heavy schemas."""
+    return {
+        "workflow_id": metadata["workflow_id"],
+        "version": metadata["version"],
+        "failure_policy": metadata["failure_policy"],
+        "entry_node_ids": list(metadata["entry_node_ids"]),
+        "exit_node_ids": list(metadata["exit_node_ids"]),
+        "nodes": [
+            {
+                "id": node["id"],
+                "operator_id": node["operator_id"],
+                "mapped": "map" in node,
+            }
+            for node in metadata["nodes"]
+        ],
+        "edges": [
+            {
+                "id": edge["id"],
+                "source": edge["source"],
+                "target": edge["target"],
+                "conditional": "condition" in edge,
+                "is_control_edge": edge["is_control_edge"],
+            }
+            for edge in metadata["edges"]
+        ],
+        "loop_regions": copy.deepcopy(metadata["loop_regions"]),
+        "groups": copy.deepcopy(metadata["groups"]),
+        "runnable": runnable,
+    }
+
+
+def get_definition(
+    metadata: dict[str, Any],
+    kind: DefinitionKind,
+    item_id: str | None = None,
+) -> dict[str, Any]:
+    """Read a workflow, node, edge, or group definition from static Metadata."""
+    if kind == "workflow":
+        if item_id is not None:
+            raise ValueError("item_id must be omitted when kind is 'workflow'.")
+        return copy.deepcopy(metadata)
+    section = _DEFINITION_SECTIONS.get(kind)
+    if section is None:
+        raise ValueError(f"Unknown definition kind {kind!r}.")
+    if not isinstance(item_id, str):
+        raise TypeError(f"{kind!r} definition requires a string item_id.")
+    for item in metadata[section]:
+        if item["id"] == item_id:
+            return copy.deepcopy(item)
+    raise KeyError(
+        f"Unknown {kind} ID {item_id!r} in workflow "
+        f"{metadata['workflow_id']!r} version {metadata['version']!r}."
     )
 
-    unit_output = (
-        None
-        if same_annotation(node.unit_output_type, node.contract.output)
-        else extract_type_description(node.unit_output_type)
-    )
-    output = (
-        None
-        if same_annotation(node.output_type, node.unit_output_type)
-        else extract_type_description(node.output_type)
-    )
 
-    entry = EntryHandlerMetadata(
-        name=callable_name(node.entry.handler),
-        is_async=bool(node.entry.is_async),
-        stream_kind=_normalize_stream_kind(node.entry.stream_kind),
-    )
-    continuations = tuple(
-        ContinuationMetadata(
-            name=exact_str(name),
-            inputs=tuple(format_type(param) for param in handler_ir.inputs),
-            is_async=bool(handler_ir.is_async),
-            stream_kind=_normalize_stream_kind(handler_ir.stream_kind),
-        )
-        for name, handler_ir in node.continuations.items()
-    )
+def get_entry_input(
+    metadata: dict[str, Any], entry_node_id: str | None = None
+) -> dict[str, Any]:
+    """Read Entry Input Schema for a selected or unique structural entry node."""
+    entry_ids: list[str] = metadata["entry_node_ids"]
+    if entry_node_id is None:
+        if len(entry_ids) != 1:
+            raise ValueError(
+                "A workflow with multiple entries requires an explicit entry_node_id."
+            )
+        selected_id = entry_ids[0]
+    else:
+        if entry_node_id not in entry_ids:
+            raise ValueError(f"{entry_node_id!r} is not a structural entry.")
+        selected_id = entry_node_id
 
-    definition = node.definition
-    input_mapping = (
-        None
-        if definition.input_mapping is None
-        else HookMetadata(name=callable_name(definition.input_mapping))
-    )
-    output_binding = (
-        None
-        if definition.output_binding is None
-        else HookMetadata(name=callable_name(definition.output_binding))
-    )
-    map_meta = (
-        None
-        if definition.map is None
-        else MapMetadata(
-            max_concurrency=int(definition.map.max_concurrency),
-            aggregate=(
+    for node in metadata["nodes"]:
+        if node["id"] == selected_id:
+            return _entry_input_from_node(node)
+    raise KeyError(f"Entry node {selected_id!r} not found in metadata.")
+
+
+def get_entry_inputs(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read Entry Input Schema for every structural entry node in declaration order."""
+    by_id = {node["id"]: node for node in metadata["nodes"]}
+    return [_entry_input_from_node(by_id[eid]) for eid in metadata["entry_node_ids"]]
+
+
+def _entry_input_from_node(node: dict[str, Any]) -> dict[str, Any]:
+    entry_id = node["id"]
+    contract = node["contract"]
+    if not contract["accepts_input"]:
+        return {
+            "entry_node_id": entry_id,
+            "accepts_input": False,
+            "mode": "none",
+            "type": None,
+            "schema": None,
+        }
+    if "input_mapping" in node:
+        return {
+            "entry_node_id": entry_id,
+            "accepts_input": True,
+            "mode": "unconstrained",
+            "type": None,
+            "schema": None,
+        }
+    if "map" in node:
+        entry_in = node["map"].get("entry_input")
+        return {
+            "entry_node_id": entry_id,
+            "accepts_input": True,
+            "mode": "map",
+            "type": (
+                entry_in["type"]
+                if entry_in is not None
+                else f"list[{contract['input']['type']}]"
+            ),
+            "schema": (
+                copy.deepcopy(entry_in["schema"])
+                if entry_in is not None
+                else {"type": "array"}
+            ),
+        }
+    ci = contract["input"]
+    return {
+        "entry_node_id": entry_id,
+        "accepts_input": True,
+        "mode": "contract",
+        "type": ci["type"],
+        "schema": copy.deepcopy(ci["schema"]),
+    }
+
+
+def _extract_node(node: Any, is_entry: bool) -> dict[str, Any]:
+    defn = node.definition
+    contract = node.contract
+
+    result: dict[str, Any] = {
+        "id": _exact_str(node.id),
+        "operator_id": _exact_str(defn.operator.id),
+        "entry": {
+            "name": _callable_name(node.entry.handler),
+            "is_async": bool(node.entry.is_async),
+            "stream_kind": (
                 None
-                if definition.map.aggregate is None
-                else HookMetadata(name=callable_name(definition.map.aggregate))
+                if node.entry.stream_kind is None
+                else _exact_str(node.entry.stream_kind)
             ),
-        )
-    )
-    stream_meta = (
-        None
-        if definition.stream is None
-        else StreamMetadata(
-            reducer=HookMetadata(name=callable_name(definition.stream.reducer))
-        )
-    )
-    retry_meta = (
-        None
-        if definition.retry is None
-        else RetryMetadata(
-            max_attempts=int(definition.retry.max_attempts),
-            backoff_seconds=float(definition.retry.backoff_seconds),
-            retry_on=tuple(format_type(exc) for exc in definition.retry.retry_on),
-        )
-    )
-    timeout_meta = (
-        None
-        if definition.timeout is None
-        else TimeoutMetadata(seconds=float(definition.timeout.seconds))
-    )
+        },
+        "contract": {
+            "accepts_input": bool(contract.accepts_input),
+            "input": _type_desc(contract.input) if contract.accepts_input else None,
+            "output": _type_desc(contract.output),
+            "chunk": (
+                _type_desc(contract.chunk) if contract.chunk is not None else None
+            ),
+        },
+    }
 
-    user_events_source = (
-        node.user_events if node.user_events is not None else definition.user_events
-    )
-    user_events_meta = _extract_user_events_metadata(user_events_source)
+    if node.unit_output_type is not contract.output:
+        result["unit_output_type"] = _type_desc(node.unit_output_type)
+    if node.output_type is not node.unit_output_type:
+        result["output_type"] = _type_desc(node.output_type)
 
-    return NodeMetadata(
-        id=exact_str(node.id),
-        operator_id=exact_str(definition.operator.id),
-        entry=entry,
-        contract=contract,
-        continuations=continuations,
-        unit_output=unit_output,
-        output=output,
-        input_mapping=input_mapping,
-        output_binding=output_binding,
-        map=map_meta,
-        stream=stream_meta,
-        retry=retry_meta,
-        timeout=timeout_meta,
-        user_events=user_events_meta,
-    )
+    if node.continuations:
+        result["continuations"] = [
+            {
+                "name": _exact_str(name),
+                "inputs": [_type_name(param) for param in handler_ir.inputs],
+                "is_async": bool(handler_ir.is_async),
+                "stream_kind": (
+                    None
+                    if handler_ir.stream_kind is None
+                    else _exact_str(handler_ir.stream_kind)
+                ),
+            }
+            for name, handler_ir in node.continuations.items()
+        ]
 
+    if defn.input_mapping is not None:
+        result["input_mapping"] = _callable_name(defn.input_mapping)
+    if defn.output_binding is not None:
+        result["output_binding"] = _callable_name(defn.output_binding)
 
-def _normalize_stream_kind(kind: StreamKind | None) -> StreamKind | None:
-    if kind is None:
-        return None
-    if kind not in ("sync", "async"):
-        raise ValueError(f"Unknown stream_kind {kind!r}.")
-    return cast(StreamKind, exact_str(kind))
+    if defn.map is not None:
+        map_info: dict[str, Any] = {"max_concurrency": int(defn.map.max_concurrency)}
+        if defn.map.aggregate is not None:
+            map_info["aggregate"] = _callable_name(defn.map.aggregate)
+        if is_entry and defn.input_mapping is None and contract.accepts_input:
+            map_info["entry_input"] = _map_entry_desc(contract.input)
+        result["map"] = map_info
 
+    if defn.stream is not None:
+        result["stream"] = {"reducer": _callable_name(defn.stream.reducer)}
 
-def _extract_user_events_metadata(source: Any) -> UserEventsMetadata | None:
-    if source is None:
-        return None
-    phases: list[UserEventPhase] = []
-    mappers: dict[UserEventPhase, HookMetadata] = {}
-    for phase in _USER_EVENT_PHASES:
-        mapper = getattr(source, phase, None)
-        if mapper is not None:
-            phases.append(phase)
-            mappers[phase] = HookMetadata(name=callable_name(mapper))
-    if not phases:
-        return None
-    return UserEventsMetadata(
-        phases=tuple(phases),
-        mappers=MappingProxyType(mappers),
-    )
+    if defn.retry is not None:
+        result["retry"] = {
+            "max_attempts": int(defn.retry.max_attempts),
+            "backoff_seconds": float(defn.retry.backoff_seconds),
+            "retry_on": [_type_name(exc) for exc in defn.retry.retry_on],
+        }
+
+    if defn.timeout is not None:
+        result["timeout"] = {"seconds": float(defn.timeout.seconds)}
+
+    ue = node.user_events if node.user_events is not None else defn.user_events
+    if ue is not None:
+        configured = {
+            phase: _callable_name(mapper)
+            for phase in _USER_EVENT_PHASES
+            if (mapper := getattr(ue, phase, None)) is not None
+        }
+        if configured:
+            result["user_events"] = configured
+
+    return result
 
 
-def _extract_loop_metadata(
-    region: LoopRegionIR, ordered_node_ids: tuple[str, ...]
-) -> LoopRegionMetadata:
-    ordered = [node_id for node_id in ordered_node_ids if node_id in region.node_ids]
-    if len(ordered) != len(region.node_ids):
-        seen = set(ordered)
-        ordered.extend(
-            sorted(exact_str(item) for item in region.node_ids if item not in seen)
-        )
-    return LoopRegionMetadata(
-        id=exact_str(region.id),
-        header_node_id=exact_str(region.header_node_id),
-        node_ids=tuple(ordered),
-        entry_edge_ids=tuple(exact_str(edge_id) for edge_id in region.entry_edge_ids),
-        back_edge_id=exact_str(region.back_edge_id),
-        exit_edge_ids=tuple(exact_str(edge_id) for edge_id in region.exit_edge_ids),
-        parent_loop_region_id=(
-            None
-            if region.parent_loop_region_id is None
-            else exact_str(region.parent_loop_region_id)
-        ),
-    )
+def _type_desc(annotation: Any) -> dict[str, Any]:
+    return {
+        "type": _type_name(annotation),
+        "schema": _json_schema(annotation),
+    }
 
 
-def _descriptive_value(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, float, str)):
+def _map_entry_desc(unit_annotation: Any) -> dict[str, Any]:
+    unit_name = _type_name(unit_annotation)
+    schema: dict[str, Any] | None = None
+    if unit_annotation is Any:
+        schema = {"type": "array"}
+    elif _is_type_expression(unit_annotation):
         try:
-            return freeze_json(value)
-        except (TypeError, ValueError):
-            return exact_str(repr(value))
-    if isinstance(value, type):
-        return format_type(value)
-    return exact_str(repr(value))
+            schema = _pydantic_schema(list[unit_annotation])
+        except Exception:  # noqa: BLE001 - Fall back to plain array shape.
+            schema = None
+    return {
+        "type": f"list[{unit_name}]",
+        "schema": schema if schema is not None else {"type": "array"},
+    }
 
 
-def _extract_group_metadata(group: WorkflowGroupIR) -> WorkflowGroupMetadata:
-    return WorkflowGroupMetadata(
-        id=exact_str(group.id),
-        parent_group_id=(
-            None if group.parent_group_id is None else exact_str(group.parent_group_id)
-        ),
-        label=exact_str(group.label),
-        workflow_id=_descriptive_value(group.workflow_id),
-        workflow_version=_descriptive_value(group.workflow_version),
-        node_ids=tuple(exact_str(node_id) for node_id in group.node_ids),
+def _is_type_expression(annotation: Any) -> bool:
+    if annotation is None or annotation is type(None):
+        return True
+    if annotation is Any or isinstance(annotation, str):
+        return False
+    if isinstance(annotation, (type, TypeAliasType, TypeVar, NewType)):
+        return True
+    return get_origin(annotation) is not None
+
+
+def _pydantic_schema(annotation: Any) -> dict[str, Any] | None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", PydanticJsonSchemaWarning)
+        generated = TypeAdapter(annotation).json_schema()
+    if not isinstance(generated, dict) or not generated:
+        return None
+    normalized = json.loads(json.dumps(generated, allow_nan=False))
+    return normalized if isinstance(normalized, dict) and normalized else None
+
+
+def _json_schema(annotation: Any) -> dict[str, Any] | None:
+    if annotation is None or annotation is type(None):
+        return {"type": "null"}
+    if not _is_type_expression(annotation):
+        return None
+    try:
+        return _pydantic_schema(annotation)
+    except Exception:  # noqa: BLE001 - Best-effort fallback to direct outer shape.
+        return _outer_container_shape(annotation)
+
+
+def _outer_container_shape(annotation: Any) -> dict[str, Any] | None:
+    origin = get_origin(annotation)
+    if any(origin is item for item in _ARRAY_ORIGINS):
+        return {"type": "array"}
+    if any(origin is item for item in _OBJECT_ORIGINS):
+        args = get_args(annotation)
+        if not args or args[0] is str or args[0] is Any:
+            return {"type": "object"}
+    return None
+
+
+def _leaf_name(tp: Any) -> str:
+    if tp is None or tp is type(None):
+        return "None"
+    if tp is Any:
+        return "Any"
+    if tp is Ellipsis:
+        return "..."
+    if isinstance(tp, str):
+        return str.__str__(tp)
+    if isinstance(tp, ForwardRef):
+        arg = tp.__forward_arg__
+        return str.__str__(arg) if isinstance(arg, str) else "Unknown"
+    if isinstance(tp, (TypeAliasType, TypeVar, NewType)):
+        name = tp.__name__
+        return str.__str__(name) if isinstance(name, str) and name else "Unknown"
+    if isinstance(tp, type):
+        name = getattr(tp, "__name__", None)
+        return str.__str__(name) if isinstance(name, str) and name else "Unknown"
+    origin = get_origin(tp)
+    if origin is not None:
+        if origin is Annotated:
+            args = get_args(tp)
+            return _leaf_name(args[0]) if args else "Annotated"
+        if origin is Union or origin is UnionType:
+            return "Union"
+        if origin is Literal:
+            return "Literal"
+        return _leaf_name(origin)
+    cls_name = getattr(type(tp), "__name__", None)
+    return (
+        str.__str__(cls_name) if isinstance(cls_name, str) and cls_name else "Unknown"
     )
 
 
-def _entry_schema_from_node(node: NodeMetadata) -> EntryInputSchema:
-    contract_input = node.contract.input
-    if contract_input is None:
-        return EntryInputSchema(
-            entry_node_id=node.id,
-            accepts_input=False,
-            mode="none",
-            type_description=None,
-            json_schema=None,
+def _type_name(annotation: Any) -> str:
+    try:
+        origin = get_origin(annotation)
+        if origin is None:
+            return _leaf_name(annotation)
+        args = get_args(annotation)
+        if origin is Annotated and args:
+            inner = args[0]
+            return (
+                _type_name(inner)
+                if get_origin(inner) is not Annotated
+                else _leaf_name(inner)
+            )
+        if (origin is Union or origin is UnionType) and args:
+            return " | ".join(_leaf_name(arg) for arg in args)
+        if origin is Literal:
+            return "Literal"
+        origin_name = _leaf_name(origin)
+        if not args:
+            return origin_name
+        return f"{origin_name}[{', '.join(_leaf_name(arg) for arg in args)}]"
+    except Exception:  # noqa: BLE001 - Best-effort type name only.
+        return "Unknown"
+
+
+def _callable_name(obj: Any) -> str:
+    try:
+        target = obj
+        while isinstance(target, functools.partial):
+            target = target.func
+        if inspect.ismethod(target):
+            owner = getattr(type(target.__self__), "__name__", None)
+            func_name = getattr(target.__func__, "__name__", None)
+            if (
+                isinstance(owner, str)
+                and owner
+                and isinstance(func_name, str)
+                and func_name
+            ):
+                return f"{str.__str__(owner)}.{str.__str__(func_name)}"
+        if inspect.isroutine(target) or isinstance(target, type):
+            name = getattr(target, "__name__", None)
+            if isinstance(name, str) and name:
+                return str.__str__(name)
+        cls_name = getattr(type(target), "__name__", None)
+        return (
+            str.__str__(cls_name)
+            if isinstance(cls_name, str) and cls_name
+            else "Unknown"
         )
-    if node.input_mapping is not None:
-        return EntryInputSchema(
-            entry_node_id=node.id,
-            accepts_input=True,
-            mode="unconstrained",
-            type_description=None,
-            json_schema=None,
-        )
-    if node.map is not None:
-        return EntryInputSchema(
-            entry_node_id=node.id,
-            accepts_input=True,
-            mode="map",
-            type_description=f"list[{contract_input.display}]",
-            json_schema=wrap_array_schema(contract_input.json_schema),
-        )
-    return EntryInputSchema(
-        entry_node_id=node.id,
-        accepts_input=True,
-        mode="contract",
-        type_description=contract_input.display,
-        json_schema=contract_input.json_schema,
-    )
+    except Exception:  # noqa: BLE001 - Best-effort callable name only.
+        return "Unknown"
+
+
+def _descriptive_scalar(value: Any) -> str | int | float | bool | None:
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value) if math.isfinite(value) else "Unknown"
+    if isinstance(value, str):
+        return str.__str__(value)
+    return _type_name(value)
+
+
+def _exact_str(value: str) -> str:
+    return value if type(value) is str else str.__str__(value)

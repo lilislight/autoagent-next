@@ -4,11 +4,11 @@ from __future__ import annotations
 
 
 class HostError(Exception):
-    """Base class for AutoAgent Host errors."""
+    """Base error for AutoAgent Host."""
 
 
 class WorkflowAlreadyRegisteredError(HostError, ValueError):
-    """Raised when registering a workflow ID and version already present in the registry."""
+    """Raised when registering a (workflow_id, version) already in the registry."""
 
     def __init__(self, workflow_id: str, version: str) -> None:
         self.workflow_id = workflow_id
@@ -19,7 +19,7 @@ class WorkflowAlreadyRegisteredError(HostError, ValueError):
 
 
 class WorkflowNotFoundError(HostError, LookupError):
-    """Raised when a requested workflow ID and version is not registered."""
+    """Raised when a requested (workflow_id, version) is not registered."""
 
     def __init__(self, workflow_id: str, version: str) -> None:
         self.workflow_id = workflow_id
