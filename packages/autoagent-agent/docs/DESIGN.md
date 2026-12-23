@@ -443,6 +443,7 @@ class Tool(Protocol):
     def definition(self) -> LLMToolDefinition: ...
 
     policies: list[ToolPolicy]
+    default_policy: ToolPolicy | None
     operation_resolver: OperationResolver | None
 
     def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]: ...
@@ -463,6 +464,7 @@ class FunctionTool:
         name: str | None = None,
         description: str | None = None,
         policies: Iterable[ToolPolicy] = (),
+        default_policy: ToolPolicy | None = None,
         operation_resolver: OperationResolver | None = None,
     ) -> None: ...
 
@@ -470,6 +472,7 @@ class FunctionTool:
     def definition(self) -> LLMToolDefinition: ...
 
     policies: list[ToolPolicy]
+    default_policy: ToolPolicy | None
     operation_resolver: OperationResolver | None
 
     def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]: ...
@@ -612,7 +615,7 @@ async def evaluate_tool_policy(
 ) -> ToolDecision: ...
 ```
 
-- 无绑定 Policy 且未提供 Default Policy 时直接返回 ToolDecision(action="allow")，不解析参数、不调用 Resolver；正常 ainvoke 仍校验外部参数。这是显式未配置权限判断的 SDK 语义，不是对任意工具的安全保证。
+- 本次生效默认策略优先取调用参数 `default_policy`，缺省时自动读取 `tool.default_policy`（AD-022）；无绑定 Policy 且生效默认策略为 None 时直接返回 ToolDecision(action="allow")，不解析参数、不调用 Resolver；正常 ainvoke 仍校验外部参数。这是显式未配置权限判断的 SDK 语义，不是对任意工具的安全保证。
 - 其他情况：parse_arguments 一次，构建外部 context（None 时为空字典）；可选 Resolver 调用一次，直接调用同步函数、await 异步结果。构建一次 PolicyContext；所有绑定 Policy 与可能调用的 Default Policy 共享这一判断输入，整个 operations 列表一次性传给每个函数，不按 Operation 重复执行。
 - 按绑定顺序串行调用全部 Policy，支持同步返回和 Awaitable，不因前面已有决定而跳过后续 Policy；不创建 Task 或并发调度。None 表示未匹配，不是第四种决策。对所有非 None 决策按 deny > ask > allow 合并，与绑定顺序无关（reason 的顺序除外）。最高优先级决定的非空 reason 按绑定顺序用 "; " 连接；无原因时为 None，不合并低优先级原因。
 - 仅当所有绑定 Policy 返回 None 或没有绑定时，调用提供的 Default Policy 一次。Default Policy 使用相同的 PolicyContext 和同步/异步机制，但必须返回明确 ToolDecision；若返回 None，直接抛 ValueError，不把未匹配误当作 Allow。未提供 Default Policy 时最终回退 Allow。Default Policy 不参与普通决策的优先级竞争。
@@ -731,7 +734,7 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 直接采用官方 MCP Python SDK 2.x Client；本模块不是 MCP 客户端框架或管理平台。连接、协议协商、Stdio/Streamable HTTP/旧 SSE、认证与客户端回调由官方 SDK 实现；Host/Agent App 或调用者负责连接所有权及 context 生命周期、用户认证交互、Token 持久化、配置、启停、重连、工具刷新及权限。AutoAgent 借用已经连接的 Client，不创建/关闭连接、不修改配置或注册回调。
 
-- MCPTool(client, remote_tool, *, name=None) 直接实现现有 Tool Protocol（definition、policies、operation_resolver、parse_arguments、ainvoke），不继承 FunctionTool。远端 name/description/input_schema 映射 LLMToolDefinition；保留 remote_name，支持本地别名。jsonschema 与离线 referencing Registry 验证原 Schema，不重建 Pydantic Model、不访问外部引用、不强制转换或填充默认值。Policy 使用现有 §6.8，不新增默认规则。
+- MCPTool(client, remote_tool, *, name=None, policies=(), default_policy=None, operation_resolver=None) 直接实现现有 Tool Protocol（definition、policies、default_policy、operation_resolver、parse_arguments、ainvoke），不继承 FunctionTool；load_mcp_tools(..., policies=(), default_policy=None) 支持批量绑定且各工具持有独立 policies 列表（AD-022）。远端 name/description/input_schema 映射 LLMToolDefinition；保留 remote_name，支持本地别名。jsonschema 与离线 referencing Registry 验证原 Schema，不重建 Pydantic Model、不访问外部引用、不强制转换或填充默认值。Policy 使用现有 §6.8，不新增默认规则。
 - ainvoke 调用官方 Client.call_tool，将 CallToolResult 映射当前 LLMToolResult，保留 call_id、name、is_error 与现有 Text/Image/Audio/VideoContent；嵌入资源按 MIME 转换，resource_link 仅文本引用，不隐式读取。structuredContent 保留 native["mcp"]["structuredContent"]，无普通 content 时提供 JSON 文本；不新增公共结果/来源 DTO。普通错误返回 is_error，取消传播，不额外重试业务调用；官方协议交互仍由 SDK 处理。
 - load_mcp_tools(client, *, prefix="") 使用官方 list_tools 分页、重复 Cursor 检查，返回普通 list[MCPTool]。多个连接/本地工具通过现有 ToolSet 组合；名称冲突由 ToolSet 拒绝，刷新由外部再次发现并修改集合。无额外缓存、Registry、自动重连或多服务管理器。
 - Resources/Prompts/Completion、Sampling/Elicitation/Roots、Progress/Logging、OAuth、订阅等直接使用官方 API；Context 和 Agent 编排后续按需组合。不恢复 V2 Token Storage、OAuth callback server、Core Operator、astream 或任务恢复框架。
@@ -749,182 +752,39 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 - ReAct/Coding Agent 仅需发现与 Catalog，将本地位置交给现有 FileTools / CommandTools；不提供 Skill 专用 LLM Tool、ScriptRunner 或 Core Operator。自定义 Workflow 可直接使用通用 Skill 资源方法。安装、更新、远程实现、配置、选择、权限与 Prompt/Context 组合由外部负责。
 - 可选 skills extra（PyYAML）、懒加载，复用 V2 元数据解析及发现思路，按 AD-013/015 独立测试与三平台 CI。正式契约、源码参考和验收见 [PHASE6.md](requirements/PHASE6.md)、AD-017。
 
-## 11. 长对话历史与上下文工程（Context Engineering）
+## 11. 长对话历史与上下文工程（`context`）
 
-*状态：Phase 7 与 Phase 8 联合设计，Agent Workflow 优先（AD-018，2026-12-15）；历史模式、工作历史替换与 Invocation 级 Session 绑定已确认（AD-019/020/021），具体接口待定。*
+*状态：Phase 7 设计已确认（2026-12-23，AD-024），详细契约与验收见 [PHASE7.md](requirements/PHASE7.md)。*
 
-- Agent Workflow 构建时直接接受默认资源，不绑定 Session 或 SessionStore，也不强制 AgentResources 容器。创建 Invocation 时通过通用 Runtime Bindings 绑定 Session 对象；Agent Operator 在执行期间经 RuntimeAPI 读取该对象，不读取 SessionStore 或 Session ID。未绑定 Session 时使用 Local 模式，工作历史由 Invocation Context 管理；绑定 Session 时实时读取及追加外部工作历史，不维护另一份完整历史。一个 Turn 可包含多轮模型、工具及审批交互，两种模式共用编排。Core Runtime Bindings 尚待实现（AD-021）。
-- Session 提供历史读写及资源查询能力，外部可通过 session.create_invocation(workflow, ...) 便利地绑定 Session；SessionStore 独立于 Workflow，仅由外部管理或由 Session 自行使用。SDK 不接管宿主 Session 生命周期、持久化或调度。Session 资源按需实时读取，已指定项覆盖 Workflow 默认值，未指定项沿用默认值；外部控制更新时机。具体 Protocol、单次调用资源一致性、写入及 Retry/Recovery/Fork 边界待设计。
-- Conversation 是 LLM 使用的实时工作历史，不承担完整用户聊天归档。压缩成功后直接以新历史替换当前工作历史，后续消息继续追加；Local 更新 Invocation Context，Session 更新外部历史。用户展示及历史回顾使用独立 User Events 记录，由外部负责可靠持久化；不假设 Core 的尽力投递 Handler 能保证完整归档。无需为压缩保留另一份完整原始 Conversation、范围映射或版本系统。此语义不要求删除既有 Checkpoint、事件或外部自行保存的数据（AD-020）。
-- ContextPolicy 与 Session 历史存储分离，可作为 Workflow 默认配置或 Session 动态覆盖资源；Local 和 Session 均可压缩，结果由编排提交至对应历史所有者（AD-020/021）。具体算法、预算、触发、范围选择、运行统计与接口待设计。
-- Token 统计/估算与上下文预算、长历史摘要和压缩、工具输出裁剪与替换、Prompt Cache 友好的上下文组织。
-- 文件、MCP Resources、Skill 等信息来源的按需组合；记忆提取、检索、注入等通用能力，不绑定具体存储或数据库。Conversation 属于 SDK 数据，Session 的管理、持久化及用户产品行为属于 Application/Host。
-- 先设计实际 Agent Workflow，根据其数据流与执行需求确定最小 Conversation、Context 和 Request 契约，与编排共同迭代；不以全部 Context Engineering 完成为编排前置条件。高级压缩、预算、Cache、Memory 按实际需求推进。具体数据结构、策略及交付子阶段待设计。
+`context` 子包独立于 Core Runtime 执行循环，提供四项正交能力：
 
-## 12. Core 集成与 Agent 编排（Agent Orchestration）
+1. **历史完整性与锚点（`history.py`）**：
+   - `TokenAnchor(fingerprint, input_tokens, item_count)` 支持前缀指纹匹配时的 O(1) 增量估算，失配或压缩后回退全量估算；多模态块按固定常数估算而非 Base64 字节数，`native` 密文不计入字符估算。
+   - `segment_atomic_units` 保证 `LLMReasoning(native=...)`、`LLMMessage(assistant)`、`LLMToolCall` 及全部匹配 `LLMToolResult` 绑定在同一原子单元，绝不拆散。
+   - `validate_tool_history` 校验配对完整性；`repair_dangling_tool_calls` 在硬打断或异常中断后自动为未闭合 `LLMToolCall` 补齐合成错误 `LLMToolResult`。
+2. **临时上下文注入（`injector.py`）**：
+   - `ContextInjector` 为同步/异步函数式 Protocol，接收 `InjectionContext(history, step, context)` 返回 `InjectionResult(instructions, items) | None`。
+   - 注入结果仅拼入当前单次 `LLMRequest`（`instructions` 后缀与 `input` 尾部），绝不写入长期工作历史，保护 KV Prompt Cache。
+3. **两级上下文压缩（`compactor.py`）**：
+   - `ContextCompactor` 协议定义 `async compact(ctx: CompactionContext) -> CompactionResult`，独立于历史存储，压缩成功后由编排直接替换工作历史（AD-020）。
+   - `DefaultContextCompactor` 默认 `context_window=272_000`、`compact_at_ratio=0.80`、`target_ratio=0.30`、`reserve_output_tokens=8_192`、`protect_recent_units=2`、`prune_tool_output_chars=4_000`。
+   - Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具结果/媒体（保留 `call_id`/`name`/`is_error`）；若已降至目标水位则直接结束。
+   - Level 2 保留尾部完整原子单元与最新用户消息，沿用 V2 `DEFAULT_COMPACTION_PROMPT`（7 段结构化交接摘要）与分批增量滚雪球摘要算法，校验非空完整输出后替换为 `[SummaryMessage, *kept_tail]`。
+4. **实时收件箱（`mailbox.py`）**：
+   - 借鉴 V2 Signal 语义提供 `MailboxLimits`、`MailboxMessage`（`message_id`/`channel`/`sender_id`/`content`/`reply_requested`/`reply_to`/`wait_timeout_seconds`/`accepted_at_us`/`accepted_sequence`）、`Mailbox` Protocol、`InMemoryMailbox` 与 `format_mailbox_message`。
+   - 统一承接运行中用户 Steering 插话与多 Agent 异步通信，多 Worker 平台可替换为 Redis/DB 实现。
 
-**现行测试边界（AD-013）**：Phase 1–7 基础组件以包内功能/组合测试及独立使用示例为主，不强制构建临时 Core Workflow、StreamReducer、工具路由、权限分支或根目录跨包测试。真正的跨包端到端测试留到正式 Orchestration/Host 功能产生时。上文及历史阶段需求的 Core 集成验证条款仅作历史证据，不再作为现行交付要求；不改变组件本身与 Core 原生数据/执行契约的兼容目标。
+## 12. Core 集成与 Agent 编排（`orchestration`）
 
-*状态：Phase 8 与 Phase 7 联合推进，优先设计 Agent Workflow（AD-018）；具体编排契约待确认。此前 ROADMAP 的 Phase 4 已重新编号；历史验证证据不受影响。*
+*状态：Phase 8 设计已确认（2026-12-23，AD-023、AD-025），前置依赖 Core `RUNTIME-BINDINGS`、Agent `TOOL-DEFAULT-POLICY` 与 `PHASE7`，详细契约与跨包验收见 [PHASE8.md](requirements/PHASE8.md)。*
 
-- 基于 Core 的 Operator、Stream、Map、Condition、Suspension、Workflow 等组合 Provider/LLM 调用、ToolSet 查找、Policy 路由、Tool 执行、Context 与结果聚合；审批/挂起及恢复使用 Core 能力，由上层组织实际授权与执行的关联。
-- 后续讨论可复用 Agent Loop、ReAct、Plan、Agent Workflow Builder、多 Workflow/多 Agent 调用与交互，不预设产品级父子 Agent、Host 或 Session 继承机制。
-- Core 是通用 Runtime；不在 Agent 内再实现 Runtime、Scheduler、Recovery 或持久化引擎。基于已验收 Phase 1–6 组件先明确实际编排需求，再与必要 Context 能力联合设计，不要求提前实现所有可选扩展。
-
-## 13. Phase 7/8 联合设计讨论稿：Session、Request 构建与 Agent Loop
-
-> **状态：暂时讨论方案（2026-12-18），未定稿、未批准实施。** 本节记录负责人提出的需求、讨论中的候选接口、流程及尚未解决的问题，供下一轮设计使用。除 §11–12 与 AD-019/020/021 已确认的内容外，本节不构成正式设计契约、开发需求或验收标准，不替代既有决策。特别是历史读写时机、缓存、压缩接口和节点划分仍可以重新设计。
-
-### 13.1 使用方式与绑定边界
-
-讨论希望从 Agent App 的实际使用出发：Workflow 是可复用定义，Session 是聊天历史和 Agent 上下文的管理对象，包含外部可控制的运行资源，但不负责 Workflow 的编排或模型请求构建。Workflow 与 SessionStore 分离；同一 Workflow 可供不同 Session 使用，也可以完全不使用 Session。直接把默认资源传给 Builder，不强制使用 AgentResources 或额外 Runner。
-
-以下为期望的使用体验（示意，非现存 API；SessionStore 的创建、存储及同步/异步接口由实际实现决定）：
-
-```python
-workflow = build_agent_workflow(
-    provider=provider,
-    model=model,
-    instructions=instructions,
-    tools=tools,
-    skills=skills,
-    context_policy=context_policy,
-)
-
-store = InMemorySessionStore()
-session = store.create_session()
-
-invocation = session.create_invocation(workflow, input=user_input)
-
-# Equivalent explicit binding.
-invocation = Invocation(
-    workflow,
-    input=user_input,
-    bindings={"session": session},
-)
-
-# Local mode, still supports context compression.
-invocation = Invocation(workflow, input=user_input)
-```
-
-前两种 Invocation 创建方式应表达相同的绑定语义，而非不同执行模式。其中 `session.create_invocation` 仅是便利入口，不能成为唯一入口；同样可接受 WorkflowIR。Operator 通过拟议中的 Core 通用 RuntimeAPI 读取实际 Session 对象：
-
-```python
-session = RuntimeAPI.current().bindings.get("session")
-```
-
-不暴露 SessionStore、session_id，亦不把绑定身份放进可被 Workflow 修改的 `Invocation.context`。Runtime Bindings 与业务 Context 区分；具体只读映射、外部对象引用生命周期、恢复时重新绑定等属于尚待确认的 Core 通用契约。Agent 不另造绑定、恢复或调度机制。
-
-资源（provider、model、instructions、tools、skills、context_policy 等）可以有构建时默认值，也允许 Session 提供运行期覆盖，外部决定更新的时间。未指定的资源使用 Builder 默认值，明确设置的 None 与未设置需要区分。每个消费边界读取其需要的当前资源；同一次 LLM 调用的 Provider、模型、请求配置需要保持相容，Tool 执行时仍需遵守 AD-006/007 的动态查找及审批关联语义。不因使用 Session 将这些资源永久固定在 Workflow 或 Invocation 的初始快照上。单次调用到底如何固定必要资源及何处重新解析，仍待设计。
-
-### 13.2 Session 与数据模型的候选接口
-
-Session 对 Workflow 提供历史读写及资源访问，不要求 Session 负责 prepare_request，不拆成多个强制实现的 HistoryStore、ResourceStore 等协议，不新设用途不明的 HistoryContext。SessionStore 与生命周期/数据库管理依旧由外部负责。
-
-候选最小 Protocol 示例（方法名、参数、数据返回方式均未确认，用户可以自行实现）：
-
-```python
-class Session(Protocol):
-    async def get_resource(self, name: str, default: Any = None) -> Any: ...
-
-    async def get_history(self) -> list[LLMItem]: ...
-
-    async def append(self, *values: LLMItem | LLMResponse) -> None: ...
-
-    async def replace_history(self, history: list[LLMItem]) -> None: ...
-```
-
-`create_invocation` 可以作为实现上的便利方法；是否写入最小 Protocol 尚待决定。上例中的 `get_resource` 为返回默认值的候选形式，并不规定覆盖值的内部存储或查找策略。
-
-现有 Models（§4）之间的关系：
-
-- `LLMItem = LLMMessage | LLMReasoning | LLMToolCall | LLMToolResult`。它是统一的交互项，而非完整模型调用结果。
-- `LLMRequest.input` 与 `LLMResponse.output` 均为 `list[LLMItem]`；`LLMResponse` 额外持有 model、finish_reason、usage、native 等响应级数据。当前 usage 属于 `LLMResponse`，不属于单个 Item；不因为 Session 设计随意改变已验收 Models。
-- 用户输入转换为相应交互项（通常是 user Message），LLM 返回 Response，其 output 可进入工作历史；Tool 执行结果转换为带对应 call_id 的 LLMToolResult，再进入工作历史。历史中的 Item 可作为下一轮 Request.input 的素材。流式过程以 `LLMStreamCompleted.response` 为最终结果，不把增量 chunk 与最终输出重复追加。
-- 讨论倾向使用同一个 `append` 写入用户输入、完整 LLMResponse、Tool Result 或一批结果，不为 LLM 专设 record_response，也不为 Tool 专设 record_tool_response。接受 Response 可以让实现同时获取 output 和 usage 等元数据；读取 LLMItem 历史时应返回工作交互项，而不是把整个 Response 当作一个 Item。响应级信息的存储、查询、压缩后保留和统计范围，以及是否需要修改 append 的参数形式，尚未确定。
-
-### 13.3 Prepare Request 与 ContextPolicy 的候选流程
-
-负责人指出：Prepare Request 应负责完整的 LLM 输入构建，包括 Prompt、Skills 列表、Tools 列表、历史、最新消息、时间、Todos 等实际需要的信息。不能先随意构造一个混合请求，然后默认把 `request.input` 等同于可持久化历史，直接压缩并替换 Session 历史；这会混淆不同信息的所有权，并可能把临时注入内容写入长期历史。
-
-候选思路：把一次完整的准备操作组织为以下过程，而不是在 Session 中实施 prepare_request：
-
-1. 解析本轮需要的资源，取得当前工作历史及最新输入；最新用户消息若已进入工作历史则不再重复加入。收集本轮实际需要的其他上下文来源，例如 Instructions、Skills/Tools 声明、当前时间、Todos、检索/记忆结果及模型选项。
-2. 明确哪些内容属于可继续用于后续轮次的 Conversation，哪些内容仅用于本轮请求。动态注入的系统信息、工具声明等不因为参与构建请求就自动进入历史；具体内容生命周期由其来源与构建策略决定。
-3. 根据 ContextPolicy 和完整候选请求的 Token 预算，判断是否需要处理可压缩部分。预算需要考虑 Instructions、工具声明、其他输入与输出预留，而不是只计算历史。候选构建可使用同一轮收集的信息反复估算，避免重复读取外部数据或引入副作用。
-4. 历史若发生实际变化，由编排在适当时机更新历史所有者（Local Context 或 Session）；无变化不要求替换。仅替换真正属于 Conversation 的内容，不用整个临时 LLMRequest.input 覆盖它。写入边界、失败行为及是否先提交后调用模型仍待讨论。
-5. 构建并返回要发送给模型的完整 `LLMRequest`，保证与实际执行的模型/Provider 配置一致。
-
-ContextPolicy 与 Session 相互独立。它可随 Workflow 提供默认配置，也可由 Session 动态覆盖；无 Session 时仍可使用相同的压缩能力。配置可表达模型上下文窗口（例如 1M tokens）、压缩/裁剪策略及预算等，何时更新由外部控制。具体配置结构未定。
-
-一个候选接口是让 ContextPolicy 获得工作历史和构建完整候选请求的能力，而不是让它直接查询 Session 或持久化结果：
-
-```python
-class ContextPolicy(Protocol):
-    async def process(
-        self,
-        *,
-        history: list[LLMItem],
-        build_request: Callable[[list[LLMItem]], LLMRequest],
-    ) -> list[LLMItem] | None: ...
-```
-
-其中 `None` 暂表示历史无需替换，返回新列表暂表示候选工作历史。回调闭合本轮已收集的其他信息、接受候选历史并构造完整请求，供策略估算/处理后的请求构建使用，不应隐式写 Session。本原型只覆盖历史压缩场景，不表示已确定 ContextPolicy 的完整能力；如果同时需要处理临时输入、工具输出、响应 usage 或多种预算，应重新审视该接口。ContextPolicy 可调用摘要模型，但不接管 History 所有权或 Workflow 生命周期。
-
-讨论中的可替换性：允许使用者替换请求构建逻辑（例如 Builder 接收可选 request_builder）、上下文策略、历史实现和资源来源，亦可直接组合底层 Operator 构建自行定义的 Workflow。是否抽象独立 RequestBuilder Protocol、其签名及如何插入额外上下文来源仍未定，不要求为了抽象而新建容器或层级。
-
-### 13.4 Agent Workflow 候选数据流
-
-目标是使流程以当次执行的数据为中心：LLM Response 决定是否存在 Tool Call，Tool 执行/审批/聚合产生下一轮结果；不通过回查 Session 历史判断 Agent 是否结束，也不让每一个 Operator 都依赖 Session 才能执行。
-
-以下仅为候选节点关系（不是确认的静态图或强制节点划分）：
-
-```text
-Start / accept input
-    -> Append user input (once)
-    -> Prepare Request
-    -> LLM Call (stream / non-stream)
-    -> Append response
-    -> Route from current LLMResponse
-         | no more tool calls -> Finish
-         | tool calls         -> Tool policy routing
-                                  | allow -> Execute
-                                  | ask   -> Suspend / approve -> Execute or reject
-                                  | deny  -> Error / rejected tool result
-                                -> Aggregate tool results
-                                -> Append tool results
-                                -> Prepare Request (next model round)
-```
-
-- LLM Call 使用 Prepare Request 输出的完整请求；流式输出供 User Events 和最终 Response 使用，工具路由根据本轮权威 Response 的 tool_calls 等实际结果进行。
-- Tool 沿用 ToolSet、Policy 与 Core Map、Suspension 等能力；工具执行、拒绝、错误或审批结果正确关联对应 call_id。并行工具执行后的结果可以聚合后批量追加，不要求每个 Tool Operator 都读写 Session。
-- 上例把 Append 作为可复用的写入步骤分别用于用户输入、Response 和 Tool Result；不是要求不同类型各有一个 Session API。讨论独立写入节点是为了使写历史失败时有机会独立重试而不重做模型调用或工具副作用，不能据此承诺天然 exactly-once；也可以选择在其他边界批量提交。
-- 批量追加需权衡挂起期间的可见性与持久性：若部分并行工具已完成、其他工具仍等待审批，统一聚合后提交会延迟已完成结果的持久化。未来可比较逐项写入、按分支/轮次写入或缓冲方式。
-- Workflow 的执行进度、轮次、当前 Response/Tool Call/聚合结果、结束条件等，应由当前节点数据流及必要的 Invocation Context 承载，不由 Session 聊天记录反推。Invocation 级统计、Todos 等是否进入 Session 取决于其需要的生命周期，不能一概存入聊天历史。
-- 绑定 Session 时使用对应外部历史，Local 时使用 Invocation Context，本节讨论的两者共用同一编排思路；不为 Local 另写一套 Agent Loop。UI 所见 User Events 与模型工作历史仍按 AD-020 分离。
-
-### 13.5 Session I/O 压力与历史同步（方案比较，未决定）
-
-负责人提出：如果 Session 由数据库直接实现且没有内存缓存，所有节点每次立刻读写 Session、甚至查询历史决定流程，会导致不必要的 I/O 和存储压力。即使每轮只全量查询一次历史，历史不断增长且未压缩时，累计读取数据量仍可能随轮次近似二次增长。
-
-| 候选方案 | 运行时历史读取/写入 | 优点与问题 |
-| --- | --- | --- |
-| A. 直接使用 Session | Prepare 阶段每轮读取所需历史；用户输入、模型响应、工具结果等在选定边界写入，避免路由回查 | 符合当前外部历史所有权；若 Session 不缓存，全量读取和细粒度写入较昂贵 |
-| B. Invocation 内工作历史 | 开始时加载一份历史，执行过程消费/更新本地工作副本，在合适边界增量或批量同步外部 Session | 减少重复读取；必须解决副本一致性、外部更新、写入失败、Checkpoint 体积、恢复/并发与历史所有权。可能改变 AD-019/021 当前语义，需负责人另行批准 |
-| C. Session 实现内部缓存 | Session 对外保持相同契约，实现内部缓存工作历史、增量更新存储或选择受控刷新 | Workflow 无须感知缓存/数据库；可先作为实现层优化方向，但缓存失效、跨进程一致性、持久化保障、生命周期由实际实现处理 |
-
-讨论中的初步倾向是让 Session 的存储实现自行决定是否缓存，同时让 Workflow 减少无意义 I/O、避免为分支判断再查历史。并未确定必须选 C，也不要求所有 Session 实现都带缓存。不应为了减少 I/O 就隐式禁止不缓存的 Session 实现或永久保留第二份完整历史。若业务需求更适合 B，需要显式重新讨论现有历史所有权。
-
-写入粒度的示意：以 20 个各有 5 个工具结果的模型轮次、1 条初始用户消息为例（忽略其他消息、压缩、最终无工具模型轮次及异常；假设一次 append 对应一次写操作），逐项追加为 121 次，Response 与整批工具结果分别追加为 41 次，每轮整批提交为 21 次，整个 Invocation 结束后一次提交为 1 次。这只是调用/写入次数的理论比较，不是数据库 benchmark；实际事务、缓存、事件可见性、挂起与恢复要求会影响选择。结束后才提交还可能在运行中断时丢失未提交历史。
-
-### 13.6 下一轮需要继续确认的问题
-
-1. Session Protocol 的最小职责与实际接口，append 如何接收/归档 LLMResponse、Tool Result 和批次；如何访问响应级 usage 及必要元数据，不破坏已确认 Models。
-2. 完整 Request 的构建顺序、扩展点与信息生命周期，ContextPolicy 是否采用上述候选形式，何时压缩、如何预算、压缩工具调用/结果关联及 Provider native 回放。
-3. 历史读写的所有权、读取粒度、持久化时机、缓存是否需要在 Agent 或 Session 实现中处理；实时可见性与 I/O 的取舍，包括无缓存数据库实现。
-4. 实际核对 Core 能力后确定节点划分、InputMapping/OutputBinding 与 async Operator 的责任；避免在同步绑定函数里做异步存储操作。
-5. LLM prepare 与 call 之间、审批与 Tool execute 之间发生资源更改时的调用一致性；资源是否批量读取及一致性范围。
-6. 外部写入的幂等、重复执行、失败与挂起期间的持久化，以及 Retry/Recovery/Fork 和 Runtime Bindings 重新绑定如何协作。不得假设 Core Checkpoint 与外部存储提交原子，也不得仅靠独立 Append 节点宣称 exactly-once。
-7. 结合实际场景确认 Local 与 Session 模式的统一数据流及可替换组件边界，再确定 Phase 7/8 的正式需求、实现顺序与测试范围。
-
-**本节结束仍处于设计讨论状态。** 在负责人确认具体方案前，不将以上原型当作公共 API，不据此启动 Coding Agent 实现，不新增正式 Decision 或推进 Roadmap 验收状态。
+- **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态存放在 `Invocation.context`（`history_key`/`state_key`），天然随 `InvocationResult.context` 公开并随 `checkpoint()` 原子保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
+- **权限归属工具（AD-022）**：`AgentDeps` 仅承载 `tool_policy_context`，不持有默认工具权限；所有 `policies` 与 `default_policy` 直接挂在具体 `Tool` 上，运行期可原地更新。
+- **6 节点单回边拓扑（AD-025）**：`build_agent_workflow(...)` 生成可编译复用的静态图 `start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`，支持作为 `SubWorkflow` 嵌入自定义大工作流或通过自定义 `deps_key`/`history_key` 组合多 Agent。
+  - `start`：自动执行 `repair_dangling_tool_calls` 并规范化本轮输入写入 `history`。
+  - `prepare_request`（Header）：唯一 `Mailbox.drain()` 消费点，执行 `ContextInjector` 与按需 `ContextCompactor`，组装冻结 `LLMRequest`。
+  - `llm_call`：独立模型调用节点（支持 `Stream`、`RetryPolicy`、`TimeoutPolicy`），重试不重跑压缩或收件箱消费。
+  - `tools_execute`：`Map` 并发 + `Tool.policies`/`Tool.default_policy` 求值 + `ask` 挂起审批（`ToolApprovalRequest`/`ToolApprovalResponse`）与 `after_approval` 续体，整批按序原子写入 `history`。
+  - `evaluate_completion`（唯一循环闸门与唯一 Back Edge 起点）：按序处理 `max_steps` 上限（允许正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`）、非消费 `mailbox.has_pending()` 窥视、`OutputContract` 结构化输出校验与有限次自动打回修复（耗尽抛 `OutputValidationError`），以及自定义 `StopChecker`。
+  - `finish`：结构出口，产出 `AgentOutput(response, text, parsed, steps, stop_reason)`。
+- **呈现事件**：可选 `user_events=True` 启用 Core `Node.user_events` 映射（`agent.input`、`agent.mailbox`/`agent.compaction`、`agent.response.delta`、`agent.response`、`agent.approval.requested`/`resolved`、`agent.tool.result`、`agent.completed`）。

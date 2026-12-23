@@ -118,7 +118,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 
 ## AD-019 — 可选 Session 与 Local 历史模式（2026-12-16）
 
-*Session 在 Workflow 构建时绑定的部分已由 AD-021 替代；Local/Session 两种历史所有权及其他仍有效的原则保留。*
+*Session 绑定方式及 Workflow 内直接读写外部 Session 的部分已由 AD-021、AD-023 替代；Local 内存工作历史与宿主边界原则保留。*
 
 负责人确认 Agent Workflow 构建时以是否传入 session 对象选择历史模式：不传则默认 Local，在 Invocation Context 记录当前 Turn 的聊天历史，不需要外部对象即可完成多轮 LLM/Tool/审批交互；默认不跨 Invocation 自动延续历史。传入外部 session 则使用其历史，执行过程中实时记录，支持跨 Invocation 连续聊天，不同时维护两份完整历史。两种模式复用同一 Agent Workflow 业务编排，不额外要求 history_mode 参数。SDK 提供历史能力及默认实现，但不接管宿主 Session 生命周期、持久化、并发调度。具体 Session/Conversation Protocol、写入节点与幂等/恢复/Fork 处理待设计。先研究实际压缩实现（触发、范围、摘要复用及状态归属），再确定压缩和 session 是否拆分；本决策不确认任何压缩接口、内部数据结构或策略。继续 AD-018 联合设计，不进入实现。
 
@@ -128,4 +128,46 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 
 ## AD-021 — Invocation 级 Session 绑定与独立 ContextPolicy（2026-12-17）
 
+*本决策中将 Session 对象通过 Runtime Bindings 传入 Workflow 及由 Session 提供历史/资源读写的部分已由 AD-023 替代；保留“Workflow 不绑定 Session/SessionStore、通过 Core 通用 Runtime Bindings 在 Invocation 创建时注入外部依赖、ContextPolicy/Compactor 独立于历史存储”的核心方向。*
+
 负责人确认 Workflow 不绑定 Session 或 SessionStore，Builder 直接接受默认资源，不要求 AgentResources 容器。Session 与 Invocation 在创建时关联，可由 session.create_invocation(workflow, ...) 提供便利入口。采用 Core 通用 Invocation bindings / RuntimeAPI.bindings 传递外部对象引用，Agent 仅需绑定 Session 对象；Workflow 不接触 SessionStore、Session ID 或外部存储实现，不将绑定身份写入可变 Invocation Context。未绑定 Session 时为 Local 模式，绑定则使用 Session 历史。Session 提供历史与资源访问，运行中按需读取当前覆盖值，未指定项使用 Workflow 默认值；外部决定更新时间。ContextPolicy 独立于历史存储，可由 Workflow 默认配置或 Session 资源覆盖，Local 同样支持压缩；沿用 AD-020 直接替换工作历史。Runtime Bindings 属 Core 通用能力，目前尚未实现，具体生命周期及恢复/Fork 契约由 Core 设计确认，不引入 Agent 专用 Core 机制。Session/ContextPolicy 详细签名、节点边界、资源一致性及外部写入幂等仍待讨论。本决策仅替代 AD-019 的构建时 Session 绑定方式，不改变历史所有权或宿主生命周期边界。
+
+## AD-022 — Tool.default_policy 归属工具本身（2026-12-23）
+
+负责人确认工具的默认兜底权限（例如对动态加载的 MCP 工具默认要求 `ask`）应与工具规则一起直接绑定在具体 `Tool` 对象上，而不是配置在 Agent 编排依赖（`AgentDeps`）中。运行期间外部如需调整工具权限，直接修改 `ToolSet` 中具体 `Tool` 实例的 `policies` 或 `default_policy` 即可生效。
+
+为此对 Phase 3.3 与 Phase 5 做出最小增量调整：`Tool` Protocol、`FunctionTool` 与 `MCPTool` 新增可变属性 `default_policy: ToolPolicy | None = None`；`load_mcp_tools` 支持批量绑定 `policies` 与 `default_policy`（每个工具持有独立列表）；`evaluate_tool_policy(..., default_policy=...)` 保留单次调用覆写参数，缺省时自动读取 `tool.default_policy`。`ToolSet` 保持纯集合不变。历史 `PHASE3.3.md`、`PHASE5.md` 保留原貌，增量契约见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)。
+
+## AD-023 — 工作历史归 Invocation.context，活体依赖归 Core Runtime Bindings（2026-12-23）
+
+*部分替代 AD-019、AD-021 中关于在 Workflow 内部绑定并读写外部 Session 对象的设想。*
+
+负责人确认彻底分离「Turn 内工作状态」「进程内运行期依赖」与「跨 Turn 会话管理」三类职责：
+
+- **Turn 内工作历史归 `Invocation.context`**：每次 Turn 开始时由外部将当前 `history: list[LLMItem]`（及可选 `last_usage`/`token_anchor`）浅拷贝传入 `Invocation.context`，执行过程中由各节点 `OutputBinding` 通过 `ContextPatch` 原地原子推进，结束或到达稳定边界后从 `InvocationResult.context` 读回。消除无缓存 DB Session 的 O(N^2) 重复读盘开销，并使 `checkpoint()` 与工作历史天然原子一致，彻底消除外部 DB 与 Core Checkpoint 撕裂风险。
+- **活体运行期依赖归强类型 `AgentDeps` + Core `Runtime Bindings`**：通过 Core 新增的通用 `Invocation(..., bindings={"agent": deps})` 与 `RuntimeAPI.current().bindings` 注入 `AgentDeps`（涵盖 `provider`、`model`、`instructions`、`tools`、`skills`、`tool_policy_context`、`mailbox`、`context_injectors`、`compactor`、`max_steps`、`output_contract`、`stop_checker`），替代字符串键异步资源查询，保持 `WorkflowIR` 可跨会话并发复用且不污染 Checkpoint。
+- **Session 管理、运行驱动、单会话并发防重入与持久化归还 Host**：SDK 不提供内置 `AgentSession.run()` 或内存并发锁，仅提供无状态的 Context 读写辅助函数（`agent_initial_context`/`extract_agent_history`）。
+
+详见 DESIGN §11–12、[PHASE8.md](requirements/PHASE8.md) 及 Core [RUNTIME-BINDINGS.md](../../autoagent-core/docs/requirements/RUNTIME-BINDINGS.md)。
+
+## AD-024 — 上下文工程分离 ContextInjector、两级 ContextCompactor 与 Mailbox（2026-12-23）
+
+负责人确认 Phase 7 拆分为三项职责正交的独立能力，并对齐 V2 成熟实践：
+
+- **`ContextInjector`**：同步/异步函数式扩展点，负责每轮动态上下文（时间、Todos、检索结果等）临时注入，只拼入本次 `LLMRequest` 而不写入长期工作历史，保护 KV Prompt Cache。
+- **`DefaultContextCompactor`**：采用 `TokenAnchor` 增量估算与两级压缩——Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具输出/媒体；Level 2 沿用 V2 `DEFAULT_COMPACTION_PROMPT` 与分批增量滚雪球摘要，默认触发水位 `0.80`、目标水位 `0.30`，保护末尾最新用户消息且按原子交互单元切分（绝不拆散 `tool_call`/`tool_result` 与 `LLMReasoning.native`），压缩后直接替换工作历史（`AD-020`）。
+- **`Mailbox`**：借鉴 V2 Signal 语义提供有界多通道收件箱（`Mailbox` Protocol + `InMemoryMailbox`），统一承接运行中用户 Steering 插话与多 Agent 异步通信，不入侵 Core `SystemCommand`。
+
+详见 DESIGN §11、[PHASE7.md](requirements/PHASE7.md)。
+
+## AD-025 — 六节点单回边 Agent Workflow、结构化输出修复与统一完成闸门（2026-12-23）
+
+负责人确认 Phase 8 标准 Agent Workflow 采用 6 节点单回边拓扑：`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`。
+
+- `start` 负责在追加本轮用户输入前自动执行 `repair_dangling_tool_calls`，修复硬打断（`cancel()`）或异常留下的未闭合 `LLMToolCall`；
+- `prepare_request` 是 `Mailbox` 的唯一消费点，负责 `drain()`、注入与按需压缩，与 `llm_call` 分离以确保模型重试不重跑压缩与消息消费；
+- `tools_execute` 复用 Core `Map` 与 `Suspension/Continuation` 完成并发执行与工具级审批；
+- `evaluate_completion` 作为全图唯一循环闸门与唯一 Back Edge 起点，依次处理 `max_steps` 上限、终态前非消费 `mailbox.has_pending()` 窥视、`OutputContract` 结构化输出校验与有限次自动打回修复，以及自定义 `StopChecker`（如未完成 Todos 验收）；
+- 当触及 `max_steps` 上限时（包含配置了 `OutputContract` 的场景），允许正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，由调用方按 `stop_reason` 决策；在未达 `max_steps` 但耗尽 `max_repair_attempts` 时抛出 `OutputValidationError`。
+
+详见 DESIGN §12、[PHASE8.md](requirements/PHASE8.md)。
