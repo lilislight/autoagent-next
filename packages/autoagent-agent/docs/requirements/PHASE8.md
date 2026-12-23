@@ -1,6 +1,6 @@
 # AutoAgent Agent — Phase 8 Agent Orchestration
 
-> 状态：负责人已确认设计（2026-12-23），待前置依赖就绪后实现与验收。
+> 状态：负责人已确认设计及实施前审查对齐（2026-12-23，覆盖 F3、F6、F7、F8、F9、F10），待前置依赖就绪后实现与验收。
 > 分支：`agent-rebuild`；前置依赖：
 > 1. `autoagent-core` 的 `RUNTIME-BINDINGS` 已验收并经 `main` 同步至 `agent-rebuild`；
 > 2. `autoagent-agent` 的 `TOOL-DEFAULT-POLICY` 与 `PHASE7` 已验收。
@@ -25,7 +25,7 @@
 ```text
 packages/autoagent-agent/src/autoagent/agent/orchestration/
   __init__.py
-  models.py       # AgentDeps、OutputContract、OutputValidationError、StopCheckContext/Decision/Checker、ToolApprovalRequest/Response、AgentState、AgentOutput、Context 辅助函数
+  models.py       # AgentDeps、OutputContract、OutputValidationError、StopCheckContext/Decision/Checker、ToolApprovalRequest/Response、PendingToolApproval、AgentState、AgentOutput、Context 辅助函数
   events.py       # 节点 UserEvents 映射器与事件类型约定
   workflow.py     # build_agent_workflow 及 6 个核心 Operator / Hook
 ```
@@ -119,6 +119,13 @@ class ToolApprovalResponse(Model):
     reason: str | None = None
 
 
+class PendingToolApproval(Model):
+    """Serializable Segment output binding an approval wait to its advertised tool definition."""
+
+    call: LLMToolCall
+    definition_hash: str
+
+
 class AgentState(Model):
     """Internal per-turn loop state persisted in Invocation.context[state_key]."""
 
@@ -198,63 +205,85 @@ llm_call                                                              │
   - 原子提交 `history_key: [*repaired_history, *new_items]`；
   - 初始化本轮 `state_key: AgentState(step=0, max_steps=..., output_repairs=0, last_usage=prev_state.last_usage, token_anchor=prev_state.token_anchor)`（保留跨 Turn 传入的 `last_usage` / `token_anchor` 以便首轮即命中锚点估算；若发生了悬挂修复，清空 `token_anchor`）。
 
-### 节点 2：`prepare_request`（循环头 Header，async Operator）
-- **逻辑**：
+### 节点 2：`prepare_request`（循环头 Header，async Operator，已对齐 F3、F6）
+- **逻辑（严格按序消除 Mailbox 丢失窗口，F6）**：
   1. 通过 `RuntimeAPI.current().bindings.get(deps_key, defaults)` 解析本轮有效 `AgentDeps`；
-  2. **消费 Mailbox（唯一消费点）**：若 `deps.mailbox is not None`，调用 `drained = await deps.mailbox.drain()`，用 `format_mailbox_message` 转为 `list[LLMItem]` 并拼入本轮候选工作历史；
-  3. **准备基础指令与工具声明**：将 `deps.instructions` 与 `render_skill_catalog(deps.skills)`（若 `deps.skills` 非空）合并为基础指令；从 `deps.tools.definitions` 获取当前工具定义（`deps.tools is None` 时为空列表）；计算 `output_schema`（`deps.output_contract` 存在且 `send_schema=True` 时）；
-  4. **执行 `ContextInjector`**：按顺序调用 `run_context_injectors(deps.context_injectors, InjectionContext(history=working_history, step=state.step, context=context))`，收集本轮临时 `instructions` 与 `items`（**绝不写入长期工作历史**）；
-  5. **按需执行 `ContextCompactor`**：若 `deps.compactor is not None`，计算请求前缀 `fingerprint` 与 `overhead_tokens`（覆盖指令 + 工具 Schema + 临时注入项），调用 `await deps.compactor.compact(...)`；若 `compacted=True`，以返回的新工作历史替换 `working_history`；
-  6. **组装冻结 `LLMRequest`**：`input = [*working_history, *injected.items]`，`instructions = combined_instructions`，`tools = tool_definitions`，`output_schema = schema`，`provider_options = dict(deps.provider_options)`；同时将本轮有效 `deps.max_steps` 随节点输出传递。
+  2. **非破坏性窥视 Mailbox**：若 `deps.mailbox is not None`，先调用 `peeked = await deps.mailbox.peek()`，用 `format_mailbox_message` 转为 `peeked_items: list[LLMItem]`，并拼接候选历史 `candidate_history = [*current_history, *peeked_items]`（此时尚未从 Mailbox 删除任何消息）；
+  3. **准备基础指令与工具声明**：将 `deps.instructions` 与 `render_skill_catalog(deps.skills)`（若 `deps.skills` 非空）合并为基础指令；从 `deps.tools.definitions` 获取当前工具定义（`deps.tools is None` 时为空列表）；计算 `output_schema`（`deps.output_contract` 存在且 `send_schema=True` 时）；仅基于稳定前缀计算 `request_fingerprint` 与 `fixed_overhead_tokens`；
+  4. **执行 `ContextInjector`**：按顺序调用 `run_context_injectors(deps.context_injectors, InjectionContext(history=candidate_history, step=state.step, context=context))`，收集本轮临时 `instructions` 与 `items`（**绝不写入长期工作历史**），并估算本轮 `ephemeral_tokens`；
+  5. **按需执行 `ContextCompactor`**：若 `deps.compactor is not None`，调用 `await deps.compactor.compact(CompactionContext(history=candidate_history, model=deps.model, provider=deps.provider, token_anchor=state.token_anchor, request_fingerprint=request_fingerprint, fixed_overhead_tokens=fixed_overhead_tokens, ephemeral_tokens=ephemeral_tokens, protected_tail_items=len(peeked_items), max_output_tokens=...))`；若 `compacted=True`，以返回的新工作历史替换 `candidate_history`；
+     - **故障安全边界**：第 4、5 步中若任意 `ContextInjector` 或 `ContextCompactor`（含摘要 LLM 调用）发生异常、超时或任务取消，`Mailbox` 尚未被消费，消息零丢失；
+  6. **组装冻结 `LLMRequest`**：`input = [*candidate_history, *injected.items]`，`instructions = combined_instructions`，`tools = tool_definitions`，`output_schema = schema`，`provider_options = dict(deps.provider_options)`；随输出携带 `request_fingerprint`、`ephemeral_tokens`、`max_steps=deps.max_steps` 及本轮历史变更信息；
+  7. **最终消费 Mailbox**：仅在上述全部准备与组装成功后，若 `peeked` 非空，在返回前最后一步调用 `await deps.mailbox.drain(limit=len(peeked))` 精确消费刚才 `peek` 到的队头消息（期间并发新到达队尾的消息留待下一轮），随后无任何额外 `await`，立即交由 Core 同步 `OutputBinding` 原子写入 `context[history_key]`。
+     - **交付保证说明**：该顺序消除了注入/压缩/超时/取消导致的消息丢失窗口；对于极端外部存储 `drain()` 返回瞬间进程被硬杀的场景，沿用 Core 对外部副作用非事务性的既定契约，不宣称跨系统 exactly-once。
 - **`OutputBinding`**：
-  - 若本轮发生了 Mailbox 追加或压缩替换，原子更新 `context[history_key] = working_history`（压缩命中时同步清空 `token_anchor`）；
+  - 若本轮消费了 Mailbox 消息或发生了压缩替换，原子更新 `context[history_key] = candidate_history`（压缩命中时同步清空 `token_anchor`）；
   - 更新 `state.max_steps = deps.max_steps`（供后续同步 Edge `Condition` 读取）。
 
-### 节点 3：`llm_call`（模型调用节点，async / Stream Operator）
+### 节点 3：`llm_call`（模型调用节点，async / Stream Operator，已对齐 F3）
 - **独立成节点的意义**：配置 `llm_retry` / `llm_timeout` 后，网络/5xx 重试只会重发 `prepare_request` 已冻结的 `LLMRequest`，**绝不重复执行 Mailbox `drain()` 或 `ContextCompactor` 摘要调用**。
 - **执行**：
   - `streaming=True` 时使用 `Stream(reducer)` 消费 `deps.provider.astream(request)`，`StreamReducer` 收到 `LLMStreamCompleted` 产出权威 `LLMResponse`；
   - `streaming=False` 时直接 `await deps.provider.ainvoke(request)`。
 - **`OutputBinding`**：
   - 原子追加 `context[history_key] = [*old_history, *response.output]`；
-  - 更新 `state.step += 1`；若 `response.usage` 非空，更新 `state.last_usage = response.usage`；若 `response.usage.input_tokens` 非空，更新 `state.token_anchor = TokenAnchor(fingerprint=prepared.fingerprint, input_tokens=response.usage.input_tokens, item_count=len(old_history))`。
+  - 更新 `state.step += 1`；若 `response.usage` 非空，更新 `state.last_usage = response.usage`；若 `response.usage.input_tokens` 非空，更新 `state.token_anchor = TokenAnchor(fingerprint=prepared.fingerprint, input_tokens=response.usage.input_tokens, item_count=len(old_history), ephemeral_tokens=prepared.ephemeral_tokens)`。
 - **同步出边路由（严格不回查历史）**：
   - 边 `llm_to_tools`：`bool(ctx.output.tool_calls) and ctx.context[state_key].step < ctx.context[state_key].max_steps` → `tools_execute`；
   - 边 `llm_to_evaluate`：与 `llm_to_tools` 严格互斥 → `evaluate_completion`。
 
-### 节点 4：`tools_execute`（`Map(max_concurrency=tool_max_concurrency)` + `Suspension/Continuation`）
+### 节点 4：`tools_execute`（`Map(max_concurrency=tool_max_concurrency)` + `Suspension/Continuation`，已对齐 F7、F8）
 - **`InputMapping`**：返回上游 `LLMResponse.tool_calls`（`list[LLMToolCall]`）。
 - **单 Unit Entry 逻辑**：
   1. 解析 `deps = RuntimeAPI.current().bindings.get(deps_key, defaults)`；
   2. 动态查找 `tool = deps.tools.get(call.name) if deps.tools is not None else None`；未找到返回 `LLMToolResult(call_id=call.call_id, name=call.name, content=[TextContent(text=f"Unknown tool: {call.name}")], is_error=True)`；
-  3. 权限求值：调用 `decision = await evaluate_tool_policy(tool, call, context=deps.tool_policy_context)`（自动应用 `tool.policies` 与 `tool.default_policy`）；
-     - 若参数解析失败抛出异常，由工具自身契约或 `ainvoke` 转为 `is_error=True` 错误结果（不让非法模型参数直接炸掉整条 Workflow）；Policy / Resolver 自身意外异常按 Phase 3.3 契约传播；
+  3. **参数解析与权限求值严格分离（F8）**：
+     - 读取 `effective_default = getattr(tool, "default_policy", None)`；
+     - 若 `not tool.policies and effective_default is None`（无任何权限配置）：跳过权限阶段，直接 `return await tool.ainvoke(call)`（由工具自身契约处理非法参数并返回错误 `LLMToolResult`）；
+     - 否则，先独立调用 `args = tool.parse_arguments(call)`：
+       - 若此处抛出普通 `Exception`（不捕获 `BaseException`/`CancelledError`），直接构造可读的 `LLMToolResult(call_id=call.call_id, name=call.name, content=[TextContent(text=f"Invalid tool arguments: {exc}")], is_error=True)` 返回，**不执行工具**；
+       - 解析成功后调用 `decision = await evaluate_tool_policy(tool, call, context=deps.tool_policy_context, parsed_args=args)`；此调用抛出的任何异常 100% 来自 `operation_resolver` / `ToolPolicy` / `default_policy`，**原样向上传播**，绝不吞掉为工具错误结果。
   4. 按决策分支：
      - `"deny"` → 返回 `LLMToolResult(call_id=call.call_id, name=call.name, content=[TextContent(text=decision.reason or "Tool execution denied by policy.")], is_error=True)`；
      - `"allow"` → 直接 `return await tool.ainvoke(call)`；
-     - `"ask"` → 返回 `RuntimeAPI.current().suspend(request=ToolApprovalRequest(call=call, decision=decision), output=call, continuation="after_approval")`；
-- **命名 Continuation `after_approval(call: LLMToolCall, response: ToolApprovalResponse) -> LLMToolResult`**：
+     - `"ask"` → 计算 `definition_hash = tool_definition_hash(tool.definition)`（`tool.definition` 规范化 JSON 的 SHA-256 十六进制摘要），返回：
+       ```python
+       RuntimeAPI.current().suspend(
+           request=ToolApprovalRequest(call=call, decision=decision),
+           output=PendingToolApproval(call=call, definition_hash=definition_hash),
+           continuation="after_approval",
+       )
+       ```
+- **命名 Continuation `after_approval(pending: PendingToolApproval, response: ToolApprovalResponse) -> LLMToolResult`（已对齐 F7）**：
   - 接受 `ToolApprovalResponse`（兼容合法 dict 经 Pydantic 校验）；
-  - 若 `not approval.approved` → 返回 `LLMToolResult(call_id=call.call_id, name=call.name, content=[TextContent(text=approval.reason or "Tool execution rejected by user.")], is_error=True)`；
-  - 若 `approval.approved` → 重新从当前 `deps.tools.get(call.name)` 查找工具（防止审批期间工具已被移除），若已移除返回错误结果，否则执行 `await tool.ainvoke(call)`。
+  - 若 `not approval.approved` → 返回 `LLMToolResult(call_id=pending.call.call_id, name=pending.call.name, content=[TextContent(text=approval.reason or "Tool execution rejected by user.")], is_error=True)`；
+  - 若 `approval.approved` → 执行三项恢复校验（完全可序列化，兼容跨进程 Checkpoint/Load）：
+    1. 重新查找 `current_tool = deps.tools.get(pending.call.name) if deps.tools is not None else None`；缺失则返回错误 `LLMToolResult`（工具已移除）；
+    2. **定义指纹校验**：校验 `tool_definition_hash(current_tool.definition) == pending.definition_hash`；不一致说明审批期间同名工具已被替换为不同定义的工具，旧授权自动失效，返回错误 `LLMToolResult`（例如 `"Tool definition changed after approval; authorization invalidated."`）；
+    3. **当前策略重检防 `deny`**：若当前工具配置了 `policies` 或 `default_policy`，按 F8 同样方式先解析参数再重算 `decision = await evaluate_tool_policy(current_tool, pending.call, context=deps.tool_policy_context, parsed_args=args)`；若当前策略变为 `"deny"`，禁止执行并返回拒绝 `LLMToolResult`（旧审批绝不覆盖当前 `"deny"`）；若仍为 `"allow"` 或 `"ask"`，执行 `return await current_tool.ainvoke(pending.call)`。
+  - 边界说明：无定义变更的底层同 Schema 实现替换由调用方/Host 通过 `ToolPolicy` 或版本化 `tool_policy_context` 管控，SDK 不依赖不可序列化的 Python 对象 `id`。
 - **`OutputBinding`**：
   - `Map` 按原始 `tool_calls` 顺序聚合成 `list[LLMToolResult]` 后，一次性原子追加 `context[history_key] = [*old_history, *results]`，保证工作历史中 `tool_call` 与 `tool_result` 始终成对闭合。
 
-### 节点 5：`evaluate_completion`（唯一循环闸门，async Operator）
+### 节点 5：`evaluate_completion`（唯一循环闸门，async Operator，已对齐 F9、F10）
 - **`InputMapping`**：接收互斥入边 `llm_to_evaluate`（`from_tools=False`）或 `tools_to_evaluate`（`from_tools=True`），并附带当前 `history`、最新 `LLMResponse` 与 `AgentState`。
-- **精确判定顺序**：
-  1. **硬步数上限**：若 `state.step >= deps.max_steps` → 返回 `stop(stop_reason="max_steps", parsed=None)`，正常路由至 `finish`（即使配置了 `OutputContract`，达步数上限时亦允许正常走到 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，由上层按 `stop_reason` 处理）。
-  2. **工具执行返回（`from_tools=True`）**：
+- **统一精确判定顺序（两条入边共享同一全局优先级）**：
+  1. **① 硬步数上限（最高优先级，含 F9 历史闭合）**：
+     - 若 `state.step >= deps.max_steps`：
+       - 若 `from_tools is False` 且 `response.tool_calls` 非空：按顺序为这些未执行的 `LLMToolCall` 生成合成错误结果 `LLMToolResult(call_id=call.call_id, name=call.name, content=[TextContent(text="[Not executed: maximum step limit reached]")], is_error=True)`，交由 `OutputBinding` 原子追加到 `context[history_key]`，确保正常结束产出的历史 100% 通过 `validate_tool_history()`（与硬取消留下的 `"[Interrupted: tool execution did not complete]"` 区分清晰）；
+       - 返回 `stop(stop_reason="max_steps", parsed=None)`，正常路由至 `finish`（即使配置了 `OutputContract`，达步数上限时亦允许正常走到 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，由上层按 `stop_reason` 决策）。
+  2. **② 统一 Mailbox 窥视（两条分支均先检查，F10）**：
+     - 若 `deps.mailbox is not None` 且 `await deps.mailbox.has_pending()` 为 `True` → 直接 `continue` 回 `prepare_request`（无论来自 `tools_execute` 还是 `llm_call`，均不允许 `stop_checker` 或 `OutputContract` 绕过待处理的 Steering/Agent 消息）。
+  3. **③ 工具执行返回分支（`from_tools=True`）**：
      - 若配置了 `deps.stop_checker`，调用之（`from_tools=True, parsed=None`）；若返回 `allow_stop=True`，返回 `stop(stop_reason="stop_checker")`；若返回 `allow_stop=False` 且带 `feedback`，通过 `OutputBinding` 追加反馈后 `continue`；
      - 未配置 `deps.stop_checker` 时，直接 `continue` 回到 `prepare_request` 让模型查看工具结果。
-  3. **无工具调用返回（`from_tools=False`）**：
-     - **① 窥视 Mailbox（非消费）**：若 `deps.mailbox is not None` 且 `await deps.mailbox.has_pending()` 为 `True` → 直接 `continue` 回 `prepare_request`（跳过本轮结构化输出校验与 `stop_checker`，先处理新到达的 Steering/Agent 消息）；
-     - **② 结构化输出 `OutputContract` 校验与自动修复**：
+  4. **④ 无工具调用返回分支（`from_tools=False`）**：
+     - **结构化输出 `OutputContract` 校验与自动修复**：
        - 若配置了 `deps.output_contract`：调用 `response.parse(contract.target_type)`；
        - 校验失败（捕获 `ValidationError`）：
          - 若 `state.output_repairs < contract.max_repair_attempts` 且 `state.step < deps.max_steps`：提取紧凑字段错误列表（`loc: msg`，不含 Python traceback）构造修复提示 `LLMMessage(role="user", content=[TextContent(text=...)])`，标记 `output_repairs += 1` 经 `OutputBinding` 追加到 `history`，返回 `continue` 回 `prepare_request`；
          - 若修复次数耗尽（`state.output_repairs >= contract.max_repair_attempts`）：抛出 `OutputValidationError(message, raw_text=response.text, attempts=state.output_repairs + 1)`，使 Invocation 明确失败并由 Core 记录到 `result.errors`。
-     - **③ 自定义 `stop_checker`**：
+     - **自定义 `stop_checker`**：
        - 若配置了 `deps.stop_checker`：调用之（传入 `StopCheckContext(response, parsed, history, step, context, from_tools=False)`）；
        - 返回 `allow_stop=False`：若 `feedback` 非空，经 `OutputBinding` 追加为 `LLMMessage(role="user", ...)`（或给定 `list[LLMItem]`）到 `history`，返回 `continue` 回 `prepare_request`；
        - 返回 `allow_stop=True`（或未配置 `stop_checker`）：返回 `stop(stop_reason="completed", parsed=parsed)` 路由至 `finish`。
@@ -285,18 +314,22 @@ llm_call                                                              │
 正式跨包集成测试放入仓库根目录 `tests/`（使用真实 `autoagent-core` `WorkflowCompiler`/`Invocation` + 真实 `HTTPLLMProvider` + `MockTransport` + `ChatCompletionsAdapter`/`ResponsesAdapter` + 真实 `FunctionTool`/`ToolSet`/`DefaultContextCompactor`/`InMemoryMailbox`）：
 
 1. **基础多轮与流式对话**：单轮、多轮（经 `agent_initial_context` / `extract_agent_history` 接续）、流式 `chunk` 与非流式模式一致；`UserEvents` 正确触发且关闭时零采集。
-2. **并行工具、权限与挂起恢复**：同一轮同时触发 `allow`、`deny`、`ask` 三个工具；`allow` 即时完成并产出 `call_output` 事件，`ask` 挂起；在 `suspended` 边界执行 `checkpoint()` → `unload()` → `Invocation.from_checkpoint(..., bindings={"agent": deps})` → `resume({sid: ToolApprovalResponse(approved=True)})` 完整恢复且不重跑已完成的 `allow` 工具；覆盖用户拒绝审批及审批期间移除工具的错误降级；覆盖运行期修改 `Tool.policies`/`Tool.default_policy` 与 `deps.tool_policy_context` 立即生效。
-3. **Steering 与硬打断恢复**：
-   - 软插话：在 `llm_call` 或工具执行期间向 `InMemoryMailbox` 投递消息，验证 `evaluate_completion` 窥视不提前结束、`prepare_request` 唯一消费并写入历史；
-   - 硬打断：在工具执行/审批挂起中途 `await inv.cancel()`，拿到 `result.context["history"]`（尾部含未闭合 `LLMToolCall`），启动下一轮新 `Invocation` 验证 `start` 自动补齐合成 `LLMToolResult` 且后续模型调用协议合法。
-4. **上下文注入与压缩闭环**：验证 `ContextInjector` 注入内容仅出现于 `LLMRequest` 而不污染 `result.context["history"]`；验证长工具轮次触发 `DefaultContextCompactor`（Level 1 裁剪与 Level 2 摘要），压缩后直接替换 `context["history"]` 并清零旧 `token_anchor`；验证 `llm_call` 配置 `RetryPolicy` 重试时不重跑 `prepare_request` 的压缩或 Mailbox 消费。
-5. **结构化输出与自定义完成检查**：
+2. **并行工具、权限、异常边界与审批安全恢复（含 F7、F8）**：
+   - 同一轮同时触发 `allow`、`deny`、`ask` 三个工具；`allow` 即时完成并产出 `call_output` 事件，`ask` 挂起；在 `suspended` 边界执行 `checkpoint()` → `unload()` → `Invocation.from_checkpoint(..., bindings={"agent": deps})` → `resume({sid: ToolApprovalResponse(approved=True)})` 完整恢复且不重跑已完成的 `allow` 工具；
+   - **F7 回归**：审批挂起期间将同名工具替换为不同 Schema 定义的新工具，用户批准后恢复执行被拒绝（返回错误 `LLMToolResult` 而不执行新工具）；审批挂起期间将工具策略改为 `deny`，用户批准后仍被拒绝；覆盖用户拒绝审批及审批期间移除工具的错误降级；
+   - **F8 回归**：模型输出非法 JSON / 缺参调用带 Policy 的工具时返回错误 `LLMToolResult` 并继续循环；Resolver 或 Policy 自身抛出 `ValueError` 时直接传播导致 Invocation `failed`，不被误吞为工具错误结果。
+3. **Steering、消息可靠性与硬打断恢复（含 F6、F10）**：
+   - **F6 回归**：在 `prepare_request` 中向 `Mailbox` 投递消息，同时让 `ContextInjector` 或 `ContextCompactor` 抛异常/失败，验证消息仍保留在 `Mailbox` 中未丢失，后续重试或新调用仍可正常消费；正常完成时 `peek + drain(limit)` 不丢失期间并发新入队消息；
+   - **F10 回归**：工具执行期间向 `InMemoryMailbox` 投递消息，且配置了在 `from_tools=True` 时试图返回 `allow_stop=True` 的 `stop_checker`，验证 `evaluate_completion` 先窥视 Mailbox 并回环 `prepare_request`，不被 `stop_checker` 绕过；
+   - 硬打断：在工具执行/审批挂起中途 `await inv.cancel()`，拿到 `result.context["history"]`（尾部含未闭合 `LLMToolCall`），启动下一轮新 `Invocation` 验证 `start` 自动补齐合成 `LLMToolResult`（`[Interrupted: ...]`）且后续模型调用协议合法。
+4. **上下文注入与压缩闭环（含 F3）**：验证 `ContextInjector` 注入内容仅出现于 `LLMRequest` 而不污染 `result.context["history"]`；验证 `TokenAnchor` 准确记录 `ephemeral_tokens` 避免跨轮重复计费；验证长工具轮次触发 `DefaultContextCompactor`（Level 1 裁剪与 Level 2 摘要），压缩后直接替换 `context["history"]` 并清零旧 `token_anchor`；验证 `llm_call` 配置 `RetryPolicy` 重试时不重跑 `prepare_request` 的压缩或 Mailbox 消费。
+5. **结构化输出、步数上限与自定义完成检查（含 F9）**：
    - `OutputContract` 校验通过返回强类型 `AgentOutput.parsed`；
    - 首次输出非法 JSON / 字段缺失时自动追加紧凑错误反馈并回环修复成功；
    - 连续超过 `max_repair_attempts` 抛出 `OutputValidationError` 令 Invocation `failed`；
-   - 触及 `max_steps` 时（无论是否配置 `OutputContract`）正常走到 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`；
+   - **F9 回归**：触及 `max_steps` 时（包含模型在最后一步返回 `tool_calls` 且配置/未配置 `OutputContract` 的场景）正常走到 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，且 `result.context["history"]` 已补齐 `[Not executed: maximum step limit reached]` 并通过 `validate_tool_history()`；
    - 自定义 `stop_checker`（如模拟未完成 Todos）打回并注入反馈，再次完成后正常结束。
-6. **组合与复用**：同一已编译 `WorkflowIR` 并发驱动多个不同 `AgentDeps` 的 `Invocation` 互不串扰；作为 `SubWorkflow` 嵌入父业务流（含两个不同 `deps_key` 的 Agent 共享 `history_key` 接力执行），审批挂起与流式事件穿透至外层 `Invocation`。
+6. **组合与复用**：同一已编译 `WorkflowIR` 并发驱动多个不同 `AgentDeps` 的 `Invocation` 互不串扰；作为 `SubWorkflow` 嵌入父业务流（含两个不同 `deps_key` 的 Agent 共享 `history_key` 接力执行），审批挂起与流式事件穿透至外层 `Invocation`；独立 Sub-Agent 工具内嵌套运行另一独立 `Invocation` 时双方 `bindings` 严格隔离。
 7. **可运行离线示例**：新增 `packages/autoagent-agent/examples/agent_workflow.py`，无网络展示构建、流式、工具审批挂起/恢复与多轮接续。
 
 ## 6. 验证与交付

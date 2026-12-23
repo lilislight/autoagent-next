@@ -20,9 +20,9 @@
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 已独立验收（2026-12-14）；Rules 与独立 Environment 暂缓 |
 | 5 | MCP Integration | 否（基础接入） | 已独立验收（2026-12-14） |
 | 6 | Skills | 否（独立资源访问） | 已独立验收（2026-12-14） |
-| 3 / 5 增量 | Tool `default_policy` 归属调整 | 否 | 需求已定稿（2026-12-23），待实施：[TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md) |
-| 7 | Context Engineering & Mailbox | 否 | 需求已定稿（2026-12-23），待实施：[PHASE7.md](requirements/PHASE7.md) |
-| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS`） | 需求已定稿（2026-12-23），待 Core 同步及 Phase 7 验收后实施：[PHASE8.md](requirements/PHASE8.md) |
+| 3 / 5 增量 | Tool `default_policy` 归属调整 | 否 | 需求审查对齐完成（2026-12-23，F1/F2/F8），批准实施：[TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md) |
+| 7 | Context Engineering & Mailbox | 否 | 需求审查对齐完成（2026-12-23，F3–F6），批准实施：[PHASE7.md](requirements/PHASE7.md) |
+| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS`） | 需求审查对齐完成（2026-12-23，F3/F6–F10），待 Core 同步及 Phase 7 验收后实施：[PHASE8.md](requirements/PHASE8.md) |
 
 Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 Phase 5 上下文已分别调整为 Phase 8 和 Phase 7；新的 Phase 4–6 对应 Harness 能力。历史文档保留当时编号与语义。
 

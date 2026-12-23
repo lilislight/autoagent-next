@@ -132,11 +132,11 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 
 负责人确认 Workflow 不绑定 Session 或 SessionStore，Builder 直接接受默认资源，不要求 AgentResources 容器。Session 与 Invocation 在创建时关联，可由 session.create_invocation(workflow, ...) 提供便利入口。采用 Core 通用 Invocation bindings / RuntimeAPI.bindings 传递外部对象引用，Agent 仅需绑定 Session 对象；Workflow 不接触 SessionStore、Session ID 或外部存储实现，不将绑定身份写入可变 Invocation Context。未绑定 Session 时为 Local 模式，绑定则使用 Session 历史。Session 提供历史与资源访问，运行中按需读取当前覆盖值，未指定项使用 Workflow 默认值；外部决定更新时间。ContextPolicy 独立于历史存储，可由 Workflow 默认配置或 Session 资源覆盖，Local 同样支持压缩；沿用 AD-020 直接替换工作历史。Runtime Bindings 属 Core 通用能力，目前尚未实现，具体生命周期及恢复/Fork 契约由 Core 设计确认，不引入 Agent 专用 Core 机制。Session/ContextPolicy 详细签名、节点边界、资源一致性及外部写入幂等仍待讨论。本决策仅替代 AD-019 的构建时 Session 绑定方式，不改变历史所有权或宿主生命周期边界。
 
-## AD-022 — Tool.default_policy 归属工具本身（2026-12-23）
+## AD-022 — Tool.default_policy 归属工具本身与求值边界（2026-12-23）
 
 负责人确认工具的默认兜底权限（例如对动态加载的 MCP 工具默认要求 `ask`）应与工具规则一起直接绑定在具体 `Tool` 对象上，而不是配置在 Agent 编排依赖（`AgentDeps`）中。运行期间外部如需调整工具权限，直接修改 `ToolSet` 中具体 `Tool` 实例的 `policies` 或 `default_policy` 即可生效。
 
-为此对 Phase 3.3 与 Phase 5 做出最小增量调整：`Tool` Protocol、`FunctionTool` 与 `MCPTool` 新增可变属性 `default_policy: ToolPolicy | None = None`；`load_mcp_tools` 支持批量绑定 `policies` 与 `default_policy`（每个工具持有独立列表）；`evaluate_tool_policy(..., default_policy=...)` 保留单次调用覆写参数，缺省时自动读取 `tool.default_policy`。`ToolSet` 保持纯集合不变。历史 `PHASE3.3.md`、`PHASE5.md` 保留原貌，增量契约见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)。
+为此对 Phase 3.3 与 Phase 5 做出最小增量调整（并经实施前审查对齐 F1、F2、F8）：`Tool` Protocol、`FunctionTool` 与 `MCPTool` 新增可变属性 `default_policy: ToolPolicy | None = None`；`load_mcp_tools` 在入口一次性物化 `policies`（兼容生成器与跨分页）并批量绑定至各工具（每个工具持有独立列表）；`evaluate_tool_policy(..., default_policy=..., parsed_args=...)` 保留单次调用覆写参数，缺省时通过 `getattr(tool, "default_policy", None)` 安全读取以向后兼容旧自定义 `Tool`，并支持传入预解析 `parsed_args` 使上层可准确区分模型参数错误与策略异常。`ToolSet` 保持纯集合不变。历史 `PHASE3.3.md`、`PHASE5.md` 保留原貌，增量契约见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)。
 
 ## AD-023 — 工作历史归 Invocation.context，活体依赖归 Core Runtime Bindings（2026-12-23）
 
@@ -152,22 +152,21 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 
 ## AD-024 — 上下文工程分离 ContextInjector、两级 ContextCompactor 与 Mailbox（2026-12-23）
 
-负责人确认 Phase 7 拆分为三项职责正交的独立能力，并对齐 V2 成熟实践：
+负责人确认 Phase 7 拆分为三项职责正交的独立能力，并对齐 V2 成熟实践及实施前审查（F3–F6）：
 
 - **`ContextInjector`**：同步/异步函数式扩展点，负责每轮动态上下文（时间、Todos、检索结果等）临时注入，只拼入本次 `LLMRequest` 而不写入长期工作历史，保护 KV Prompt Cache。
-- **`DefaultContextCompactor`**：采用 `TokenAnchor` 增量估算与两级压缩——Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具输出/媒体；Level 2 沿用 V2 `DEFAULT_COMPACTION_PROMPT` 与分批增量滚雪球摘要，默认触发水位 `0.80`、目标水位 `0.30`，保护末尾最新用户消息且按原子交互单元切分（绝不拆散 `tool_call`/`tool_result` 与 `LLMReasoning.native`），压缩后直接替换工作历史（`AD-020`）。
-- **`Mailbox`**：借鉴 V2 Signal 语义提供有界多通道收件箱（`Mailbox` Protocol + `InMemoryMailbox`），统一承接运行中用户 Steering 插话与多 Agent 异步通信，不入侵 Core `SystemCommand`。
+- **`DefaultContextCompactor`**：采用记录 `ephemeral_tokens` 的 `TokenAnchor` 增量估算（$O(\Delta)$ 且不重复计费临时注入），支持窗口预算、绝对预算与关闭模式，区分软目标（`target_ratio=0.30`）与硬上限（`input_limit`）；采用两级压缩——Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具输出/媒体；Level 2 沿用 V2 `DEFAULT_COMPACTION_PROMPT` 与分批增量滚雪球摘要，保护末尾最新用户消息与 `protected_tail_items`，以每轮模型输出及其闭合工具批次切分原子交互单元（绝不拆散 `tool_call`/`tool_result` 与 `LLMReasoning.native`），压缩后直接替换工作历史（`AD-020`）。
+- **`Mailbox`**：借鉴 V2 Signal 语义提供有界多通道收件箱（`Mailbox` Protocol 含非破坏性 `peek()` + `InMemoryMailbox`），统一承接运行中用户 Steering 插话与多 Agent 异步通信，不入侵 Core `SystemCommand`。
 
 详见 DESIGN §11、[PHASE7.md](requirements/PHASE7.md)。
 
 ## AD-025 — 六节点单回边 Agent Workflow、结构化输出修复与统一完成闸门（2026-12-23）
 
-负责人确认 Phase 8 标准 Agent Workflow 采用 6 节点单回边拓扑：`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`。
+负责人确认 Phase 8 标准 Agent Workflow 采用 6 节点单回边拓扑：`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`，并经实施前审查明确边界（F6–F10）：
 
 - `start` 负责在追加本轮用户输入前自动执行 `repair_dangling_tool_calls`，修复硬打断（`cancel()`）或异常留下的未闭合 `LLMToolCall`；
-- `prepare_request` 是 `Mailbox` 的唯一消费点，负责 `drain()`、注入与按需压缩，与 `llm_call` 分离以确保模型重试不重跑压缩与消息消费；
-- `tools_execute` 复用 Core `Map` 与 `Suspension/Continuation` 完成并发执行与工具级审批；
-- `evaluate_completion` 作为全图唯一循环闸门与唯一 Back Edge 起点，依次处理 `max_steps` 上限、终态前非消费 `mailbox.has_pending()` 窥视、`OutputContract` 结构化输出校验与有限次自动打回修复，以及自定义 `StopChecker`（如未完成 Todos 验收）；
-- 当触及 `max_steps` 上限时（包含配置了 `OutputContract` 的场景），允许正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，由调用方按 `stop_reason` 决策；在未达 `max_steps` 但耗尽 `max_repair_attempts` 时抛出 `OutputValidationError`。
+- `prepare_request` 采用 `Mailbox.peek()` → 注入/压缩 → 成功后 `Mailbox.drain(limit=len(peeked))` 顺序，消除注入/压缩失败或取消时的消息丢失窗口，并与 `llm_call` 分离以确保模型重试不重跑压缩与消息消费；
+- `tools_execute` 复用 Core `Map` 与 `Suspension/Continuation` 完成并发执行与工具级审批；先独立解析参数分离模型参数错误与策略异常，审批挂起保存可序列化 `PendingToolApproval(call, definition_hash)`，恢复时校验工具存在、定义哈希未变且当前策略不为 `deny`；
+- `evaluate_completion` 作为全图唯一循环闸门与唯一 Back Edge 起点，按统一优先级依次处理：① `max_steps` 上限（未执行 `tool_calls` 自动补齐 `[Not executed: maximum step limit reached]` 后正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，确保正常终态历史闭合）；② 两条分支统一先非消费窥视 `mailbox.has_pending()`；③ 工具分支自定义 `StopChecker`；④ 无工具分支 `OutputContract` 结构化输出校验与有限次自动打回修复（耗尽抛 `OutputValidationError`）及自定义 `StopChecker`。
 
 详见 DESIGN §12、[PHASE8.md](requirements/PHASE8.md)。

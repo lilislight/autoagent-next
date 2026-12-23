@@ -612,11 +612,12 @@ async def evaluate_tool_policy(
     *,
     context: Mapping[str, Any] | None = None,
     default_policy: ToolPolicy | None = None,
+    parsed_args: dict[str, Any] | None = None,
 ) -> ToolDecision: ...
 ```
 
-- 本次生效默认策略优先取调用参数 `default_policy`，缺省时自动读取 `tool.default_policy`（AD-022）；无绑定 Policy 且生效默认策略为 None 时直接返回 ToolDecision(action="allow")，不解析参数、不调用 Resolver；正常 ainvoke 仍校验外部参数。这是显式未配置权限判断的 SDK 语义，不是对任意工具的安全保证。
-- 其他情况：parse_arguments 一次，构建外部 context（None 时为空字典）；可选 Resolver 调用一次，直接调用同步函数、await 异步结果。构建一次 PolicyContext；所有绑定 Policy 与可能调用的 Default Policy 共享这一判断输入，整个 operations 列表一次性传给每个函数，不按 Operation 重复执行。
+- 本次生效默认策略优先取调用参数 `default_policy`，缺省时通过 `getattr(tool, "default_policy", None)` 安全读取（AD-022，向后兼容未声明该属性的旧自定义 Tool）；无绑定 Policy 且生效默认策略为 None 时直接返回 ToolDecision(action="allow")，不解析参数、不调用 Resolver；正常 ainvoke 仍校验外部参数。这是显式未配置权限判断的 SDK 语义，不是对任意工具的安全保证。
+- 其他情况：若调用方传入 `parsed_args` 则直接复用，否则调用 `parse_arguments` 一次（便于上层独立区分参数解析错误与策略异常），构建外部 context（None 时为空字典）；可选 Resolver 调用一次，直接调用同步函数、await 异步结果。构建一次 PolicyContext；所有绑定 Policy 与可能调用的 Default Policy 共享这一判断输入，整个 operations 列表一次性传给每个函数，不按 Operation 重复执行。
 - 按绑定顺序串行调用全部 Policy，支持同步返回和 Awaitable，不因前面已有决定而跳过后续 Policy；不创建 Task 或并发调度。None 表示未匹配，不是第四种决策。对所有非 None 决策按 deny > ask > allow 合并，与绑定顺序无关（reason 的顺序除外）。最高优先级决定的非空 reason 按绑定顺序用 "; " 连接；无原因时为 None，不合并低优先级原因。
 - 仅当所有绑定 Policy 返回 None 或没有绑定时，调用提供的 Default Policy 一次。Default Policy 使用相同的 PolicyContext 和同步/异步机制，但必须返回明确 ToolDecision；若返回 None，直接抛 ValueError，不把未匹配误当作 Allow。未提供 Default Policy 时最终回退 Allow。Default Policy 不参与普通决策的优先级竞争。
 - 参数解析、Resolver、Policy、Default Policy 的异常正常传播，不吞掉、不转换为 Allow 或未匹配、不自动构造工具错误结果；取消正常传播。除 Default Policy 不允许 None 的必要契约外，信任开发者遵守函数返回类型，不重复校验、转换结果。调用方负责处理未知工具与权限判断异常，不在 evaluator 执行工具。
@@ -734,7 +735,7 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 直接采用官方 MCP Python SDK 2.x Client；本模块不是 MCP 客户端框架或管理平台。连接、协议协商、Stdio/Streamable HTTP/旧 SSE、认证与客户端回调由官方 SDK 实现；Host/Agent App 或调用者负责连接所有权及 context 生命周期、用户认证交互、Token 持久化、配置、启停、重连、工具刷新及权限。AutoAgent 借用已经连接的 Client，不创建/关闭连接、不修改配置或注册回调。
 
-- MCPTool(client, remote_tool, *, name=None, policies=(), default_policy=None, operation_resolver=None) 直接实现现有 Tool Protocol（definition、policies、default_policy、operation_resolver、parse_arguments、ainvoke），不继承 FunctionTool；load_mcp_tools(..., policies=(), default_policy=None) 支持批量绑定且各工具持有独立 policies 列表（AD-022）。远端 name/description/input_schema 映射 LLMToolDefinition；保留 remote_name，支持本地别名。jsonschema 与离线 referencing Registry 验证原 Schema，不重建 Pydantic Model、不访问外部引用、不强制转换或填充默认值。Policy 使用现有 §6.8，不新增默认规则。
+- MCPTool(client, remote_tool, *, name=None, policies=(), default_policy=None, operation_resolver=None) 直接实现现有 Tool Protocol（definition、policies、default_policy、operation_resolver、parse_arguments、ainvoke），不继承 FunctionTool；load_mcp_tools(..., policies=(), default_policy=None) 在入口一次性物化 policies（支持生成器与跨分页），再为每个工具独立复制 policies 列表（AD-022）。远端 name/description/input_schema 映射 LLMToolDefinition；保留 remote_name，支持本地别名。jsonschema 与离线 referencing Registry 验证原 Schema，不重建 Pydantic Model、不访问外部引用、不强制转换或填充默认值。Policy 使用现有 §6.8，不新增默认规则。
 - ainvoke 调用官方 Client.call_tool，将 CallToolResult 映射当前 LLMToolResult，保留 call_id、name、is_error 与现有 Text/Image/Audio/VideoContent；嵌入资源按 MIME 转换，resource_link 仅文本引用，不隐式读取。structuredContent 保留 native["mcp"]["structuredContent"]，无普通 content 时提供 JSON 文本；不新增公共结果/来源 DTO。普通错误返回 is_error，取消传播，不额外重试业务调用；官方协议交互仍由 SDK 处理。
 - load_mcp_tools(client, *, prefix="") 使用官方 list_tools 分页、重复 Cursor 检查，返回普通 list[MCPTool]。多个连接/本地工具通过现有 ToolSet 组合；名称冲突由 ToolSet 拒绝，刷新由外部再次发现并修改集合。无额外缓存、Registry、自动重连或多服务管理器。
 - Resources/Prompts/Completion、Sampling/Elicitation/Roots、Progress/Logging、OAuth、订阅等直接使用官方 API；Context 和 Agent 编排后续按需组合。不恢复 V2 Token Storage、OAuth callback server、Core Operator、astream 或任务恢复框架。
@@ -754,37 +755,38 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 11. 长对话历史与上下文工程（`context`）
 
-*状态：Phase 7 设计已确认（2026-12-23，AD-024），详细契约与验收见 [PHASE7.md](requirements/PHASE7.md)。*
+*状态：Phase 7 设计及实施前审查对齐已完成（2026-12-23，AD-024，覆盖 F3–F6），批准实施；详细契约与验收见 [PHASE7.md](requirements/PHASE7.md)。*
 
 `context` 子包独立于 Core Runtime 执行循环，提供四项正交能力：
 
 1. **历史完整性与锚点（`history.py`）**：
-   - `TokenAnchor(fingerprint, input_tokens, item_count)` 支持前缀指纹匹配时的 O(1) 增量估算，失配或压缩后回退全量估算；多模态块按固定常数估算而非 Base64 字节数，`native` 密文不计入字符估算。
-   - `segment_atomic_units` 保证 `LLMReasoning(native=...)`、`LLMMessage(assistant)`、`LLMToolCall` 及全部匹配 `LLMToolResult` 绑定在同一原子单元，绝不拆散。
+   - `TokenAnchor(fingerprint, input_tokens, item_count, ephemeral_tokens=0)`：指纹仅哈希稳定前缀，命中时扣除上轮 `ephemeral_tokens` 再叠加增量历史（$O(\Delta)$）与本轮 `ephemeral_tokens`，消除临时注入重复计费；失配或压缩后回退全量估算；多模态块按固定常数估算而非 Base64 字节数，`native` 密文不计入字符估算。
+   - `segment_atomic_units` 以每轮模型输出及其闭合工具批次为原子切分边界（`LLMReasoning(native=...)`、`LLMMessage(assistant)`、`LLMToolCall` 及全部匹配 `LLMToolResult` 同组，`pending` 归零即闭合开启下一单元），避免长自治任务聚成巨型单单元。
    - `validate_tool_history` 校验配对完整性；`repair_dangling_tool_calls` 在硬打断或异常中断后自动为未闭合 `LLMToolCall` 补齐合成错误 `LLMToolResult`。
 2. **临时上下文注入（`injector.py`）**：
    - `ContextInjector` 为同步/异步函数式 Protocol，接收 `InjectionContext(history, step, context)` 返回 `InjectionResult(instructions, items) | None`。
    - 注入结果仅拼入当前单次 `LLMRequest`（`instructions` 后缀与 `input` 尾部），绝不写入长期工作历史，保护 KV Prompt Cache。
 3. **两级上下文压缩（`compactor.py`）**：
    - `ContextCompactor` 协议定义 `async compact(ctx: CompactionContext) -> CompactionResult`，独立于历史存储，压缩成功后由编排直接替换工作历史（AD-020）。
-   - `DefaultContextCompactor` 默认 `context_window=272_000`、`compact_at_ratio=0.80`、`target_ratio=0.30`、`reserve_output_tokens=8_192`、`protect_recent_units=2`、`prune_tool_output_chars=4_000`。
+   - `DefaultContextCompactor` 默认 `context_window=272_000`、`compact_at_ratio=0.80`、`target_ratio=0.30`、`reserve_output_tokens=8_192`、`protect_recent_units=2`、`prune_tool_output_chars=4_000`；完整支持窗口预算、绝对预算（`context_window=None, compact_at_tokens=...`）与关闭模式；`summary_context_window=None` 时回退 `context_window`。
+   - 软目标（`target_tokens`）尽力达成、硬上限（`input_limit`）严格强制：始终保留最新用户消息与 `protected_tail_items`，超软目标但未超硬上限时正常返回，仅超硬上限时抛 `ContextLimitExceeded`。
    - Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具结果/媒体（保留 `call_id`/`name`/`is_error`）；若已降至目标水位则直接结束。
    - Level 2 保留尾部完整原子单元与最新用户消息，沿用 V2 `DEFAULT_COMPACTION_PROMPT`（7 段结构化交接摘要）与分批增量滚雪球摘要算法，校验非空完整输出后替换为 `[SummaryMessage, *kept_tail]`。
 4. **实时收件箱（`mailbox.py`）**：
-   - 借鉴 V2 Signal 语义提供 `MailboxLimits`、`MailboxMessage`（`message_id`/`channel`/`sender_id`/`content`/`reply_requested`/`reply_to`/`wait_timeout_seconds`/`accepted_at_us`/`accepted_sequence`）、`Mailbox` Protocol、`InMemoryMailbox` 与 `format_mailbox_message`。
-   - 统一承接运行中用户 Steering 插话与多 Agent 异步通信，多 Worker 平台可替换为 Redis/DB 实现。
+   - 借鉴 V2 Signal 语义提供 `MailboxLimits`、`MailboxMessage`（`message_id`/`channel`/`sender_id`/`content`/`reply_requested`/`reply_to`/`wait_timeout_seconds`/`accepted_at_us`/`accepted_sequence`）、`Mailbox` Protocol（`put` / `peek` / `drain` / `has_pending`）、`InMemoryMailbox` 与 `format_mailbox_message`。
+   - 统一承接运行中用户 Steering 插话与多 Agent 异步通信，非破坏性 `peek()` 支持上层在注入与压缩成功后再安全消费，多 Worker 平台可替换为 Redis/DB 实现。
 
 ## 12. Core 集成与 Agent 编排（`orchestration`）
 
-*状态：Phase 8 设计已确认（2026-12-23，AD-023、AD-025），前置依赖 Core `RUNTIME-BINDINGS`、Agent `TOOL-DEFAULT-POLICY` 与 `PHASE7`，详细契约与跨包验收见 [PHASE8.md](requirements/PHASE8.md)。*
+*状态：Phase 8 设计及实施前审查对齐已完成（2026-12-23，AD-023、AD-025，覆盖 F3、F6–F10），前置依赖 Core `RUNTIME-BINDINGS`、Agent `TOOL-DEFAULT-POLICY` 与 `PHASE7`，详细契约与跨包验收见 [PHASE8.md](requirements/PHASE8.md)。*
 
 - **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态存放在 `Invocation.context`（`history_key`/`state_key`），天然随 `InvocationResult.context` 公开并随 `checkpoint()` 原子保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
 - **权限归属工具（AD-022）**：`AgentDeps` 仅承载 `tool_policy_context`，不持有默认工具权限；所有 `policies` 与 `default_policy` 直接挂在具体 `Tool` 上，运行期可原地更新。
 - **6 节点单回边拓扑（AD-025）**：`build_agent_workflow(...)` 生成可编译复用的静态图 `start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`，支持作为 `SubWorkflow` 嵌入自定义大工作流或通过自定义 `deps_key`/`history_key` 组合多 Agent。
   - `start`：自动执行 `repair_dangling_tool_calls` 并规范化本轮输入写入 `history`。
-  - `prepare_request`（Header）：唯一 `Mailbox.drain()` 消费点，执行 `ContextInjector` 与按需 `ContextCompactor`，组装冻结 `LLMRequest`。
-  - `llm_call`：独立模型调用节点（支持 `Stream`、`RetryPolicy`、`TimeoutPolicy`），重试不重跑压缩或收件箱消费。
-  - `tools_execute`：`Map` 并发 + `Tool.policies`/`Tool.default_policy` 求值 + `ask` 挂起审批（`ToolApprovalRequest`/`ToolApprovalResponse`）与 `after_approval` 续体，整批按序原子写入 `history`。
-  - `evaluate_completion`（唯一循环闸门与唯一 Back Edge 起点）：按序处理 `max_steps` 上限（允许正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`）、非消费 `mailbox.has_pending()` 窥视、`OutputContract` 结构化输出校验与有限次自动打回修复（耗尽抛 `OutputValidationError`），以及自定义 `StopChecker`。
+  - `prepare_request`（Header）：先非破坏性 `Mailbox.peek()`，执行 `ContextInjector` 与按需 `ContextCompactor`（保护 `peeked` 尾部项），全部成功后在返回前最后一步 `Mailbox.drain(limit=len(peeked))` 并交由同步 `OutputBinding` 原子提交至 `history`，消除注入/压缩失败或取消时的消息丢失窗口。
+  - `llm_call`：独立模型调用节点（支持 `Stream`、`RetryPolicy`、`TimeoutPolicy`），重试不重跑压缩或收件箱消费；更新含 `ephemeral_tokens` 的 `TokenAnchor`。
+  - `tools_execute`：`Map` 并发 + 参数解析与权限求值分离（非法参数返回错误 `LLMToolResult`，Resolver/Policy 异常原样传播）+ `ask` 挂起审批（保存可序列化 `PendingToolApproval(call, definition_hash)`）与 `after_approval` 续体（恢复时校验工具存在、`definition_hash` 一致且重算策略不为 `deny`），整批按序原子写入 `history`。
+  - `evaluate_completion`（唯一循环闸门与唯一 Back Edge 起点）：统一优先级处理——① `max_steps` 硬上限（未执行 `tool_calls` 自动补齐合成错误结果 `[Not executed: maximum step limit reached]` 后正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`）；② 两条分支统一先非消费窥视 `mailbox.has_pending()`（防止 `stop_checker` 绕过待处理插话）；③ 工具分支按需调用 `stop_checker` 否则继续；④ 无工具分支依次执行 `OutputContract` 校验与有限次自动修复（耗尽抛 `OutputValidationError`）及自定义 `StopChecker`。
   - `finish`：结构出口，产出 `AgentOutput(response, text, parsed, steps, stop_reason)`。
 - **呈现事件**：可选 `user_events=True` 启用 Core `Node.user_events` 映射（`agent.input`、`agent.mailbox`/`agent.compaction`、`agent.response.delta`、`agent.response`、`agent.approval.requested`/`resolved`、`agent.tool.result`、`agent.completed`）。
