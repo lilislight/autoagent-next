@@ -55,6 +55,7 @@ jobs:
           uv run python packages/autoagent-agent/examples/tools.py
           uv run python packages/autoagent-agent/examples/file_tools.py
           uv run python packages/autoagent-agent/examples/commands.py
+          uv run python packages/autoagent-agent/examples/context.py
 
       - name: Run Agent MCP tests and example (with mcp extra)
         run: |
