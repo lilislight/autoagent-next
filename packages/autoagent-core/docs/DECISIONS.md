@@ -491,3 +491,17 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 后果：补充 DEC-007、016、020、028、031 的产物及观察语义（取代终态必须释放 Context、Context 变化不属于 Watch 的旧描述）；其余 Patch 原子性、稳定边界、调用协议、Event 和 Checkpoint 格式、Unload/Load 及所有权继续有效。不增加 Runtime Event/User Event 类型或数据，不创建终态 Checkpoint，不新增外部 Context 写接口、历史快照管理、缓存或释放 API。
 
 依据：DESIGN §11、§12、§12.1、§12.4，[专项维护需求](requirements/INVOCATION-RESULT-CONTEXT.md)。
+
+## DEC-042 — 通用 Invocation 级 Runtime Bindings（2026-12-23）
+
+**状态：负责人已确认设计，待实施验收。**
+
+背景：同一份不可变 `WorkflowIR` 常被多个独立 `Invocation` 并发复用（例如多会话 Agent 或多租户编排）。现有 `Invocation.context` 是默认进入 `InvocationResult` 与 `checkpoint()` 的业务数据，不适合存放不可序列化的运行期外部对象（如 HTTP Provider、ToolSet、Mailbox 或服务句柄）；而为每次执行重编闭包 Workflow 会破坏 `WorkflowIR` 复用。
+
+决策：在 `Invocation.__init__`、`Invocation.load`、`Invocation.from_checkpoint` 增加可选 `bindings: Mapping[str, Any] | None = None`；在 `RuntimeAPI` 增加只读 `bindings` 属性。`bindings` 仅校验顶层为 `str`-keyed Mapping 并浅隔离顶层容器，值原样共享引用；严格排除在 `checkpoint()`、`InvocationResult`、`watch()`、`RuntimeEvent` 与 `UserEvent` 之外，在 `unload()` 与终态立即释放。同步 Hook 保持不访问 `RuntimeAPI`。Core 不管理绑定对象的打开/关闭生命周期，不提供依赖注入框架或服务注册表。
+
+原因：清晰分离「可持久化业务状态（`Context`）」与「进程内活体依赖（`Bindings`）」，最小化 Core 变更且保持热路径零额外开销与零第三方依赖，满足上层 `autoagent-agent` 及任意自定义 Workflow 的实例级依赖注入需求。
+
+后果：延续 `DEC-011`、`DEC-021`、`DEC-038`、`DEC-041`，不改变 Checkpoint 结构版本与既有执行/控制/观测语义。外部负责在 `load`/`from_checkpoint` 时重新绑定运行期对象，并自行管理其资源关闭。
+
+依据：DESIGN §7、§9、§12.4，[专项维护需求](requirements/RUNTIME-BINDINGS.md)。
