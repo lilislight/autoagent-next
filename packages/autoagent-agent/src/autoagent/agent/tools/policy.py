@@ -66,13 +66,16 @@ async def evaluate_tool_policy(
     *,
     context: Mapping[str, Any] | None = None,
     default_policy: ToolPolicy | None = None,
+    parsed_args: dict[str, Any] | None = None,
 ) -> ToolDecision:
     """Evaluate bound policies (and optional default policy) for ``call`` on ``tool``."""
+    if default_policy is None:
+        default_policy = getattr(tool, "default_policy", None)
     policies = tool.policies
     if not policies and default_policy is None:
         return ToolDecision(action="allow")
 
-    args = tool.parse_arguments(call)
+    args = tool.parse_arguments(call) if parsed_args is None else parsed_args
     eval_context: Mapping[str, Any] = {} if context is None else context
 
     resolver = tool.operation_resolver

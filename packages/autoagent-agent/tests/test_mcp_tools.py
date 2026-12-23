@@ -325,10 +325,48 @@ async def test_pagination_empty_duplicate_cursor_and_discovery_errors() -> None:
             "p3": ListToolsResult(tools=[make_tool("gamma")], next_cursor=None),
         }
     )
-    loaded = await load_mcp_tools(paged, prefix="srv_")  # type: ignore[arg-type]
+
+    def unmatched(ctx):
+        return None
+
+    def ask(ctx):
+        return ToolDecision(action="ask")
+
+    loaded = await load_mcp_tools(
+        paged,  # type: ignore[arg-type]
+        prefix="srv_",
+        policies=(policy for policy in [unmatched]),
+        default_policy=ask,
+    )
     assert [t.definition.name for t in loaded] == ["srv_alpha", "srv_beta", "srv_gamma"]
     assert [t.remote_name for t in loaded] == ["alpha", "beta", "gamma"]
     assert paged.cursors == [None, "p2", "p3"]
+    for item in loaded:
+        assert item.policies == [unmatched]
+        call = LLMToolCall(call_id="c", name=item.definition.name, arguments="{}")
+        assert (await evaluate_tool_policy(item, call)).action == "ask"
+    loaded[0].policies.append(lambda ctx: ToolDecision(action="deny"))
+    loaded[0].default_policy = None
+    assert all(
+        item.policies == [unmatched] and item.default_policy is ask
+        for item in loaded[1:]
+    )
+
+    from autoagent.agent.mcp import MCPTool
+
+    direct = MCPTool(
+        paged,  # type: ignore[arg-type]
+        make_tool("direct"),
+        policies=[unmatched],
+        operation_resolver=lambda args, ctx: [ToolOperation(action="read")],
+        default_policy=lambda ctx: ToolDecision(
+            action="deny", reason=ctx.operations[0].action
+        ),
+    )
+    call = LLMToolCall(call_id="c", name="direct", arguments="{}")
+    assert await evaluate_tool_policy(direct, call) == ToolDecision(
+        action="deny", reason="read"
+    )
 
     # 2. Empty tool list returns [].
     empty_client = PagedClient({None: ListToolsResult(tools=[], next_cursor=None)})

@@ -78,6 +78,7 @@ class FunctionTool:
         name: str | None = None,
         description: str | None = None,
         policies: Iterable[ToolPolicy] = (),
+        default_policy: ToolPolicy | None = None,
         operation_resolver: OperationResolver | None = None,
     ) -> None:
         if not callable(function):
@@ -124,6 +125,7 @@ class FunctionTool:
             parameters=parameters,
         )
         self.policies: list[ToolPolicy] = list(policies)
+        self.default_policy: ToolPolicy | None = default_policy
         self.operation_resolver: OperationResolver | None = operation_resolver
 
     @property

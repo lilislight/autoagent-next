@@ -13,6 +13,7 @@ class Tool(Protocol):
     def definition(self) -> LLMToolDefinition: ...
 
     policies: list[ToolPolicy]
+    default_policy: ToolPolicy | None
     operation_resolver: OperationResolver | None
 
     def parse_arguments(self, call: LLMToolCall) -> dict[str, Any]: ...

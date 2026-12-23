@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Iterable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
@@ -100,6 +101,9 @@ class MCPTool:
         remote_tool: RemoteTool,
         *,
         name: str | None = None,
+        policies: Iterable[ToolPolicy] = (),
+        default_policy: ToolPolicy | None = None,
+        operation_resolver: OperationResolver | None = None,
     ) -> None:
         validator_for, registry_cls, no_such_resource, unresolvable = (
             _require_mcp_dependencies()
@@ -136,8 +140,9 @@ class MCPTool:
             description=remote_tool.description,
             parameters=schema,
         )
-        self.policies: list[ToolPolicy] = []
-        self.operation_resolver: OperationResolver | None = None
+        self.policies: list[ToolPolicy] = list(policies)
+        self.default_policy: ToolPolicy | None = default_policy
+        self.operation_resolver: OperationResolver | None = operation_resolver
 
     @property
     def definition(self) -> LLMToolDefinition:
@@ -209,12 +214,15 @@ async def load_mcp_tools(
     client: Client,
     *,
     prefix: str = "",
+    policies: Iterable[ToolPolicy] = (),
+    default_policy: ToolPolicy | None = None,
 ) -> list[MCPTool]:
     """Discover all tools from an already-connected MCP Client across pagination."""
     _require_mcp_dependencies()
     if not isinstance(prefix, str):
         raise TypeError("prefix must be a string")
 
+    resolved_policies = tuple(policies)
     tools: list[MCPTool] = []
     cursor: str | None = None
     seen_cursors: set[str] = set()
@@ -223,7 +231,15 @@ async def load_mcp_tools(
         page = await client.list_tools(cursor=cursor)
         for remote_tool in page.tools:
             local_name = f"{prefix}{remote_tool.name}" if prefix else remote_tool.name
-            tools.append(MCPTool(client, remote_tool, name=local_name))
+            tools.append(
+                MCPTool(
+                    client,
+                    remote_tool,
+                    name=local_name,
+                    policies=resolved_policies,
+                    default_policy=default_policy,
+                )
+            )
         next_cursor = page.next_cursor
         if next_cursor is None:
             return tools

@@ -55,6 +55,7 @@ class _CustomProtocolTool:
             parameters={"type": "object", "properties": {"path": {"type": "string"}}},
         )
         self.policies: list[ToolPolicy] = list(policies or ())
+        self.default_policy: ToolPolicy | None = None
         self.operation_resolver = operation_resolver
         self.parse_calls = 0
 
@@ -76,6 +77,68 @@ class _CustomProtocolTool:
             content=[TextContent(text="custom-ok")],
             is_error=False,
         )
+
+
+async def test_bound_default_priority_and_replacement() -> None:
+    def execute() -> str:
+        return "done"
+
+    async def ask(ctx: PolicyContext) -> ToolDecision:
+        return ToolDecision(action="ask")
+
+    action = FunctionTool(execute, default_policy=ask)
+    call = LLMToolCall(call_id="c", name="execute", arguments="{}")
+    assert (await evaluate_tool_policy(action, call)).action == "ask"
+    action.policies.append(lambda ctx: None)
+    action.default_policy = lambda ctx: ToolDecision(action="deny")
+    assert (await evaluate_tool_policy(action, call)).action == "deny"
+    assert (
+        await evaluate_tool_policy(action, call, default_policy=ask)
+    ).action == "ask"
+    action.default_policy = lambda ctx: None
+    with pytest.raises(ValueError, match="default_policy"):
+        await evaluate_tool_policy(action, call)
+    action.policies.append(lambda ctx: ToolDecision(action="allow"))
+    assert (await evaluate_tool_policy(action, call)).action == "allow"
+    action.policies.clear()
+    action.default_policy = None
+    assert (await evaluate_tool_policy(action, call)).action == "allow"
+
+
+async def test_legacy_tool_and_preparsed_arguments() -> None:
+    custom = _CustomProtocolTool("custom")
+    del custom.default_policy
+    call = LLMToolCall(call_id="c", name="custom", arguments="{}")
+    assert (await evaluate_tool_policy(custom, call)).action == "allow"
+    assert custom.parse_calls == 0
+    args = custom.parse_arguments(call)
+    seen = []
+
+    def policy(ctx: PolicyContext) -> ToolDecision:
+        seen.append(ctx.args)
+        return ToolDecision(action="ask")
+
+    def resolve(
+        values: dict[str, Any], context: Mapping[str, Any]
+    ) -> list[ToolOperation]:
+        seen.append(values)
+        return []
+
+    custom.operation_resolver = resolve
+    result = await evaluate_tool_policy(
+        custom, call, default_policy=policy, parsed_args=args
+    )
+    assert result.action == "ask"
+    assert custom.parse_calls == 1
+    assert len(seen) == 2 and all(value is args for value in seen)
+
+    def broken(ctx: PolicyContext) -> None:
+        raise ValueError("policy failure")
+
+    custom.policies = [broken]
+    with pytest.raises(ValueError, match="policy failure"):
+        await evaluate_tool_policy(custom, call, parsed_args=args)
+    assert custom.parse_calls == 1
 
 
 async def test_parse_arguments_native_values_errors_and_ainvoke_boundary() -> None:
@@ -175,6 +238,7 @@ async def test_tool_policy_binding_independence_dynamic_updates_and_custom_proto
         return path
 
     assert decorated.policies == []
+    assert decorated.default_policy is None
     assert decorated.operation_resolver is None
     decorated.operation_resolver = lambda args, ctx: [
         ToolOperation(action="file.read", resource=args["path"])

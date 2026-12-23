@@ -34,6 +34,7 @@ class _CustomTool:
         )
         self._reply = reply
         self.policies: list[ToolPolicy] = []
+        self.default_policy: ToolPolicy | None = None
         self.operation_resolver: OperationResolver | None = None
 
     @property
