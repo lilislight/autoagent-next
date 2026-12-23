@@ -492,16 +492,21 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 依据：DESIGN §11、§12、§12.1、§12.4，[专项维护需求](requirements/INVOCATION-RESULT-CONTEXT.md)。
 
-## DEC-042 — 通用 Invocation 级 Runtime Bindings（2026-12-23）
+## DEC-042 — 通用 Invocation 级 Runtime Bindings 与独立嵌套隔离（2026-12-23）
 
-**状态：负责人已确认设计，待实施验收。**
+**状态：负责人已确认设计及实施前审查对齐（基线 `81f91c4`），批准实施。**
 
-背景：同一份不可变 `WorkflowIR` 常被多个独立 `Invocation` 并发复用（例如多会话 Agent 或多租户编排）。现有 `Invocation.context` 是默认进入 `InvocationResult` 与 `checkpoint()` 的业务数据，不适合存放不可序列化的运行期外部对象（如 HTTP Provider、ToolSet、Mailbox 或服务句柄）；而为每次执行重编闭包 Workflow 会破坏 `WorkflowIR` 复用。
+背景：同一份不可变 `WorkflowIR` 常被多个独立 `Invocation` 并发复用（例如多会话 Agent 或多租户编排）。现有 `Invocation.context` 是默认进入 `InvocationResult` 与 `checkpoint()` 的业务数据，不适合存放不可序列化的运行期外部对象（如 HTTP Provider、ToolSet、Mailbox 或服务句柄）；而为每次执行重编闭包 Workflow 会破坏 `WorkflowIR` 复用。同时，实施前探针发现：在外层 Operator 同一 Task 内直接运行独立内层 `Invocation` 时，内层同步 Hook 与事件回调会经 `ContextVar` 看到外层活跃的 `RuntimeAPI`，引入 `bindings` 后会造成跨 Invocation 依赖串扰。
 
-决策：在 `Invocation.__init__`、`Invocation.load`、`Invocation.from_checkpoint` 增加可选 `bindings: Mapping[str, Any] | None = None`；在 `RuntimeAPI` 增加只读 `bindings` 属性。`bindings` 仅校验顶层为 `str`-keyed Mapping 并浅隔离顶层容器，值原样共享引用；严格排除在 `checkpoint()`、`InvocationResult`、`watch()`、`RuntimeEvent` 与 `UserEvent` 之外，在 `unload()` 与终态立即释放。同步 Hook 保持不访问 `RuntimeAPI`。Core 不管理绑定对象的打开/关闭生命周期，不提供依赖注入框架或服务注册表。
+决策：
+- 在 `Invocation.__init__`、`Invocation.load`、`Invocation.from_checkpoint` 增加可选 `bindings: Mapping[str, Any] | None = None`；在 `RuntimeAPI` 增加只读 `bindings` 属性。`bindings` 仅校验顶层为 `str`-keyed Mapping 并浅隔离顶层容器，值原样共享引用。
+- 延续 `DEC-036` R13：普通同步 Hook 与非流式阶段 `UserEventMapper` 不获得 `RuntimeAPI`；有效流式 Segment 内的 `StreamReducer`、`chunk` Mapper 与 `chunk` Handler 保留既有 `RuntimeAPI` 可见性并可读 `bindings`（仍禁止 `suspend()`，不做逐 Chunk 权限切换）；Hook/Event Context 不新增 `bindings` 字段。
+- 独立嵌套 `Invocation` 严格隔离外层 `RuntimeAPI` 与 `bindings`：在构造初始化、驱动、控制/响应及状态管理边界内临时隔离外层 `ContextVar` 并在退出（含异常/取消）后恢复；内层未传 `bindings` 时为空映射，不继承外层；`result`/`watch()` 只读观察不遮蔽调用方 `RuntimeAPI`。普通同 Task 函数调用、`await` 与编译展开 `SubWorkflow` 保持共享。
+- 隔离边界限定于 Core 自身自动行为：Core 不自动将 `bindings` 采集或发布至 `Context`、`Result`、`Checkpoint`、`Watch` 与两类 Event；开发者主动将其作为业务值传递时遵守既有原生数据契约（`DEC-027`/`DEC-029`）。
+- 权限失效与引用释放分离：由 `RuntimeState` 持有驻存期权威绑定，Segment/Slot 退出、`unload()` 及终态及时解除引用，避免过期 `RuntimeAPI`、`Suspension` 或派生 Task 间接滞留绑定对象；Core 不管理绑定对象的打开/关闭生命周期，不提供 DI 框架或服务注册表。
 
-原因：清晰分离「可持久化业务状态（`Context`）」与「进程内活体依赖（`Bindings`）」，最小化 Core 变更且保持热路径零额外开销与零第三方依赖，满足上层 `autoagent-agent` 及任意自定义 Workflow 的实例级依赖注入需求。
+原因：清晰分离「可持久化业务状态（`Context`）」与「进程内活体依赖（`Bindings`）」，消除嵌套独立 Invocation（如 Sub-Agent 工具）的跨实例串扰隐患，同时在最小改动下保持结构轻量与零第三方依赖。
 
-后果：延续 `DEC-011`、`DEC-021`、`DEC-038`、`DEC-041`，不改变 Checkpoint 结构版本与既有执行/控制/观测语义。外部负责在 `load`/`from_checkpoint` 时重新绑定运行期对象，并自行管理其资源关闭。
+后果：延续 `DEC-011`、`DEC-021`、`DEC-027`、`DEC-036` R13、`DEC-038`、`DEC-041`，不改变 Checkpoint 结构版本与既有核心控制/调度语义。外部负责在 `load`/`from_checkpoint` 时重新绑定运行期对象并自行管理其资源关闭。
 
 依据：DESIGN §7、§9、§12.4，[专项维护需求](requirements/RUNTIME-BINDINGS.md)。

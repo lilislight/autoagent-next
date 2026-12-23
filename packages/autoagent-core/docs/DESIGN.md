@@ -197,7 +197,7 @@ TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocat
 Invocation 是公开执行实体，Runtime 是内部协调机制；Core 不提供公开多 Invocation Runtime Manager。
 
 - 创建时接受 Workflow 或 WorkflowIR、输入、初始 Context、可选结构 entry 和 invocation_id。校验创建协议并取得业务数据所有权，不递归复制或校验业务值；生成 ID 或使用调用方 ID。创建不启动执行或后台 Task。区分无输入与显式 None。
-- 创建、加载及从 Checkpoint 构建时均可接收可选 `bindings: Mapping[str, Any] | None = None`（仅校验顶层 `str` 键并浅隔离顶层容器，值原样借用）。`bindings` 用于传递进程内外部运行期对象，不进入 `InvocationResult`、`watch()`、`RuntimeEvent`、`UserEvent` 或 `checkpoint()`；在 `unload()` 与终态立即释放，Core 不负责调用其清理方法。
+- 创建、加载及从 Checkpoint 构建时均可接收可选 `bindings: Mapping[str, Any] | None = None`（仅校验顶层 `str` 键并浅隔离顶层容器，值原样借用）。`bindings` 用于传递进程内外部运行期对象，Core 不自动将其采集、记录或发布至 `Context`、`InvocationResult`、`watch()`、`RuntimeEvent`、`UserEvent` 或 `checkpoint()`（开发者主动作为业务值传递时遵守既有原生业务数据契约）；在 `unload()` 与终态立即释放，Core 不负责调用其清理方法。
 - 第一次 drive 绑定 owning event loop；同一 live Invocation 不提供直接跨线程/跨 loop 操作。独立 Invocation 可在不同 loop/Worker 上由外部驱动。
 - 一次只允许一个 active drive，调用方持有 drive 生命周期；Core 不创建需要外部管理的 Invocation 级 detached background task。
 - RuntimeState 持有唯一权威逻辑状态：生命周期、依赖和 Scope、Context、必要当前执行进度、有效挂起与待消费响应、累计提交出口和真实确认错误。不将内部状态直接暴露为可变对象。
@@ -267,7 +267,7 @@ run/pause/cancel/resume 等待真实稳定边界结果，而非仅 ACK；respond
 
 ## 9. Runtime API、Suspend 与 Continuation
 
-普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。同一有效流式 Segment/Task 的 Reducer、Chunk Mapper/Event Handler 保留当前 RuntimeAPI 可见性；流式 Segment 始终不能 Suspend，不增加逐 Chunk 的访问隔离。`RuntimeAPI.bindings` 以只读 `Mapping[str, Any]` 返回当前 Invocation 的运行时绑定（未配置时为空映射），遵守与 `RuntimeAPI.current()` / `suspend()` 相同的活跃 Segment 与 Task 归属校验；流式 Segment 内可读 `bindings`。同步 Hook 与 `UserEventMapper` 仍不访问 `RuntimeAPI`。
+普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。同一有效流式 Segment/Task 的 Reducer、Chunk Mapper/Event Handler 保留当前 RuntimeAPI 可见性（可读 `bindings`）；流式 Segment 始终不能 Suspend，不增加逐 Chunk 的访问隔离。`RuntimeAPI.bindings` 以只读 `Mapping[str, Any]` 返回当前 Invocation 的运行时绑定（未配置时为空映射），遵守与 `RuntimeAPI.current()` / `suspend()` 相同的活跃 Segment 与 Task 归属校验，且不在过期 RuntimeAPI、Suspension 或派生 Task 上滞留绑定集合引用（已合法取得的映射与对象引用不事后撤销）。普通同步 Hook（InputMapping/OutputBinding/Condition/Aggregation）与非流式阶段 UserEventMapper 不获得 RuntimeAPI，Hook/Event Context 不新增 bindings 字段。独立创建并执行的嵌套 Invocation 与外层 RuntimeAPI 及 bindings 严格隔离（构造初始化、驱动、控制/响应及状态管理边界内临时隔离外层上下文并正常/异常恢复；内层不继承外层 bindings；result/watch 只读观察不遮蔽调用方上下文）；编译展开的 SubWorkflow 属于同一 Invocation，共享其 bindings。
 
 ```python
 def prepare(value: int) -> Suspension:
