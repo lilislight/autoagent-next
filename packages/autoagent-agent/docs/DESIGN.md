@@ -30,7 +30,7 @@
 | Context Engineering (`context`) | 对话历史、Prompt/Request 构建、预算、压缩、工具输出、记忆与缓存策略 |
 | Agent Orchestration (`orchestration`) | 基于 Core 组合 LLM、Tool、Policy、Context、审批、Agent Loop、Plan 与多 Agent 交互 |
 
-此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 4.1 FileTools 已验收，Phase 4.2 CommandTools 已独立验收，独立 Environment 暂缓；其他预定义工具按需增补，Phase 5 MCP Integration 已独立验收，Phase 6 Skills 已独立验收，Context Engineering 至 Orchestration 仍仅确定功能边界与方向。不预建空目录或未使用的抽象。实现顺序见 ROADMAP。
+此前五部分规划仅代表早期基础设施范围，现由上述九个功能域替代。Phase 1–8（Models、Providers、Tools & Policy、FileTools、CommandTools、MCP、Skills、Context Engineering & Mailbox、Agent Orchestration 及 Tool `default_policy` 增量）均已验收收口，独立 Environment、内置工具 Rules 及其他厂商协议/内置工具按需增量推进。不预建空目录或未使用的抽象。验收详情见 ROADMAP。
 
 ### 2.3 明确的非目标（宿主/产品层职责）
 
@@ -731,7 +731,7 @@ Phase 4.1 与 Phase 4.2 不实现 Rule Policy、内置 OperationResolver、审�
 
 ## 9. MCP Integration
 
-*状态：Phase 5 已独立验收（2026-12-14），详见 [最终验收](reviews/PHASE5-ACCEPTANCE.md)。*
+*状态：Phase 5 已独立验收（2026-12-14，见 [最终验收](reviews/PHASE5-ACCEPTANCE.md)）；批量策略与 `default_policy` 增量已验收（2026-12-24，提交 `b0c5b71`，见 [最终验收](reviews/TOOL-DEFAULT-POLICY-ACCEPTANCE.md)）。*
 
 直接采用官方 MCP Python SDK 2.x Client；本模块不是 MCP 客户端框架或管理平台。连接、协议协商、Stdio/Streamable HTTP/旧 SSE、认证与客户端回调由官方 SDK 实现；Host/Agent App 或调用者负责连接所有权及 context 生命周期、用户认证交互、Token 持久化、配置、启停、重连、工具刷新及权限。AutoAgent 借用已经连接的 Client，不创建/关闭连接、不修改配置或注册回调。
 
@@ -755,7 +755,7 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 11. 长对话历史与上下文工程（`context`）
 
-*状态：Phase 7 设计及实施前审查对齐已完成（2026-12-23，AD-024，覆盖 F3–F6），批准实施；详细契约与验收见 [PHASE7.md](requirements/PHASE7.md)。*
+*状态：Phase 7 已验收（2026-12-24，提交 `c32dde4`，AD-024），详见 [PHASE7.md](requirements/PHASE7.md) 与 [最终验收](reviews/PHASE7-ACCEPTANCE.md)。*
 
 `context` 子包独立于 Core Runtime 执行循环，提供四项正交能力：
 
@@ -778,9 +778,9 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 12. Core 集成与 Agent 编排（`orchestration`）
 
-*状态：Phase 8 设计及实施前审查对齐已完成（2026-12-23，AD-023、AD-025，覆盖 F3、F6–F10），前置依赖 Core `RUNTIME-BINDINGS`、Agent `TOOL-DEFAULT-POLICY` 与 `PHASE7`，详细契约与跨包验收见 [PHASE8.md](requirements/PHASE8.md)。*
+*状态：Phase 8 已验收（2026-12-24，最终提交 `73e7d2f`，AD-023、AD-025），详见 [PHASE8.md](requirements/PHASE8.md) 与 [最终验收](reviews/PHASE8-ACCEPTANCE.md)。*
 
-- **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态存放在 `Invocation.context`（`history_key`/`state_key`），天然随 `InvocationResult.context` 公开并随 `checkpoint()` 原子保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
+- **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态（公开 `AgentState`，含跨 `tools_execute` / 审批挂起边界的 `pending_response: LLMResponse | None`）存放在 `Invocation.context`（`history_key`/`state_key`），保证挂起 Checkpoint 仅含公开 Pydantic Model，天然随 `InvocationResult.context` 公开并随 `checkpoint()` 原子保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
 - **权限归属工具（AD-022）**：`AgentDeps` 仅承载 `tool_policy_context`，不持有默认工具权限；所有 `policies` 与 `default_policy` 直接挂在具体 `Tool` 上，运行期可原地更新。
 - **6 节点单回边拓扑（AD-025）**：`build_agent_workflow(...)` 生成可编译复用的静态图 `start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`，支持作为 `SubWorkflow` 嵌入自定义大工作流或通过自定义 `deps_key`/`history_key` 组合多 Agent。
   - `start`：自动执行 `repair_dangling_tool_calls` 并规范化本轮输入写入 `history`。

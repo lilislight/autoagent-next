@@ -136,7 +136,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 
 负责人确认工具的默认兜底权限（例如对动态加载的 MCP 工具默认要求 `ask`）应与工具规则一起直接绑定在具体 `Tool` 对象上，而不是配置在 Agent 编排依赖（`AgentDeps`）中。运行期间外部如需调整工具权限，直接修改 `ToolSet` 中具体 `Tool` 实例的 `policies` 或 `default_policy` 即可生效。
 
-为此对 Phase 3.3 与 Phase 5 做出最小增量调整（并经实施前审查对齐 F1、F2、F8）：`Tool` Protocol、`FunctionTool` 与 `MCPTool` 新增可变属性 `default_policy: ToolPolicy | None = None`；`load_mcp_tools` 在入口一次性物化 `policies`（兼容生成器与跨分页）并批量绑定至各工具（每个工具持有独立列表）；`evaluate_tool_policy(..., default_policy=..., parsed_args=...)` 保留单次调用覆写参数，缺省时通过 `getattr(tool, "default_policy", None)` 安全读取以向后兼容旧自定义 `Tool`，并支持传入预解析 `parsed_args` 使上层可准确区分模型参数错误与策略异常。`ToolSet` 保持纯集合不变。历史 `PHASE3.3.md`、`PHASE5.md` 保留原貌，增量契约见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)。
+为此对 Phase 3.3 与 Phase 5 做出最小增量调整（并经实施前审查对齐 F1、F2、F8）：`Tool` Protocol、`FunctionTool` 与 `MCPTool` 新增可变属性 `default_policy: ToolPolicy | None = None`；`load_mcp_tools` 在入口一次性物化 `policies`（兼容生成器与跨分页）并批量绑定至各工具（每个工具持有独立列表）；`evaluate_tool_policy(..., default_policy=..., parsed_args=...)` 保留单次调用覆写参数，缺省时通过 `getattr(tool, "default_policy", None)` 安全读取以向后兼容旧自定义 `Tool`，并支持传入预解析 `parsed_args` 使上层可准确区分模型参数错误与策略异常。`ToolSet` 保持纯集合不变。历史 `PHASE3.3.md`、`PHASE5.md` 保留原貌，增量契约见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)。已于 2026-12-24 验收（提交 `b0c5b71`，见 [最终验收](reviews/TOOL-DEFAULT-POLICY-ACCEPTANCE.md)）。
 
 ## AD-023 — 工作历史归 Invocation.context，活体依赖归 Core Runtime Bindings（2026-12-23）
 
@@ -148,7 +148,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 - **活体运行期依赖归强类型 `AgentDeps` + Core `Runtime Bindings`**：通过 Core 新增的通用 `Invocation(..., bindings={"agent": deps})` 与 `RuntimeAPI.current().bindings` 注入 `AgentDeps`（涵盖 `provider`、`model`、`instructions`、`tools`、`skills`、`tool_policy_context`、`mailbox`、`context_injectors`、`compactor`、`max_steps`、`output_contract`、`stop_checker`），替代字符串键异步资源查询，保持 `WorkflowIR` 可跨会话并发复用且不污染 Checkpoint。
 - **Session 管理、运行驱动、单会话并发防重入与持久化归还 Host**：SDK 不提供内置 `AgentSession.run()` 或内存并发锁，仅提供无状态的 Context 读写辅助函数（`agent_initial_context`/`extract_agent_history`）。
 
-详见 DESIGN §11–12、[PHASE8.md](requirements/PHASE8.md) 及 Core [RUNTIME-BINDINGS.md](../../autoagent-core/docs/requirements/RUNTIME-BINDINGS.md)。
+详见 DESIGN §11–12、[PHASE8.md](requirements/PHASE8.md) 及 Core [RUNTIME-BINDINGS.md](../../autoagent-core/docs/requirements/RUNTIME-BINDINGS.md)。已于 2026-12-24 随 Phase 8 验收（最终提交 `73e7d2f`，见 [最终验收](reviews/PHASE8-ACCEPTANCE.md)）。
 
 ## AD-024 — 上下文工程分离 ContextInjector、两级 ContextCompactor 与 Mailbox（2026-12-23）
 
@@ -158,7 +158,7 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 - **`DefaultContextCompactor`**：采用记录 `ephemeral_tokens` 的 `TokenAnchor` 增量估算（$O(\Delta)$ 且不重复计费临时注入），支持窗口预算、绝对预算与关闭模式，区分软目标（`target_ratio=0.30`）与硬上限（`input_limit`）；采用两级压缩——Level 1 零 LLM 成本裁剪保护窗口之外的大段旧工具输出/媒体；Level 2 沿用 V2 `DEFAULT_COMPACTION_PROMPT` 与分批增量滚雪球摘要，保护末尾最新用户消息与 `protected_tail_items`，以每轮模型输出及其闭合工具批次切分原子交互单元（绝不拆散 `tool_call`/`tool_result` 与 `LLMReasoning.native`），压缩后直接替换工作历史（`AD-020`）。
 - **`Mailbox`**：借鉴 V2 Signal 语义提供有界多通道收件箱（`Mailbox` Protocol 含非破坏性 `peek()` + `InMemoryMailbox`），统一承接运行中用户 Steering 插话与多 Agent 异步通信，不入侵 Core `SystemCommand`。
 
-详见 DESIGN §11、[PHASE7.md](requirements/PHASE7.md)。
+详见 DESIGN §11、[PHASE7.md](requirements/PHASE7.md)。已于 2026-12-24 验收（提交 `c32dde4`，见 [最终验收](reviews/PHASE7-ACCEPTANCE.md)）。
 
 ## AD-025 — 六节点单回边 Agent Workflow、结构化输出修复与统一完成闸门（2026-12-23）
 
@@ -169,4 +169,4 @@ Phase 4.2 合并命令与进程管理为普通 CommandTools，直接绑定 execu
 - `tools_execute` 复用 Core `Map` 与 `Suspension/Continuation` 完成并发执行与工具级审批；先独立解析参数分离模型参数错误与策略异常，审批挂起保存可序列化 `PendingToolApproval(call, definition_hash)`，恢复时校验工具存在、定义哈希未变且当前策略不为 `deny`；
 - `evaluate_completion` 作为全图唯一循环闸门与唯一 Back Edge 起点，按统一优先级依次处理：① `max_steps` 上限（未执行 `tool_calls` 自动补齐 `[Not executed: maximum step limit reached]` 后正常路由至 `finish` 返回 `AgentOutput(parsed=None, stop_reason="max_steps")`，确保正常终态历史闭合）；② 两条分支统一先非消费窥视 `mailbox.has_pending()`；③ 工具分支自定义 `StopChecker`；④ 无工具分支 `OutputContract` 结构化输出校验与有限次自动打回修复（耗尽抛 `OutputValidationError`）及自定义 `StopChecker`。
 
-详见 DESIGN §12、[PHASE8.md](requirements/PHASE8.md)。
+详见 DESIGN §12、[PHASE8.md](requirements/PHASE8.md)。已于 2026-12-24 验收（初版 `9a43fc2`，审查修复 `73e7d2f` 将等待工具的模型响应收敛为公开 `AgentState.pending_response`，见 [最终验收](reviews/PHASE8-ACCEPTANCE.md)）。

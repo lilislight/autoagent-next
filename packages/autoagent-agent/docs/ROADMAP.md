@@ -20,9 +20,9 @@
 | 4 | Environment & Built-in Tools | 否（基础能力） | 4.1 File Tools 已验收（2026-12-14）；4.2 CommandTools 已独立验收（2026-12-14）；Rules 与独立 Environment 暂缓 |
 | 5 | MCP Integration | 否（基础接入） | 已独立验收（2026-12-14） |
 | 6 | Skills | 否（独立资源访问） | 已独立验收（2026-12-14） |
-| 3 / 5 增量 | Tool `default_policy` 归属调整 | 否 | 需求审查对齐完成（2026-12-23，F1/F2/F8），批准实施：[TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md) |
-| 7 | Context Engineering & Mailbox | 否 | 需求审查对齐完成（2026-12-23，F3–F6），批准实施：[PHASE7.md](requirements/PHASE7.md) |
-| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS`） | 需求审查对齐完成（2026-12-23，F3/F6–F10），待 Core 同步及 Phase 7 验收后实施：[PHASE8.md](requirements/PHASE8.md) |
+| 3 / 5 增量 | Tool `default_policy` 归属调整 | 否 | 已验收（2026-12-24，提交 `b0c5b71`）：[最终验收](reviews/TOOL-DEFAULT-POLICY-ACCEPTANCE.md) |
+| 7 | Context Engineering & Mailbox | 否 | 已验收（2026-12-24，提交 `c32dde4`）：[最终验收](reviews/PHASE7-ACCEPTANCE.md) |
+| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS` 已验收） | 已验收（2026-12-24，最终提交 `73e7d2f`）：[最终验收](reviews/PHASE8-ACCEPTANCE.md) |
 
 Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 Phase 5 上下文已分别调整为 Phase 8 和 Phase 7；新的 Phase 4–6 对应 Harness 能力。历史文档保留当时编号与语义。
 
@@ -75,20 +75,19 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 
 ### Phase 3.3 / 5 增量 — Tool `default_policy` 归属调整
 
-- **目标**：将 `default_policy` 属性直接归属至 `Tool` Protocol、`FunctionTool` 与 `MCPTool`，`load_mcp_tools` 支持批量绑定 `policies`/`default_policy`，`evaluate_tool_policy` 保留显式覆写参数并在缺省时回退 `tool.default_policy`。
-- **状态**：需求已确认（2026-12-23），待实现与验收。详见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)、DESIGN §6/§9、AD-022。
+- **目标**：将 `default_policy` 属性直接归属至 `Tool` Protocol、`FunctionTool` 与 `MCPTool`，`load_mcp_tools` 在入口一次性物化 `policies` 并为各工具独立复制列表，`evaluate_tool_policy` 保留显式覆写、通过 `getattr` 向后兼容旧工具并支持预解析 `parsed_args`。
+- **状态**：**已验收（2026-12-24，负责人确认）**，代码基线 `b0c5b71`；本地基础/隔离各 91 passed、双 extra 全仓 997 passed，[三平台 CI #51408097743](https://github.com/lilislight/autoagent-next/actions/runs/51408097743) 全部通过。详见 [TOOL-DEFAULT-POLICY.md](requirements/TOOL-DEFAULT-POLICY.md)、[实施报告](reports/REPORT-TOOL-DEFAULT-POLICY.md)、[最终验收](reviews/TOOL-DEFAULT-POLICY-ACCEPTANCE.md)、DESIGN §6/§9、AD-022。
 
 ### Phase 7 — Context Engineering & Mailbox
 
-- **目标**：实现历史结构工具（`TokenAnchor`、原子单元切分、工具配对校验与 `repair_dangling_tool_calls`）、函数式 `ContextInjector`、两级 `DefaultContextCompactor`（Level 1 旧工具结果裁剪 + Level 2 V2 分批增量 LLM 摘要，`target_ratio=0.30`）以及统一多通道 `Mailbox` / `InMemoryMailbox`。
+- **目标**：实现历史结构工具（`TokenAnchor`、每轮工具批次闭合原子单元切分、工具配对校验与 `repair_dangling_tool_calls`）、函数式 `ContextInjector`、两级 `DefaultContextCompactor`（Level 1 旧工具结果裁剪 + Level 2 V2 分批增量 LLM 摘要，`target_ratio=0.30`）以及统一多通道 `Mailbox` / `InMemoryMailbox`（含非破坏性 `peek()`）。
 - **约束**：不依赖未完工 Core 能力，不承担宿主 Session 生命周期、并发控制或数据库持久化；按 AD-013 独立包测试。
-- **状态**：需求已确认（2026-12-23），待实现与验收。详见 [PHASE7.md](requirements/PHASE7.md)、DESIGN §11、AD-024。
+- **状态**：**已验收（2026-12-24，负责人确认）**，代码基线 `c32dde4`；Context 专项 41 passed、Agent 基础/隔离各 132 passed、双 extra 全仓 1038 passed，`examples/context.py` 与构建通过；Linux/Windows 经 [CI #51409545242](https://github.com/lilislight/autoagent-next/actions/runs/51409545242) 通过，macOS 随后经 Phase 8 完整三平台 [CI #51487795410](https://github.com/lilislight/autoagent-next/actions/runs/51487795410) 全绿复验。详见 [PHASE7.md](requirements/PHASE7.md)、[实施报告](reports/REPORT-PHASE7-CONTEXT.md)、[最终验收](reviews/PHASE7-ACCEPTANCE.md)、DESIGN §11、AD-024。
 
 ### Phase 8 — Agent Orchestration
 
-- **目标**：基于 Core `Runtime Bindings` 与 6 节点单回边拓扑（`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> finish`）交付 `AgentDeps`、`OutputContract` 自动修复、`StopChecker`、并发工具审批挂起/恢复、`UserEvents` 映射与 `SubWorkflow` 组合能力，在根 `tests/` 建立完整跨包端到端测试（AD-013）。
-- **前置依赖**：Core `RUNTIME-BINDINGS` 验收合入 `main` 并同步 `agent-rebuild`；Agent `TOOL-DEFAULT-POLICY` 与 `PHASE7` 已验收。
-- **状态**：需求已确认（2026-12-23），待前置依赖就绪后实现与验收。详见 [PHASE8.md](requirements/PHASE8.md)、DESIGN §12、AD-023/025。
+- **目标**：基于已验收 Core `Runtime Bindings`（`0cdc526`）与 6 节点单回边拓扑（`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> finish`）交付 `AgentDeps`、`OutputContract` 自动修复、`StopChecker`、并发工具审批挂起/恢复（含 `PendingToolApproval` 定义哈希与策略重检）、`UserEvents` 映射与 `SubWorkflow` 组合能力，在根 `tests/` 建立完整跨包端到端测试（AD-013）。
+- **状态**：**已验收（2026-12-24，负责人确认）**，初版实现 `9a43fc2`，审查修复 `73e7d2f`（移除私有 `_AwaitingTools` 子类，收敛为公开 `AgentState.pending_response` 并补充 JSON 往返恢复回归）。本地 Agent 基础/隔离各 132 passed、根编排 `tests/test_agent_workflow.py` 36 passed、全仓基础 1055 passed、双 extra 全仓 1097 passed / 1 skipped，`examples/agent_workflow.py`、Ruff lint/format 与 sdist/wheel 构建通过；初版 [完整三平台 CI #51487795410](https://github.com/lilislight/autoagent-next/actions/runs/51487795410)（Linux/macOS/Windows）与 Intel macOS [Run #51488066647](https://github.com/lilislight/autoagent-next/actions/runs/51488066647) 全绿，审查修复 [Run #51507421491](https://github.com/lilislight/autoagent-next/actions/runs/51507421491) / [#51507568459](https://github.com/lilislight/autoagent-next/actions/runs/51507568459) Linux 与 Windows 通过（macOS 排队中，因纯 Pydantic 公开字段收敛获负责人验收）。详见 [PHASE8.md](requirements/PHASE8.md)、[实施报告](reports/REPORT-PHASE8-ORCHESTRATION.md)、[最终验收](reviews/PHASE8-ACCEPTANCE.md)、DESIGN §12、AD-023/025。
 
 ## 5. 下一步
 
@@ -96,4 +95,5 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
 3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围已收口，其他工具按需增补。Core timing correctness 已同步；最新 Skills 修复矩阵三平台通过，但历史 Windows Stream 间歇性超时仍由 Core 负责人独立分析，不以重跑通过代替根因修复。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
 4. Phase 5 已独立验收（代码基线 81bea5c）；Phase 6 已独立验收（代码基线 a388abb），当前 Phase 1–6 基础范围已收口。最新三平台矩阵 Run 49319764080 全部通过；Linux 双 extra 全仓 976 passed, 1 skipped。
-5. 2026-12-23 负责人已确认 Core `RUNTIME-BINDINGS`、Agent `TOOL-DEFAULT-POLICY`、Phase 7 与 Phase 8 详细设计与需求文档（AD-022–025）。按顺序推进：① Core 实施验收 `RUNTIME-BINDINGS` 并经 `main` 同步；② Agent 实施验收 `TOOL-DEFAULT-POLICY` 与 `PHASE7`；③ 实施验收 `PHASE8` 及根 `tests/` 跨包端到端测试。
+5. 2026-12-24 负责人确认正式验收 `TOOL-DEFAULT-POLICY`（`b0c5b71`）、Phase 7（`c32dde4`）与 Phase 8（`9a43fc2` / 审查修复 `73e7d2f`），`autoagent-agent` 计划内 Phase 1–8 v1 功能域全部收口，授权将 `agent-rebuild` 合入 `main`。
+6. 后续开发重心转入 `autoagent-host` 与上层应用集成；`autoagent-agent` 转入稳定维护与按需增量模式（真实远端模型联调、更多协议 Adapter、Embedding Provider、内置工具 Rules / Environment 等按实际需求推进）。
