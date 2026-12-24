@@ -58,3 +58,11 @@ We doubled 21. (1 model calls)
 **[同一实现提交的完整三平台运行 51487795410](https://github.com/lilislight/autoagent-next/actions/runs/51487795410) 通过**。使用默认矩阵与 Python 3.12，[Linux](https://github.com/lilislight/autoagent-next/actions/runs/51487795410/job/159115817078)、[macOS](https://github.com/lilislight/autoagent-next/actions/runs/51487795410/job/159115817583)、[Windows](https://github.com/lilislight/autoagent-next/actions/runs/51487795410/job/159115817550) 均成功。macOS 日志确认 Agent 基础包 132 通过、43 跳过，包含 Phase 7 回归，Phase 8 根测试 36 通过，示例输出符合预期，MCP、Skills 与 Core 分别 7、40、887 通过。
 
 默认 macOS 任务排队期间，另用仅调整手动运行选项的提交 `f228787` 执行了[Intel macOS、Linux 与 Windows 复验](https://github.com/lilislight/autoagent-next/actions/runs/51488066647)，全部通过。交付时移除临时选项，工作流与已通过默认矩阵的 `9a43fc2` 一致。
+
+## 审查修复 · 2026-12-24
+
+`73e7d2f` 删除上文提到的私有子类 `_AwaitingTools`，改用公开 `AgentState.pending_response` 保存等待工具批次的模型响应。完成判断时将清空该字段与修复计数更新合并提交，新 Turn 默认从空值开始，未新增 Context 键。
+
+并行审批回归在原实现上复现了类型不符。修复后将挂起 Checkpoint 的状态经 `AgentState.model_validate_json(state.model_dump_json())` 往返并替换，恢复双审批成功，下一轮准备请求时及终态均确认字段为空。验证范围为该状态字段所在的公开模型，未测试整个 Checkpoint 的跨进程传输。
+
+本地基础包与隔离包各 132 通过、43 跳过，全仓 1055 通过、43 跳过。启用 mcp 和 skills 后全仓 1097 通过、1 跳过。Ruff lint、格式检查（62 个文件）、wheel 与 sdist 构建、离线示例均通过。 [GitHub Actions](https://github.com/lilislight/autoagent-next/actions/runs/51507421491) 与[同提交复验](https://github.com/lilislight/autoagent-next/actions/runs/51507568459) 的 Linux、Windows 均通过，记录时 macOS 仍在排队。
