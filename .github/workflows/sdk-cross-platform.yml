@@ -56,6 +56,10 @@ jobs:
           uv run python packages/autoagent-agent/examples/file_tools.py
           uv run python packages/autoagent-agent/examples/commands.py
           uv run python packages/autoagent-agent/examples/context.py
+          uv run python packages/autoagent-agent/examples/agent_workflow.py
+
+      - name: Run Agent and Core end-to-end tests
+        run: uv run --locked pytest -rs tests
 
       - name: Run Agent MCP tests and example (with mcp extra)
         run: |
@@ -79,7 +83,7 @@ jobs:
           uv run --locked --all-packages --exact pytest -rs
           uv run --locked --all-packages --extra mcp --extra skills pytest -rs
           uv run ruff check .
-          uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples packages/autoagent-agent/benchmarks packages/autoagent-core/src packages/autoagent-core/tests
+          uv run ruff format --check packages/autoagent-agent/src packages/autoagent-agent/tests packages/autoagent-agent/examples packages/autoagent-agent/benchmarks packages/autoagent-core/src packages/autoagent-core/tests tests
 
       - name: Build Agent and verify wheel and sdist Skills metadata
         if: matrix.os == 'ubuntu-latest'
