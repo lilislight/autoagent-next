@@ -494,7 +494,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-042 — 通用 Invocation 级 Runtime Bindings 与独立嵌套隔离（2026-12-23）
 
-**状态：负责人已确认设计及实施前审查对齐（基线 `81f91c4`），批准实施。**
+**状态：已验收（2026-12-23 负责人确认，源码提交 `0cdc526`）。见 [最终验收](reviews/RUNTIME-BINDINGS-ACCEPTANCE.md)。**
 
 背景：同一份不可变 `WorkflowIR` 常被多个独立 `Invocation` 并发复用（例如多会话 Agent 或多租户编排）。现有 `Invocation.context` 是默认进入 `InvocationResult` 与 `checkpoint()` 的业务数据，不适合存放不可序列化的运行期外部对象（如 HTTP Provider、ToolSet、Mailbox 或服务句柄）；而为每次执行重编闭包 Workflow 会破坏 `WorkflowIR` 复用。同时，实施前探针发现：在外层 Operator 同一 Task 内直接运行独立内层 `Invocation` 时，内层同步 Hook 与事件回调会经 `ContextVar` 看到外层活跃的 `RuntimeAPI`，引入 `bindings` 后会造成跨 Invocation 依赖串扰。
 

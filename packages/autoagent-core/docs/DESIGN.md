@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context 均已验收。当前正式 Core 源码验收提交为 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`（生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`，2026-12-17 负责人确认）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议。DEC-042 规划通用 Invocation 级 Runtime Bindings（待实施验收），用于向 Operator 传递不进入 Result、Event 与 Checkpoint 的进程内运行期对象引用。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context、Invocation Runtime Bindings 均已验收。当前正式 Core 源码验收提交为 `0cdc526`（2026-12-23 负责人确认；此前基线 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议；DEC-042 确立通用 Invocation 级 Runtime Bindings 与独立嵌套 Invocation 隔离边界（已验收），用于向 Operator 传递不自动进入 Result、Event 与 Checkpoint 的进程内运行期对象引用。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
