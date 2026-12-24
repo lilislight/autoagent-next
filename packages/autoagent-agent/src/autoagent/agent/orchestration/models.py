@@ -124,6 +124,7 @@ class AgentState(Model):
     output_repairs: int = 0
     last_usage: LLMUsage | None = None
     token_anchor: TokenAnchor | None = None
+    pending_response: LLMResponse | None = None
 
 
 class AgentOutput(Model):

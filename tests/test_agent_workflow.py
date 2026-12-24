@@ -26,6 +26,7 @@ from autoagent.agent.models import (
 )
 from autoagent.agent.orchestration import (
     AgentDeps,
+    AgentState,
     OutputContract,
     StopDecision,
     ToolApprovalRequest,
@@ -253,10 +254,20 @@ async def test_parallel_approval_checkpoint_and_event_order(server):
     checkpoint = inv.checkpoint()
     inv.unload()
     assert "bindings" not in checkpoint
+    state = checkpoint["context"]["agent_state"]
+    assert type(state) is AgentState
+    assert state.pending_response is not None
+    restored_state = AgentState.model_validate_json(state.model_dump_json())
+    assert restored_state == state
+    checkpoint["context"]["agent_state"] = restored_state
+
+    def check_next_request(ctx):
+        assert ctx.context["agent_state"].pending_response is None
+
     restored = Invocation.from_checkpoint(
         ir,
         checkpoint,
-        bindings={"agent": replace(deps)},
+        bindings={"agent": replace(deps, context_injectors=[check_next_request])},
         user_event_handler=events.append,
     )
     final = await restored.resume(
@@ -266,6 +277,7 @@ async def test_parallel_approval_checkpoint_and_event_order(server):
         }
     )
     assert output(final).steps == 2 and log == ["allowed", "work", "work"]
+    assert final.context["agent_state"].pending_response is None
     assert [x.call_id for x in results(final)] == [f"call-{i}" for i in range(4)]
     assert [x.is_error for x in results(final)] == [False, True, False, False]
     assert (

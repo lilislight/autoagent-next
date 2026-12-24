@@ -99,12 +99,6 @@ class _Reply:
         return self.response.tool_calls
 
 
-class _AwaitingTools(AgentState):
-    """Carry the authoritative response across the Map and approval checkpoints."""
-
-    response: LLMResponse
-
-
 @dataclass
 class _Completion:
     response: LLMResponse
@@ -429,7 +423,7 @@ def build_agent_workflow(
                     ephemeral_tokens=reply.ephemeral_tokens,
                 )
         if reply.tool_calls and state.step < state.max_steps:
-            state = _AwaitingTools(**dict(state), response=response)
+            state.pending_response = response
         return ContextPatch(
             set={history_key: [*history, *response.output], state_key: state}
         )
@@ -458,7 +452,9 @@ def build_agent_workflow(
         state = ctx.context[state_key]
         from_tools = "tools_to_evaluate" in ctx.incoming
         response = (
-            state.response if from_tools else ctx.incoming["llm_to_evaluate"].response
+            state.pending_response
+            if from_tools
+            else ctx.incoming["llm_to_evaluate"].response
         )
         return StopCheckContext(
             response,
@@ -476,15 +472,13 @@ def build_agent_workflow(
         done = ctx.output
         state = ctx.context[state_key]
         patch = {}
-        if isinstance(state, _AwaitingTools):
-            state = AgentState(
-                **{name: getattr(state, name) for name in AgentState.model_fields}
-            )
-            patch[state_key] = state
+        updates = {}
+        if state.pending_response is not None:
+            updates["pending_response"] = None
         if done.repair:
-            patch[state_key] = state.model_copy(
-                update={"output_repairs": state.output_repairs + 1}
-            )
+            updates["output_repairs"] = state.output_repairs + 1
+        if updates:
+            patch[state_key] = state.model_copy(update=updates)
         if done.feedback:
             patch[history_key] = [*ctx.context[history_key], *done.feedback]
         return ContextPatch(set=patch)
