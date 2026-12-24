@@ -9,6 +9,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      macos_intel:
+        description: Use an Intel macOS runner when ARM runners are unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,7 +28,7 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-latest
+          - ${{ inputs.macos_intel && 'macos-15-intel' || 'macos-latest' }}
           - windows-latest
         python-version:
           - "3.12"
