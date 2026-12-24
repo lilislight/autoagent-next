@@ -27,6 +27,7 @@ from ..scheduler.models import (
     ResolutionKey,
     SchedulerDelta,
 )
+from ..values import EMPTY_BINDINGS
 from .result import Observation, SuspensionID
 
 if TYPE_CHECKING:
@@ -120,6 +121,7 @@ class RuntimeState:
         self.parked_events_at_ns = 0
         self.entry = entry
         self.input = input_value
+        self.bindings: Mapping[str, Any] = EMPTY_BINDINGS
         self._context_data = context
         self.context: MappingProxyType[str, Any] = MappingProxyType(context)
         self.observation = Observation(workflow.exit_node_ids, self.context)
