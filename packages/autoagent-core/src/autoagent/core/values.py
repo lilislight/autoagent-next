@@ -1,21 +1,36 @@
-"""Prepare live Context top-level mappings and atomic OutputBinding patches."""
+"""Prepare invocation mappings and atomic OutputBinding patches."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
 from .errors import ContractError
+
+EMPTY_BINDINGS: Mapping[str, Any] = MappingProxyType({})
+
+
+def prepare_bindings(bindings: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Borrow the values and isolate the top-level binding names."""
+    if bindings is None:
+        return EMPTY_BINDINGS
+    data = _copy_mapping(bindings, "bindings")
+    return MappingProxyType(data) if data else EMPTY_BINDINGS
 
 
 def prepare_context(context: Mapping[str, Any] | None) -> dict[str, Any]:
     """Copy an Invocation's initial top-level live Context mapping without copying values."""
     if context is None:
         return {}
-    if not isinstance(context, Mapping):
-        raise ContractError("Invocation context must be a mapping.")
+    return _copy_mapping(context, "context")
+
+
+def _copy_mapping(source: Mapping[str, Any], name: str) -> dict[str, Any]:
+    if not isinstance(source, Mapping):
+        raise ContractError(f"Invocation {name} must be a mapping.")
     result: dict[str, Any] = {}
-    for key, value in context.items():
+    for key, value in source.items():
         if type(key) is not str:
             raise ContractError("Workflow mapping keys must be strings.")
         result[key] = value
