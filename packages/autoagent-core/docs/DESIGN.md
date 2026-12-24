@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context 均已验收。当前正式 Core 源码验收提交为 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`（生产源码树 `773db43b1061b767d4c5b88676fc46ab7a676b1d`，2026-12-17 负责人确认）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context、Invocation Runtime Bindings 均已验收。当前正式 Core 源码验收提交为 `0cdc526`（2026-12-23 负责人确认；此前基线 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议；DEC-042 确立通用 Invocation 级 Runtime Bindings 与独立嵌套 Invocation 隔离边界（已验收），用于向 Operator 传递不自动进入 Result、Event 与 Checkpoint 的进程内运行期对象引用。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -197,6 +197,7 @@ TimeoutPolicy 作用于 Attempt，不是整个 Node、单个 Segment 或 Invocat
 Invocation 是公开执行实体，Runtime 是内部协调机制；Core 不提供公开多 Invocation Runtime Manager。
 
 - 创建时接受 Workflow 或 WorkflowIR、输入、初始 Context、可选结构 entry 和 invocation_id。校验创建协议并取得业务数据所有权，不递归复制或校验业务值；生成 ID 或使用调用方 ID。创建不启动执行或后台 Task。区分无输入与显式 None。
+- 创建、加载及从 Checkpoint 构建时均可接收可选 `bindings: Mapping[str, Any] | None = None`（仅校验顶层 `str` 键并浅隔离顶层容器，值原样借用）。`bindings` 用于传递进程内外部运行期对象，Core 不自动将其采集、记录或发布至 `Context`、`InvocationResult`、`watch()`、`RuntimeEvent`、`UserEvent` 或 `checkpoint()`（开发者主动作为业务值传递时遵守既有原生业务数据契约）；在 `unload()` 与终态立即释放，Core 不负责调用其清理方法。
 - 第一次 drive 绑定 owning event loop；同一 live Invocation 不提供直接跨线程/跨 loop 操作。独立 Invocation 可在不同 loop/Worker 上由外部驱动。
 - 一次只允许一个 active drive，调用方持有 drive 生命周期；Core 不创建需要外部管理的 Invocation 级 detached background task。
 - RuntimeState 持有唯一权威逻辑状态：生命周期、依赖和 Scope、Context、必要当前执行进度、有效挂起与待消费响应、累计提交出口和真实确认错误。不将内部状态直接暴露为可变对象。
@@ -208,7 +209,7 @@ Invocation 是公开执行实体，Runtime 是内部协调机制；Core 不提�
 ### 8.1 公开契约
 
 ```text
-Invocation(workflow_or_ir, input=..., context=..., entry=..., invocation_id=...)
+Invocation(workflow_or_ir, input=..., context=..., bindings=..., entry=..., invocation_id=...)
     id
     result
     async run() -> InvocationResult
@@ -219,7 +220,8 @@ Invocation(workflow_or_ir, input=..., context=..., entry=..., invocation_id=...)
     watch() -> AsyncIterator[InvocationResult]
     checkpoint() -> dict[str, Any]
     unload() -> None
-    load(checkpoint, ...) -> Invocation / 原对象加载
+    load(checkpoint, ..., bindings=...) -> Invocation / 原对象加载
+  from_checkpoint(workflow_or_ir, checkpoint, ..., bindings=...) -> Invocation
 ```
 
 以上为概念形状，具体可选参数/类型以公开定义为准。构造提供 input，run 不再传 input。run 驱动 created、paused 或 suspended 到实际稳定边界；resume 原子接受响应并驱动或等待现有 drive；respond 同步接受响应，不启动 drive、不等待结算。result 为综合只读查询，watch 为其变化通知入口，不额外保留旧 status-only 查询。
@@ -265,7 +267,7 @@ run/pause/cancel/resume 等待真实稳定边界结果，而非仅 ACK；respond
 
 ## 9. Runtime API、Suspend 与 Continuation
 
-普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。同一有效流式 Segment/Task 的 Reducer、Chunk Mapper/Event Handler 保留当前 RuntimeAPI 可见性；流式 Segment 始终不能 Suspend，不增加逐 Chunk 的访问隔离。
+普通 Operator 均可从当前执行上下文获得 RuntimeAPI，不因未注册 Continuation 而失去访问权限。API 仅作用于当前 Segment/Attempt；同一 Task 内嵌套调用及普通 await 可使用，派生 Task 不自动取得该能力，过期 Segment 不可操作其他状态。不暴露可变 RuntimeState。同一有效流式 Segment/Task 的 Reducer、Chunk Mapper/Event Handler 保留当前 RuntimeAPI 可见性（可读 `bindings`）；流式 Segment 始终不能 Suspend，不增加逐 Chunk 的访问隔离。`RuntimeAPI.bindings` 以只读 `Mapping[str, Any]` 返回当前 Invocation 的运行时绑定（未配置时为空映射），遵守与 `RuntimeAPI.current()` / `suspend()` 相同的活跃 Segment 与 Task 归属校验，且不在过期 RuntimeAPI、Suspension 或派生 Task 上滞留绑定集合引用（已合法取得的映射与对象引用不事后撤销）。普通同步 Hook（InputMapping/OutputBinding/Condition/Aggregation）与非流式阶段 UserEventMapper 不获得 RuntimeAPI，Hook/Event Context 不新增 bindings 字段。独立创建并执行的嵌套 Invocation 与外层 RuntimeAPI 及 bindings 严格隔离（构造初始化、驱动、控制/响应及状态管理边界内临时隔离外层上下文并正常/异常恢复；内层不继承外层 bindings；result/watch 只读观察不遮蔽调用方上下文）；编译展开的 SubWorkflow 属于同一 Invocation，共享其 bindings。
 
 ```python
 def prepare(value: int) -> Suspension:
@@ -414,12 +416,12 @@ Checkpoint 用于外部显式保存、卸载与重新加载尚未完成的 Invoc
 - 仅允许在已完整结算的 created、paused、suspended 稳定边界创建 Checkpoint 或 Unload。Running/pausing/cancelling 及终态不支持；已有 Segment 级 Pause、响应接受及自然结算不变。不存在活跃 Handler/Hook/结算或正在发布的未完成边界；同步 Event Handler/Mapper 重入不能导出不一致状态。外部先调用已有 Pause 等控制取得稳定边界，Core 不为 Checkpoint 改变调度。
 - checkpoint/load 的同步结构提取或重建期间禁止同一目标 Invocation 接受新的执行控制、响应和状态管理操作（含递归 checkpoint/load）；在修改或交付前以 InvocationControlError 拒绝，成功/失败均释放临时管理标识。仅实际准入才算接受 async 控制；允许合法只读查询与其他 Invocation 的操作。外部 Event 消费和已有 Event Handler/Mapper 合法重入不受额外限制；不为用户业务对象修改或外部副作用提供事务回滚。
 - Invocation 是外部持有的对象，不等同 RuntimeState。Unload 解除 Core 对全部运行数据、Observation、Recorder、调度、业务值和物理资源的持有；仅允许保留身份及必要非运行配置，不持有替代 RuntimeState、完整 Result 或 Checkpoint。卸载不终止逻辑 Invocation，不改变 ID，不要求先保存，外部负责持久化、引用与生命周期。终态继续自动释放执行状态，按 DEC-041 保留最终 Result（含 Context），不创建终态 Checkpoint。
-- Load 支持原有已卸载对象恢复，以及外部在新进程由 Checkpoint 创建 Invocation。恢复原 Invocation ID、Suspension ID、保存时生命周期及精确逻辑进度，不调用已结算用户代码、不重新初始化已开始的调度、不产生创建/加载/卸载/Checkpoint 事件。Workflow/IR、两个 Event Handler 与 Runtime Event Level 由外部提供/绑定；不恢复旧 event loop 或物理资源。驻存期间既有 owner 约束不变；卸载后重新绑定执行环境。外部负责避免相同逻辑身份的并行驱动与历史冲突。
+- Load 支持原有已卸载对象恢复，以及外部在新进程由 Checkpoint 创建 Invocation。恢复原 Invocation ID、Suspension ID、保存时生命周期及精确逻辑进度，不调用已结算用户代码、不重新初始化已开始的调度、不产生创建/加载/卸载/Checkpoint 事件。Workflow/IR、两个 Event Handler、Runtime Event Level 与 bindings 由外部提供/绑定；不恢复旧 event loop 或物理资源。驻存期间既有 owner 约束不变；卸载后重新绑定执行环境。外部负责避免相同逻辑身份的并行驱动与历史冲突。
 - Checkpoint 保存 Workflow ID 和开发者声明的 Version；加载仅进行 ID/Version 匹配及必要格式、结构/引用一致性校验，不引入 Workflow Revision、Graph Fingerprint、代码哈希、自动迁移或兼容性推断。
 
 **最小可恢复逻辑状态**
 
-保存整个 Invocation 在稳定边界的必要逻辑状态：身份、入口与状态、尚需使用的 Input/Context/Output、固定 mapped input、Map 已完成结果和剩余进度、Unit/Attempt/Segment 与挂起/待消费续体响应、Retry 次序和预算、Occurrence/Scope/Ready/Runnable/Resolution/Boundary 及不能从剩余事实推导的 Loop/失败标记、累计公开 Outputs/Errors。保留有意义的顺序及 UNSET/None 等区别。只保留必要业务值；可无损重建的消费者计数、调度索引和 Scope 派生计数在加载时重建，不重跑用户代码。不保存 Workflow 定义/IR、Task/Coroutine/Future/Lock/Timer、Watch waiter、Event Handler 或外部 Codec、用户函数、已释放业务数据、事件历史或临时 Chunk/Reducer。RuntimeState 是唯一 live 状态，不维护镜像。
+保存整个 Invocation 在稳定边界的必要逻辑状态：身份、入口与状态、尚需使用的 Input/Context/Output、固定 mapped input、Map 已完成结果和剩余进度、Unit/Attempt/Segment 与挂起/待消费续体响应、Retry 次序和预算、Occurrence/Scope/Ready/Runnable/Resolution/Boundary 及不能从剩余事实推导的 Loop/失败标记、累计公开 Outputs/Errors。保留有意义的顺序及 UNSET/None 等区别。只保留必要业务值；可无损重建的消费者计数、调度索引和 Scope 派生计数在加载时重建，不重跑用户代码。不保存 Workflow 定义/IR、bindings、Task/Coroutine/Future/Lock/Timer、Watch waiter、Event Handler 或外部 Codec、用户函数、已释放业务数据、事件历史或临时 Chunk/Reducer。RuntimeState 是唯一 live 状态，不维护镜像。
 
 **Event 配置与时间连续性**
 

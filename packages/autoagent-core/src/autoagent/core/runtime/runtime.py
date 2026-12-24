@@ -58,9 +58,11 @@ from ..executor.unit import (
 from ..scheduler import dag, loop
 from ..scheduler.models import OccurrenceKey
 from ..scheduler.quiescence import check_quiescence
-from ..suspension import _current, _SlotAccess
+from ..suspension import _current, _isolated_invocation, _SlotAccess
 from ..user_events import UserEventHandler
 from ..values import (
+    EMPTY_BINDINGS,
+    prepare_bindings,
     prepare_context,
     prepare_context_patch,
 )
@@ -151,46 +153,49 @@ class Invocation:
         input: Any = UNSET,
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
+        bindings: Mapping[str, Any] | None = None,
         runtime_event_handler: RuntimeEventHandler | None = None,
         user_event_handler: UserEventHandler | None = None,
         runtime_event_level: RuntimeEventLevel = "standard",
     ) -> None:
-        if invocation_id is not None and (
-            not isinstance(invocation_id, str) or not invocation_id.strip()
-        ):
-            raise ValueError("Invocation ID must be a non-empty string.")
-        ir = _compile(workflow)
-        entry_id = _entry(ir, entry)
-        self._id = uuid4().hex if invocation_id is None else invocation_id
-        self._ir: WorkflowIR | None = ir
-        captured_input = _entry_input(ir.node(entry_id), input)
-        captured_context = prepare_context(context)
-        self._state: RuntimeState | None = RuntimeState(
-            ir,
-            entry_id,
-            captured_input,
-            captured_context,
-        )
-        self._terminal: InvocationResult | None = None
-        self._owner: asyncio.AbstractEventLoop | None = None
-        self._active: _Drive | None = None
-        self._managing = False
-        self._settling = 0
-        if runtime_event_handler is None and user_event_handler is None:
-            return
-        self._settling += 1
-        try:
-            self._configure_events(
-                runtime_event_handler,
-                user_event_handler,
-                runtime_event_level,
+        with _isolated_invocation():
+            if invocation_id is not None and (
+                not isinstance(invocation_id, str) or not invocation_id.strip()
+            ):
+                raise ValueError("Invocation ID must be a non-empty string.")
+            ir = _compile(workflow)
+            entry_id = _entry(ir, entry)
+            self._id = uuid4().hex if invocation_id is None else invocation_id
+            self._ir: WorkflowIR | None = ir
+            captured_input = _entry_input(ir.node(entry_id), input)
+            captured_context = prepare_context(context)
+            self._state: RuntimeState | None = RuntimeState(
                 ir,
                 entry_id,
                 captured_input,
                 captured_context,
             )
-        finally:
-            self._settling -= 1
+            self._state.bindings = prepare_bindings(bindings)
+            self._terminal: InvocationResult | None = None
+            self._owner: asyncio.AbstractEventLoop | None = None
+            self._active: _Drive | None = None
+            self._managing = False
+            self._settling = 0
+            if runtime_event_handler is None and user_event_handler is None:
+                return
+            self._settling += 1
+            try:
+                self._configure_events(
+                    runtime_event_handler,
+                    user_event_handler,
+                    runtime_event_level,
+                    ir,
+                    entry_id,
+                    captured_input,
+                    captured_context,
+                )
+            finally:
+                self._settling -= 1
 
     def _configure_events(
         self,
@@ -241,62 +246,68 @@ class Invocation:
 
     def checkpoint(self) -> dict[str, Any]:
         """Capture a stable invocation's logical state with native business values."""
-        state = self._stable_state("checkpoint")
-        self._managing = True
-        try:
-            return _checkpoint.capture(state, self._ir, self.id)
-        finally:
-            self._managing = False
+        with _isolated_invocation():
+            state = self._stable_state("checkpoint")
+            self._managing = True
+            try:
+                return _checkpoint.capture(state, self._ir, self.id)
+            finally:
+                self._managing = False
 
     def unload(self) -> None:
         """Release all runtime state of a stable invocation."""
-        state = self._stable_state("unload")
-        self._state = self._owner = None
-        if (changes := state.observation.changes) is not None:
-            changes.close()
-            state.observation.changes = None
+        with _isolated_invocation():
+            state = self._stable_state("unload")
+            self._state = self._owner = None
+            state.bindings = EMPTY_BINDINGS
+            if (changes := state.observation.changes) is not None:
+                changes.close()
+                state.observation.changes = None
 
     def load(
         self,
         checkpoint: dict[str, Any],
         *,
         workflow: Workflow | WorkflowIR | None = None,
+        bindings: Mapping[str, Any] | None = None,
         runtime_event_handler: RuntimeEventHandler | None = None,
         user_event_handler: UserEventHandler | None = None,
         runtime_event_level: RuntimeEventLevel = "standard",
     ) -> Self:
         """Rebuild this unloaded invocation from a matching checkpoint."""
-        self._check_management("load")
-        if self._state is not None or self._terminal is not None:
-            raise InvocationControlError(
-                "Cannot load a checkpoint into a resident invocation."
-            )
-        self._managing = True
-        try:
-            value = _checkpoint.read(checkpoint)
-            if value["invocation_id"] != self.id:
-                raise CheckpointError(
-                    "Checkpoint Invocation ID does not match the unloaded invocation."
+        with _isolated_invocation():
+            self._check_management("load")
+            if self._state is not None or self._terminal is not None:
+                raise InvocationControlError(
+                    "Cannot load a checkpoint into a resident invocation."
                 )
-            if (value["workflow_id"], value["workflow_version"]) != (
-                self._ir.workflow_id,
-                self._ir.version,
-            ):
-                raise CheckpointError(
-                    "Checkpoint Workflow ID or Version does not match the unloaded invocation."
+            self._managing = True
+            try:
+                value = _checkpoint.read(checkpoint)
+                if value["invocation_id"] != self.id:
+                    raise CheckpointError(
+                        "Checkpoint Invocation ID does not match the unloaded invocation."
+                    )
+                if (value["workflow_id"], value["workflow_version"]) != (
+                    self._ir.workflow_id,
+                    self._ir.version,
+                ):
+                    raise CheckpointError(
+                        "Checkpoint Workflow ID or Version does not match the unloaded invocation."
+                    )
+                ir = self._ir if workflow is None else _compile(workflow)
+                state = _checkpoint.restore(
+                    value,
+                    ir,
+                    runtime_event_handler,
+                    user_event_handler,
+                    runtime_event_level,
                 )
-            ir = self._ir if workflow is None else _compile(workflow)
-            state = _checkpoint.restore(
-                value,
-                ir,
-                runtime_event_handler,
-                user_event_handler,
-                runtime_event_level,
-            )
-            self._ir, self._state = ir, state
-            return self
-        finally:
-            self._managing = False
+                state.bindings = prepare_bindings(bindings)
+                self._ir, self._state = ir, state
+                return self
+            finally:
+                self._managing = False
 
     @classmethod
     def from_checkpoint(
@@ -304,24 +315,31 @@ class Invocation:
         workflow: Workflow | WorkflowIR,
         checkpoint: dict[str, Any],
         *,
+        bindings: Mapping[str, Any] | None = None,
         runtime_event_handler: RuntimeEventHandler | None = None,
         user_event_handler: UserEventHandler | None = None,
         runtime_event_level: RuntimeEventLevel = "standard",
     ) -> Self:
         """Build a parked invocation from a checkpoint without running its workflow."""
-        value = _checkpoint.read(checkpoint)
-        ir = _compile(workflow)
-        state = _checkpoint.restore(
-            value, ir, runtime_event_handler, user_event_handler, runtime_event_level
-        )
-        result = cls.__new__(cls)
-        result._id = value["invocation_id"]
-        result._ir = ir
-        result._state = state
-        result._terminal = result._owner = result._active = None
-        result._managing = False
-        result._settling = 0
-        return result
+        with _isolated_invocation():
+            value = _checkpoint.read(checkpoint)
+            ir = _compile(workflow)
+            state = _checkpoint.restore(
+                value,
+                ir,
+                runtime_event_handler,
+                user_event_handler,
+                runtime_event_level,
+            )
+            state.bindings = prepare_bindings(bindings)
+            result = cls.__new__(cls)
+            result._id = value["invocation_id"]
+            result._ir = ir
+            result._state = state
+            result._terminal = result._owner = result._active = None
+            result._managing = False
+            result._settling = 0
+            return result
 
     def _check_management(self, operation: str) -> None:
         if self._managing:
@@ -380,59 +398,64 @@ class Invocation:
 
     async def run(self) -> InvocationResult:
         """Drive a created, paused, or suspended invocation to a stable boundary."""
-        owner, state = self._admit("run", ("created", "paused", "suspended"))
-        return await self._drive(owner, state)
+        with _isolated_invocation():
+            owner, state = self._admit("run", ("created", "paused", "suspended"))
+            return await self._drive(owner, state)
 
     async def pause(self) -> InvocationResult:
         """Stop admitting segments and wait for a safe boundary."""
-        _, state = self._admit("pause", ("running", "suspended"))
-        if state.observation.status == "suspended":
-            return self._publish_boundary(state, self._finish(state, "paused"))
-        state.observation.set_status("pausing")
-        drive = self._active
-        drive.wake()
-        return await asyncio.shield(drive.boundary)
+        with _isolated_invocation():
+            _, state = self._admit("pause", ("running", "suspended"))
+            if state.observation.status == "suspended":
+                return self._publish_boundary(state, self._finish(state, "paused"))
+            state.observation.set_status("pausing")
+            drive = self._active
+            drive.wake()
+            return await asyncio.shield(drive.boundary)
 
     async def cancel(self) -> InvocationResult:
         """Terminate execution and preserve previously committed products."""
-        _, state = self._admit(
-            "cancel", ("created", "running", "pausing", "paused", "suspended")
-        )
-        self._begin_cancellation(state)
-        drive = self._active
-        if drive is None:
-            try:
-                state.discard_execution()
-            except BaseException as exc:
-                self._publish_boundary(
-                    state, self._finish(state, "failed", error=exc), error=exc
-                )
-                raise
-            return self._publish_boundary(state, self._finish(state, "cancelled"))
-        drive.wake()
-        return await asyncio.shield(drive.boundary)
+        with _isolated_invocation():
+            _, state = self._admit(
+                "cancel", ("created", "running", "pausing", "paused", "suspended")
+            )
+            self._begin_cancellation(state)
+            drive = self._active
+            if drive is None:
+                try:
+                    state.discard_execution()
+                except BaseException as exc:
+                    self._publish_boundary(
+                        state, self._finish(state, "failed", error=exc), error=exc
+                    )
+                    raise
+                return self._publish_boundary(state, self._finish(state, "cancelled"))
+            drive.wake()
+            return await asyncio.shield(drive.boundary)
 
     async def resume(self, responses: Mapping[SuspensionID, Any]) -> InvocationResult:
         """Atomically accept responses and wait for the resulting drive boundary."""
-        owner, state, batch = self._response_batch(
-            "resume", ("running", "paused", "suspended"), responses
-        )
-        del responses
-        drive = self._active
-        if drive is None:
-            driving = self._drive(owner, state, batch)
+        with _isolated_invocation():
+            owner, state, batch = self._response_batch(
+                "resume", ("running", "paused", "suspended"), responses
+            )
+            del responses
+            drive = self._active
+            if drive is None:
+                driving = self._drive(owner, state, batch)
+                del batch
+                return await driving
+            self._accept_responses(state, batch)
             del batch
-            return await driving
-        self._accept_responses(state, batch)
-        del batch
-        return await asyncio.shield(drive.boundary)
+            return await asyncio.shield(drive.boundary)
 
     def respond(self, responses: Mapping[SuspensionID, Any]) -> None:
         """Atomically stage responses without driving or waiting for execution."""
-        _, state, batch = self._response_batch(
-            "respond", ("running", "pausing", "paused", "suspended"), responses
-        )
-        self._accept_responses(state, batch)
+        with _isolated_invocation():
+            _, state, batch = self._response_batch(
+                "respond", ("running", "pausing", "paused", "suspended"), responses
+            )
+            self._accept_responses(state, batch)
 
     def _response_batch(
         self,
@@ -616,6 +639,7 @@ class Invocation:
             result = InvocationResult(self.id, InvocationState(observation))
             self._terminal = result
             self._ir = self._state = self._owner = None
+            state.bindings = EMPTY_BINDINGS
         drive, self._active = self._active, None
         if drive is not None:
             if error is None:
@@ -967,7 +991,7 @@ async def _run_slot(
             bookkeeping = perf_counter_ns()
             call = CallTrace(trace)
             events.charge(bookkeeping, trace)
-    access = _SlotAccess(asyncio.current_task())
+    access = _SlotAccess(asyncio.current_task(), state.bindings)
     token = _current.set(access)
     try:
         while not execution.abandoned and state.observation.status != "cancelling":
@@ -1178,6 +1202,7 @@ async def _run_slot(
                 return
     finally:
         access.owner = None
+        access.bindings = EMPTY_BINDINGS
         _current.reset(token)
         if trace is not None:
             trace.close_slot(
