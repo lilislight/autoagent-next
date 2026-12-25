@@ -31,5 +31,8 @@ addopts = ["--import-mode=importlib"]
 target-version = "py312"
 src = ["packages/*/src"]
 
+[tool.ruff.format]
+exclude = ["**/docs/**/*.md"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["autoagent"]

@@ -53,6 +53,57 @@ def test_round_boundaries():
     )
 
 
+def test_interleaved_reasoning_assistant_and_tool_calls_in_single_turn():
+    user = LLMMessage(role="user", content=[TextContent(text="go")])
+    r1 = LLMReasoning(text="think-1")
+    r2 = LLMReasoning(text="think-2")
+    r3 = LLMReasoning(text="final-think")
+    a1 = LLMMessage(role="assistant", content=[TextContent(text="first")])
+    a2 = LLMMessage(role="assistant", content=[TextContent(text="second")])
+    af = LLMMessage(role="assistant", content=[TextContent(text="done")])
+    interleaved = [
+        r1,
+        a1,
+        call("a"),
+        a2,
+        r2,
+        call("b"),
+        result("a"),
+        result("b"),
+    ]
+    history = [user, *interleaved, r3, af]
+    validate_tool_history(history)
+    assert segment_atomic_units(history) == [[user], interleaved, [r3, af]]
+    repaired = repair_dangling_tool_calls(history)
+    assert all(a is b for a, b in zip(history, repaired, strict=True))
+
+    with pytest.raises(ValueError, match="Duplicate pending tool call"):
+        validate_tool_history([r1, call("a"), r2, call("a"), result("a")])
+
+    interrupted = [
+        user,
+        r1,
+        call("a"),
+        a1,
+        r2,
+        call("b"),
+        call("c"),
+        result("b"),
+        user,
+        call("d"),
+        r3,
+    ]
+    with pytest.raises(ValueError, match="Unclosed tool calls"):
+        validate_tool_history(interrupted)
+    fixed = repair_dangling_tool_calls(interrupted, error_message="stopped")
+    validate_tool_history(fixed)
+    assert [
+        (item.call_id, item.is_error)
+        for item in fixed
+        if isinstance(item, LLMToolResult)
+    ] == [("b", False), ("a", True), ("c", True), ("d", True)]
+
+
 @pytest.mark.parametrize(
     "history",
     [

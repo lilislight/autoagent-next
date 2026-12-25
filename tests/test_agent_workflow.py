@@ -2,13 +2,17 @@
 
 import asyncio
 import json
-from dataclasses import replace
+from dataclasses import is_dataclass, replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from pydantic import BaseModel
 
+import autoagent.agent.context as agent_context
+import autoagent.agent.models as agent_models
+import autoagent.agent.orchestration as agent_orchestration
+import autoagent.agent.tools as agent_tools
 from autoagent.agent.context import (
     DefaultContextCompactor,
     InjectionResult,
@@ -22,6 +26,7 @@ from autoagent.agent.models import (
     LLMStreamItem,
     LLMToolCall,
     LLMToolResult,
+    Model,
     TextContent,
 )
 from autoagent.agent.orchestration import (
@@ -40,7 +45,11 @@ from autoagent.agent.providers.adapters import ChatCompletionsAdapter, Responses
 from autoagent.agent.tools import FunctionTool, ToolDecision, ToolSet
 from autoagent.core import (
     Edge,
+    ErrorInfo,
     Invocation,
+    LoopIteration,
+    Node,
+    Operator,
     RetryPolicy,
     RuntimeAPI,
     SubWorkflow,
@@ -862,3 +871,378 @@ async def test_resume_rechecks_rebound_policy_context(server):
         final.errors[0].type == "ValueError"
         and final.errors[0].message == "policy unavailable"
     )
+
+
+_PUBLIC_AGENT_MODELS = tuple(
+    obj
+    for module in (agent_models, agent_tools, agent_context, agent_orchestration)
+    for name in module.__all__
+    if isinstance(obj := getattr(module, name), type) and issubclass(obj, Model)
+)
+
+
+def _roundtrip_checkpoint(value):
+    cls = type(value)
+    assert not cls.__name__.startswith("_"), f"Private class in checkpoint: {cls!r}"
+    if cls is dict:
+        return {
+            _roundtrip_checkpoint(key): _roundtrip_checkpoint(item)
+            for key, item in value.items()
+        }
+    if cls in (list, tuple, set, frozenset):
+        return cls(_roundtrip_checkpoint(item) for item in value)
+    if cls in (str, int, float, bool, type(None)):
+        return value
+    if cls in (LoopIteration, ErrorInfo):
+        return value
+    assert not is_dataclass(value), f"Non-Model dataclass in checkpoint: {cls!r}"
+    assert cls in _PUBLIC_AGENT_MODELS, f"Unexported model in checkpoint: {cls!r}"
+    restored = cls.model_validate_json(value.model_dump_json())
+    assert restored == value
+    return restored
+
+
+async def _pause_during(inv, entered: asyncio.Event, release: asyncio.Event, task):
+    await entered.wait()
+    pause_task = asyncio.create_task(inv.pause())
+    await asyncio.sleep(0.01)
+    release.set()
+    parked = await task
+    await pause_task
+    assert parked.state.status == "paused", parked.errors
+    return parked
+
+
+async def test_checkpoints_contain_only_native_containers_and_public_models(server):
+    prep_in, prep_out = asyncio.Event(), asyncio.Event()
+    eval_in, eval_out = asyncio.Event(), asyncio.Event()
+    llm_in, llm_out = asyncio.Event(), asyncio.Event()
+    retry_failed = asyncio.Event()
+    box = InMemoryMailbox()
+    await box.put_text("steer-note")
+    summary_deps, _ = server("summary-1", "summary-2")
+    compactor = DefaultContextCompactor(
+        context_window=None,
+        compact_at_tokens=20,
+        target_tokens=10,
+        summary_provider=summary_deps.provider,
+    )
+    armed = {"prepare": True, "eval": False}
+
+    async def gate_prepare(ctx):
+        if armed["prepare"]:
+            armed["prepare"] = False
+            prep_in.set()
+            await prep_out.wait()
+        return InjectionResult("ephemeral")
+
+    async def gate_eval(ctx):
+        if armed["eval"]:
+            armed["eval"] = False
+            eval_in.set()
+            await eval_out.wait()
+        return StopDecision(not ctx.from_tools)
+
+    async def first_503(body):
+        retry_failed.set()
+        return httpx.Response(503, text="busy")
+
+    async def gated_final(body):
+        llm_in.set()
+        await llm_out.wait()
+        return "final-answer"
+
+    log = []
+    tools = ToolSet(
+        [record(log, "allowed", None), record(log, "blocked", deny), record(log)]
+    )
+    deps, _ = server(
+        first_503,
+        calls("allowed", "blocked", "work"),
+        gated_final,
+        tools=tools,
+        mailbox=box,
+        compactor=compactor,
+        context_injectors=[gate_prepare],
+        stop_checker=gate_eval,
+    )
+    ir = workflow(
+        streaming=False,
+        llm_retry=RetryPolicy(max_attempts=2, backoff_seconds=0.35),
+        user_events=True,
+    )
+    prior = [
+        LLMMessage(role="user", content=[TextContent(text="old " * 40)]),
+        LLMMessage(role="assistant", content=[TextContent(text="reply " * 40)]),
+    ]
+    events = []
+
+    # 1. created boundary
+    inv = invoke(
+        deps,
+        ir=ir,
+        value=[TextContent(text="start-task")],
+        context=agent_initial_context(history=prior),
+        events=events,
+    )
+    created_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert created_cp["status"] == "created"
+    inv.unload()
+
+    # 2. paused boundary between prepare_request (with mailbox + compaction) and llm_call
+    inv = Invocation.from_checkpoint(
+        ir, created_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    run_task = asyncio.create_task(inv.run())
+    await _pause_during(inv, prep_in, prep_out, run_task)
+    paused_prep_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert paused_prep_cp["status"] == "paused" and paused_prep_cp["outputs"]
+    inv.unload()
+
+    # 3. paused boundary during llm_call retry backoff
+    inv = Invocation.from_checkpoint(
+        ir, paused_prep_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    run_task = asyncio.create_task(inv.run())
+    await retry_failed.wait()
+    await asyncio.sleep(0.02)
+    paused_retry = await inv.pause()
+    await run_task
+    assert paused_retry.state.status == "paused", paused_retry.errors
+    retry_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert retry_cp["retries"] and retry_cp["executions"]
+    inv.unload()
+
+    # 4. suspended boundary inside tools_execute
+    inv = Invocation.from_checkpoint(
+        ir, retry_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    suspended = await inv.run()
+    assert suspended.state.status == "suspended", suspended.errors
+    [sid] = suspended.state.suspensions
+    suspended_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert suspended_cp["waiting"] and suspended_cp["executions"]
+    inv.unload()
+
+    # 5. paused boundary right after evaluate_completion (before back-edge prepare_request)
+    armed["eval"] = True
+    inv = Invocation.from_checkpoint(
+        ir, suspended_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    resume_task = asyncio.create_task(
+        inv.resume({sid: ToolApprovalResponse(approved=True)})
+    )
+    await _pause_during(inv, eval_in, eval_out, resume_task)
+    eval_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert eval_cp["status"] == "paused" and eval_cp["outputs"]
+    inv.unload()
+
+    # 6. paused boundary right after llm_call (before evaluate_completion -> finish)
+    inv = Invocation.from_checkpoint(
+        ir, eval_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    run_task = asyncio.create_task(inv.run())
+    await _pause_during(inv, llm_in, llm_out, run_task)
+    llm_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert llm_cp["status"] == "paused" and llm_cp["outputs"]
+    inv.unload()
+
+    # 7. paused boundary right after evaluate_completion (before finish)
+    eval_in, eval_out = asyncio.Event(), asyncio.Event()
+    armed["eval"] = True
+    inv = Invocation.from_checkpoint(
+        ir, llm_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    run_task = asyncio.create_task(inv.run())
+    await _pause_during(inv, eval_in, eval_out, run_task)
+    finish_cp = _roundtrip_checkpoint(inv.checkpoint())
+    assert finish_cp["status"] == "paused" and finish_cp["outputs"]
+    inv.unload()
+
+    inv = Invocation.from_checkpoint(
+        ir, finish_cp, bindings={"agent": deps}, user_event_handler=events.append
+    )
+    done = await inv.run()
+    assert output(done).text == "final-answer"
+    assert log == ["allowed", "work"]
+    assert any(e.type == "agent.compaction" for e in events)
+    assert any(e.type == "agent.completed" for e in events)
+
+
+async def test_responses_interleaved_reasoning_and_tool_calls_across_turns(server):
+    interleaved = httpx.Response(
+        200,
+        json={
+            "status": "completed",
+            "model": "test",
+            "output": [
+                {
+                    "id": "rs_1",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "step 1"}],
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "c1",
+                    "name": "first",
+                    "arguments": '{"value":1}',
+                },
+                {
+                    "id": "rs_2",
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "step 2"}],
+                },
+                {
+                    "id": "fc_2",
+                    "type": "function_call",
+                    "call_id": "c2",
+                    "name": "second",
+                    "arguments": '{"value":2}',
+                },
+            ],
+        },
+    )
+    log = []
+    tools = ToolSet([record(log, "first", None), record(log, "second", None)])
+    compactor = DefaultContextCompactor(
+        context_window=None, compact_at_tokens=5000, target_tokens=2000
+    )
+    deps, sent = server(
+        interleaved,
+        "turn-1-done",
+        "turn-2-done",
+        responses=True,
+        tools=tools,
+        compactor=compactor,
+    )
+    ir = workflow(streaming=False)
+    first = await invoke(deps, ir=ir, value="run both").run()
+    assert output(first).text == "turn-1-done" and log == ["first", "second"]
+    history, usage = extract_agent_history(first.context)
+    validate_tool_history(history)
+
+    second = await invoke(
+        deps,
+        ir=ir,
+        value="follow up",
+        context=agent_initial_context(
+            history=history,
+            last_usage=usage,
+            token_anchor=first.context["agent_state"].token_anchor,
+        ),
+    ).run()
+    assert output(second).text == "turn-2-done" and len(sent) == 3
+    validate_tool_history(second.context["history"])
+
+
+async def test_isolated_subworkflow_agents_reject_unbridged_handoff(server):
+    writer, _ = server("draft-plan", "draft-plan-2", "draft-plan-3")
+    reviewer, reviewer_sent = server("approved-plan")
+
+    def isolated_pair():
+        return (
+            SubWorkflow(
+                "writer",
+                build_agent_workflow(
+                    deps_key="writer",
+                    history_key="writer_history",
+                    state_key="writer_state",
+                    streaming=False,
+                ),
+            ),
+            SubWorkflow(
+                "reviewer",
+                build_agent_workflow(
+                    deps_key="reviewer",
+                    history_key="reviewer_history",
+                    state_key="reviewer_state",
+                    streaming=False,
+                ),
+            ),
+        )
+
+    direct = WorkflowCompiler().compile(
+        Workflow("direct", isolated_pair(), (Edge("handoff", "writer", "reviewer"),))
+    )
+    for initial_ctx in (
+        None,
+        agent_initial_context(
+            history=[LLMMessage(role="user", content=[TextContent(text="stale")])],
+            history_key="reviewer_history",
+            state_key="reviewer_state",
+        ),
+    ):
+        failed = await Invocation(
+            direct,
+            input="design",
+            context=initial_ctx,
+            bindings={"writer": writer, "reviewer": reviewer},
+        ).run()
+        assert failed.state.status == "failed"
+        assert failed.errors[0].type == "TypeError"
+        assert "reviewer_history" in failed.errors[0].message
+        assert not reviewer_sent
+
+    w_sub, r_sub = isolated_pair()
+    bridge = Node("bridge", Operator("bridge", lambda out: out.text))
+    bridged = WorkflowCompiler().compile(
+        Workflow(
+            "bridged",
+            (w_sub, bridge, r_sub),
+            (
+                Edge("to_bridge", "writer", "bridge"),
+                Edge("to_reviewer", "bridge", "reviewer"),
+            ),
+        )
+    )
+    done = await Invocation(
+        bridged,
+        input="design",
+        bindings={"writer": writer, "reviewer": reviewer},
+    ).run()
+    assert done.state.status == "completed", done.errors
+    [final_out] = done.outputs.values()
+    assert final_out.text == "approved-plan"
+    assert len(reviewer_sent) == 1
+    assert "draft-plan-3" in str(reviewer_sent[0])
+
+    # Shared history_key handoff also succeeds when upstream closed trailing tool calls at max_steps.
+    capped_writer, _ = server(
+        calls("work"), max_steps=1, tools=ToolSet([record([], policy=None)])
+    )
+    shared_reviewer, shared_sent = server("recovered-from-shared")
+    shared_flow = WorkflowCompiler().compile(
+        Workflow(
+            "shared_max_steps",
+            (
+                SubWorkflow(
+                    "writer",
+                    build_agent_workflow(
+                        deps_key="writer",
+                        history_key="shared",
+                        state_key="writer_state",
+                        streaming=False,
+                    ),
+                ),
+                SubWorkflow(
+                    "reviewer",
+                    build_agent_workflow(
+                        deps_key="reviewer",
+                        history_key="shared",
+                        state_key="reviewer_state",
+                        streaming=False,
+                    ),
+                ),
+            ),
+            (Edge("handoff", "writer", "reviewer"),),
+        )
+    )
+    shared_done = await Invocation(
+        shared_flow,
+        input="try-tool",
+        bindings={"writer": capped_writer, "reviewer": shared_reviewer},
+    ).run()
+    assert shared_done.state.status == "completed", shared_done.errors
+    assert len(shared_sent) == 1
+    assert "maximum step limit reached" in str(shared_sent[0])

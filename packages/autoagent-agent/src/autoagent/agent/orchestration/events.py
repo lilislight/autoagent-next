@@ -6,19 +6,15 @@ from autoagent.core import UserEventContext, UserEvents, UserEventSpec
 
 def _prepared(ctx: UserEventContext) -> UserEventSpec | None:
     prepared = ctx.value
-    if prepared.compaction is not None:
-        result = prepared.compaction
-        data = {
-            "level": result.level,
-            "estimated_tokens_before": result.estimated_tokens_before,
-            "estimated_tokens_after": result.estimated_tokens_after,
-            "summary_usage": result.summary_usage,
-        }
-        if prepared.mailbox:
-            data["mailbox"] = prepared.mailbox
+    compaction = prepared["compaction"]
+    mailbox = prepared["mailbox"]
+    if compaction is not None:
+        data = dict(compaction)
+        if mailbox:
+            data["mailbox"] = mailbox
         return UserEventSpec("agent.compaction", data)
-    if prepared.mailbox:
-        return UserEventSpec("agent.mailbox", prepared.mailbox)
+    if mailbox:
+        return UserEventSpec("agent.mailbox", mailbox)
     return None
 
 
@@ -29,12 +25,12 @@ def _chunk(ctx: UserEventContext) -> UserEventSpec | None:
 
 
 START = UserEvents(
-    node_output=lambda ctx: UserEventSpec("agent.input", ctx.value.items)
+    node_output=lambda ctx: UserEventSpec("agent.input", ctx.value["items"])
 )
 PREPARE = UserEvents(node_output=_prepared)
 LLM = UserEvents(
     chunk=_chunk,
-    node_output=lambda ctx: UserEventSpec("agent.response", ctx.value.response),
+    node_output=lambda ctx: UserEventSpec("agent.response", ctx.value["response"]),
 )
 TOOLS = UserEvents(
     suspended=lambda ctx: UserEventSpec(

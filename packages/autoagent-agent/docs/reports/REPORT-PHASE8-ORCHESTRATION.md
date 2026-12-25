@@ -66,3 +66,14 @@ We doubled 21. (1 model calls)
 并行审批回归在原实现上复现了类型不符。修复后将挂起 Checkpoint 的状态经 `AgentState.model_validate_json(state.model_dump_json())` 往返并替换，恢复双审批成功，下一轮准备请求时及终态均确认字段为空。验证范围为该状态字段所在的公开模型，未测试整个 Checkpoint 的跨进程传输。
 
 本地基础包与隔离包各 132 通过、43 跳过，全仓 1055 通过、43 跳过。启用 mcp 和 skills 后全仓 1097 通过、1 跳过。Ruff lint、格式检查（62 个文件）、wheel 与 sdist 构建、离线示例均通过。 [GitHub Actions](https://github.com/lilislight/autoagent-next/actions/runs/51507421491) 与[同提交复验](https://github.com/lilislight/autoagent-next/actions/runs/51507568459) 的 Linux、Windows 均通过，记录时 macOS 仍在排队。
+
+## 合并前收口修复 · 2026-12-25
+
+完成合入 `main` 前的四项收口修复，未新增公开类型，未修改 `packages/autoagent-core/`、`uv.lock` 或只读设计/需求/验收文档：
+
+1. **Checkpoint 全量可直接序列化（R1）**：移除 `orchestration/workflow.py` 中节点间传递的私有 `@dataclass`（`_Start`、`_Prepared`、`_Reply`、`_Completion`），将准备阶段的压缩摘要元数据就地展开为原生 `dict`（消除内部引用的 `CompactionResult` dataclass），并将 `StopCheckContext` 移至 `evaluate_completion` 算子内部按需构造；同步更新 `events.py` 读取原生字典载荷。在 `tests/test_agent_workflow.py` 新增跨 `created`、`paused`（覆盖 `prepare_request` 信箱+压缩后暂停、`llm_call` 重试退避暂停、回边前暂停、`llm_call` 后暂停及 `finish` 前暂停）与 `suspended` 三类稳定边界的递归类型检查及公开 `Model` JSON 往返恢复回归，确认任意稳定边界 `checkpoint()` 不含任何私有类或 Agent `@dataclass`。
+2. **单轮交错 `Reasoning` / `Assistant` / `ToolCall` 兼容（C1）**：调整 `context/history.py` 中 `_units()` 的闭合条件，允许工具结果回填开始前在同一模型输出轮次内交错出现 `LLMReasoning`、`LLMMessage(role="assistant")` 与 `LLMToolCall`。补充 `test_context.py` 切分/校验/悬挂修复回归及 `tests/test_agent_workflow.py` 基于 `ResponsesAdapter` 的跨 Turn 端到端回归。
+3. **独立 `history_key` 多 Agent `SubWorkflow` 直连保护（C2）**：`start_input` 仅在确认目标 `history_key` 已包含上游 `AgentOutput` 提交内容（含步数上限闭合工具结果场景）时才忽略该 `AgentOutput`；独立 `history_key` 直连且未承接上游输出时由入口明确抛出 `TypeError`，避免静默发送空消息列表。补充空历史报错、陈旧历史报错、桥接节点接力及共享历史步数上限交接回归。
+4. **Ruff 格式检查对齐（C3）**：在根 `pyproject.toml` 配置 `[tool.ruff.format] exclude = ["**/docs/**/*.md"]`，使直接执行 `uv run ruff format --check .` 与 CI 行为一致且不触碰只读文档。
+
+本地验证（Linux, CPython 3.12.16）：Agent 基础包与隔离基础安装各 133 通过 / 43 跳过，隔离 `mcp` 139 通过 / 37 跳过，隔离 `skills` 169 通过 / 7 跳过，根 `tests/test_agent_workflow.py` 39 通过；全仓基础安装 1059 通过 / 43 跳过，双 extra 全仓 1101 通过 / 1 跳过；`uv run ruff check .`、`uv run ruff format --check .`（173 个文件）、`uv build --package autoagent-agent` 及全部 9 个独立离线示例均通过。未发起真实远端 LLM 网络请求。

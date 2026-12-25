@@ -1,9 +1,8 @@
 """Six-node Agent loop. Only operators access live invocation bindings."""
 
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
 from hashlib import sha256
 from inspect import isawaitable
 from math import ceil
@@ -13,9 +12,7 @@ from pydantic import ValidationError
 
 from autoagent.agent.context import (
     CompactionContext,
-    CompactionResult,
     InjectionContext,
-    MailboxMessage,
     TokenAnchor,
     estimate_item_tokens,
     format_mailbox_message,
@@ -70,47 +67,45 @@ from autoagent.core import (
 )
 
 
-@dataclass
-class _Start:
-    history: list[LLMItem]
-    items: list[LLMItem]
-    state: AgentState
+def _completion(
+    response: LLMResponse,
+    steps: int,
+    reason: Literal["completed", "max_steps", "stop_checker"] | None = None,
+    *,
+    parsed: Any = None,
+    feedback: list[LLMItem] | None = None,
+    repair: bool = False,
+) -> dict[str, Any]:
+    return {
+        "response": response,
+        "steps": steps,
+        "reason": reason,
+        "parsed": parsed,
+        "feedback": [] if feedback is None else feedback,
+        "repair": repair,
+    }
 
 
-@dataclass
-class _Prepared:
-    request: LLMRequest
-    fingerprint: str
-    ephemeral_tokens: int
-    max_steps: int
-    history: list[LLMItem] | None
-    mailbox: list[MailboxMessage]
-    compaction: CompactionResult | None
-
-
-@dataclass
-class _Reply:
-    response: LLMResponse
-    fingerprint: str
-    ephemeral_tokens: int
-
-    @property
-    def tool_calls(self) -> list[LLMToolCall]:
-        return self.response.tool_calls
-
-
-@dataclass
-class _Completion:
-    response: LLMResponse
-    steps: int
-    reason: Literal["completed", "max_steps", "stop_checker"] | None = None
-    parsed: Any = None
-    feedback: list[LLMItem] = field(default_factory=list)
-    repair: bool = False
-
-    @property
-    def should_stop(self) -> bool:
-        return self.reason is not None
+def _shared_history_has_output(
+    prior: Sequence[LLMItem], agent_output: AgentOutput
+) -> bool:
+    if not prior:
+        return False
+    committed = agent_output.response.output
+    if not committed:
+        return True
+    items = list(prior)
+    end = len(items)
+    if end >= len(committed) and items[end - len(committed) : end] == committed:
+        return True
+    tool_ids = {call.call_id for call in agent_output.response.tool_calls}
+    while (
+        end > len(committed)
+        and isinstance(items[end - 1], LLMToolResult)
+        and items[end - 1].call_id in tool_ids
+    ):
+        end -= 1
+    return end >= len(committed) and items[end - len(committed) : end] == committed
 
 
 def _user(text: str) -> LLMMessage:
@@ -174,7 +169,7 @@ async def _prepare(
     context: Mapping[str, Any],
     history: list[LLMItem],
     state: AgentState,
-) -> _Prepared:
+) -> dict[str, Any]:
     mailbox = deps.mailbox
     peeked = await mailbox.peek() if mailbox is not None else []
     candidate = [*history, *(format_mailbox_message(msg) for msg in peeked)]
@@ -204,7 +199,7 @@ async def _prepare(
     ephemeral = ceil(len(injected.instructions or "") / 4) + estimate_item_tokens(
         injected.items
     )
-    compaction = None
+    compaction: dict[str, Any] | None = None
     if deps.compactor is not None:
         result = await deps.compactor.compact(
             CompactionContext(
@@ -220,7 +215,12 @@ async def _prepare(
         )
         if result.compacted:
             candidate = result.history
-            compaction = result
+            compaction = {
+                "level": result.level,
+                "estimated_tokens_before": result.estimated_tokens_before,
+                "estimated_tokens_after": result.estimated_tokens_after,
+                "summary_usage": result.summary_usage,
+            }
     request = LLMRequest(
         model=model,
         input=[*candidate, *injected.items],
@@ -229,15 +229,15 @@ async def _prepare(
         output_schema=schema,
         provider_options=dict(deps.provider_options),
     )
-    prepared = _Prepared(
-        request,
-        fingerprint,
-        ephemeral,
-        deps.max_steps,
-        candidate if peeked or compaction else None,
-        peeked,
-        compaction,
-    )
+    prepared: dict[str, Any] = {
+        "request": request,
+        "fingerprint": fingerprint,
+        "ephemeral_tokens": ephemeral,
+        "max_steps": deps.max_steps,
+        "history": candidate if peeked or compaction is not None else None,
+        "mailbox": peeked,
+        "compaction": compaction,
+    }
     if peeked:
         await mailbox.drain(limit=len(peeked))
     return prepared
@@ -252,26 +252,32 @@ class _Reducer:
     ) -> LLMResponse | None:
         return chunk.response if isinstance(chunk, LLMStreamCompleted) else state
 
-    def finish(self, ctx: StreamContext, state: LLMResponse | None) -> _Reply:
+    def finish(self, ctx: StreamContext, state: LLMResponse | None) -> dict[str, Any]:
         if state is None:
             raise ValueError("Model stream ended without LLMStreamCompleted")
-        return _Reply(state, ctx.input.fingerprint, ctx.input.ephemeral_tokens)
+        return {
+            "response": state,
+            "fingerprint": ctx.input["fingerprint"],
+            "ephemeral_tokens": ctx.input["ephemeral_tokens"],
+        }
 
 
 async def _evaluate(
     deps: AgentDeps, ctx: StopCheckContext, state: AgentState
-) -> _Completion:
+) -> dict[str, Any]:
     response = ctx.response
     if state.step >= deps.max_steps:
-        terminal = _Completion(response, state.step, "max_steps")
-        if not ctx.from_tools:
-            terminal.feedback = [
+        feedback = (
+            [
                 _error(call, "[Not executed: maximum step limit reached]")
                 for call in response.tool_calls
             ]
-        return terminal
+            if not ctx.from_tools
+            else []
+        )
+        return _completion(response, state.step, "max_steps", feedback=feedback)
     if deps.mailbox is not None and await deps.mailbox.has_pending():
-        return _Completion(response, state.step)
+        return _completion(response, state.step)
     contract = deps.output_contract
     if not ctx.from_tools and contract is not None:
         try:
@@ -285,7 +291,7 @@ async def _evaluate(
                 raise OutputValidationError(
                     errors, raw_text=response.text, attempts=state.output_repairs + 1
                 ) from exc
-            return _Completion(
+            return _completion(
                 response,
                 state.step,
                 feedback=[_user("Please correct the JSON output:\n" + errors)],
@@ -296,26 +302,31 @@ async def _evaluate(
         if isawaitable(decision):
             decision = await decision
         if not decision.allow_stop:
-            feedback = decision.feedback or []
-            return _Completion(
+            raw_feedback = decision.feedback or []
+            return _completion(
                 response,
                 state.step,
-                feedback=[_user(feedback)] if isinstance(feedback, str) else feedback,
+                feedback=(
+                    [_user(raw_feedback)]
+                    if isinstance(raw_feedback, str)
+                    else raw_feedback
+                ),
             )
         if ctx.from_tools:
-            return _Completion(response, state.step, "stop_checker")
+            return _completion(response, state.step, "stop_checker")
     if ctx.from_tools:
-        return _Completion(response, state.step)
-    return _Completion(response, state.step, "completed", ctx.parsed)
+        return _completion(response, state.step)
+    return _completion(response, state.step, "completed", parsed=ctx.parsed)
 
 
-def _finish(done: _Completion) -> AgentOutput:
+def _finish(done: dict[str, Any]) -> AgentOutput:
+    response = done["response"]
     return AgentOutput(
-        response=done.response,
-        text=done.response.text,
-        parsed=done.parsed,
-        steps=done.steps,
-        stop_reason=done.reason,
+        response=response,
+        text=response.text,
+        parsed=done["parsed"],
+        steps=done["steps"],
+        stop_reason=done["reason"],
     )
 
 
@@ -345,17 +356,22 @@ def build_agent_workflow(
         return deps
 
     def start_input(ctx: InputMappingContext) -> tuple[Any, list[LLMItem], AgentState]:
+        prior = list(ctx.context.get(history_key, ()))
         value = next(iter(ctx.incoming.values()), ctx.invocation_input)
-        if ctx.incoming and isinstance(value, AgentOutput):
+        if (
+            ctx.incoming
+            and isinstance(value, AgentOutput)
+            and _shared_history_has_output(prior, value)
+        ):
             # A preceding Agent already committed its output to the shared history.
             value = None
         return (
             value,
-            ctx.context.get(history_key, []),
+            prior,
             ctx.context.get(state_key, AgentState()),
         )
 
-    def start(data: tuple[Any, list[LLMItem], AgentState]) -> _Start:
+    def start(data: tuple[Any, list[LLMItem], AgentState]) -> dict[str, Any]:
         value, prior, previous = data
         history = repair_dangling_tool_calls(prior)
         items: list[LLMItem] = []
@@ -368,6 +384,11 @@ def build_agent_workflow(
                 items = [LLMMessage(role="user", content=value)]
             else:
                 items = value
+        elif isinstance(value, AgentOutput):
+            raise TypeError(
+                f"Received upstream AgentOutput without shared {history_key!r} context; "
+                "share history_key across chained Agents or map AgentOutput via a bridge node"
+            )
         elif value is not None:
             raise TypeError("Expected text, content blocks, history items or None")
         state = AgentState(
@@ -375,15 +396,18 @@ def build_agent_workflow(
             last_usage=previous.last_usage,
             token_anchor=previous.token_anchor if len(history) == len(prior) else None,
         )
-        return _Start(history, items, state)
+        return {"history": history, "items": items, "state": state}
 
     def bind_start(ctx: OutputBindingContext) -> ContextPatch:
         turn = ctx.output
         return ContextPatch(
-            set={history_key: [*turn.history, *turn.items], state_key: turn.state}
+            set={
+                history_key: [*turn["history"], *turn["items"]],
+                state_key: turn["state"],
+            }
         )
 
-    async def prepare_request(context: Mapping[str, Any]) -> _Prepared:
+    async def prepare_request(context: Mapping[str, Any]) -> dict[str, Any]:
         return await _prepare(
             dependencies(), context, context[history_key], context[state_key]
         )
@@ -391,25 +415,29 @@ def build_agent_workflow(
     def bind_prepare(ctx: OutputBindingContext) -> ContextPatch:
         prepared = ctx.output
         state = ctx.context[state_key]
-        updates = {"max_steps": prepared.max_steps}
-        if prepared.compaction is not None:
+        updates: dict[str, Any] = {"max_steps": prepared["max_steps"]}
+        if prepared["compaction"] is not None:
             updates["token_anchor"] = None
-        patch = {state_key: state.model_copy(update=updates)}
-        if prepared.history is not None:
-            patch[history_key] = prepared.history
+        patch: dict[str, Any] = {state_key: state.model_copy(update=updates)}
+        if prepared["history"] is not None:
+            patch[history_key] = prepared["history"]
         return ContextPatch(set=patch)
 
-    async def invoke(prepared: _Prepared) -> _Reply:
-        response = await dependencies().provider.ainvoke(prepared.request)
-        return _Reply(response, prepared.fingerprint, prepared.ephemeral_tokens)
+    async def invoke(prepared: dict[str, Any]) -> dict[str, Any]:
+        response = await dependencies().provider.ainvoke(prepared["request"])
+        return {
+            "response": response,
+            "fingerprint": prepared["fingerprint"],
+            "ephemeral_tokens": prepared["ephemeral_tokens"],
+        }
 
-    async def stream(prepared: _Prepared) -> AsyncIterator[LLMStreamChunk]:
-        async for chunk in dependencies().provider.astream(prepared.request):
+    async def stream(prepared: dict[str, Any]) -> AsyncIterator[LLMStreamChunk]:
+        async for chunk in dependencies().provider.astream(prepared["request"]):
             yield chunk
 
     def bind_response(ctx: OutputBindingContext) -> ContextPatch:
         reply = ctx.output
-        response = reply.response
+        response = reply["response"]
         history = ctx.context[history_key]
         previous = ctx.context[state_key]
         state = previous.model_copy(update={"step": previous.step + 1})
@@ -417,12 +445,12 @@ def build_agent_workflow(
             state.last_usage = response.usage
             if response.usage.input_tokens is not None:
                 state.token_anchor = TokenAnchor(
-                    fingerprint=reply.fingerprint,
+                    fingerprint=reply["fingerprint"],
                     input_tokens=response.usage.input_tokens,
                     item_count=len(history),
-                    ephemeral_tokens=reply.ephemeral_tokens,
+                    ephemeral_tokens=reply["ephemeral_tokens"],
                 )
-        if reply.tool_calls and state.step < state.max_steps:
+        if response.tool_calls and state.step < state.max_steps:
             state.pending_response = response
         return ContextPatch(
             set={history_key: [*history, *response.output], state_key: state}
@@ -430,7 +458,7 @@ def build_agent_workflow(
 
     def to_tools(ctx: ConditionContext) -> bool:
         state = ctx.context[state_key]
-        return bool(ctx.output.tool_calls) and state.step < state.max_steps
+        return bool(ctx.output["response"].tool_calls) and state.step < state.max_steps
 
     async def execute(call: LLMToolCall) -> LLMToolResult | Suspension:
         return await _execute(dependencies(), call)
@@ -448,39 +476,47 @@ def build_agent_workflow(
     def bind_tools(ctx: OutputBindingContext) -> ContextPatch:
         return ContextPatch(set={history_key: [*ctx.context[history_key], *ctx.output]})
 
-    def completion_input(ctx: InputMappingContext) -> StopCheckContext:
+    def completion_input(ctx: InputMappingContext) -> dict[str, Any]:
         state = ctx.context[state_key]
         from_tools = "tools_to_evaluate" in ctx.incoming
         response = (
             state.pending_response
             if from_tools
-            else ctx.incoming["llm_to_evaluate"].response
+            else ctx.incoming["llm_to_evaluate"]["response"]
         )
-        return StopCheckContext(
-            response,
-            None,
-            ctx.context[history_key],
-            state.step,
-            dict(ctx.context),
-            from_tools,
-        )
+        return {
+            "response": response,
+            "history": ctx.context[history_key],
+            "state": state,
+            "context": dict(ctx.context),
+            "from_tools": from_tools,
+        }
 
-    async def evaluate_completion(ctx: StopCheckContext) -> _Completion:
-        return await _evaluate(dependencies(), ctx, ctx.context[state_key])
+    async def evaluate_completion(data: dict[str, Any]) -> dict[str, Any]:
+        state = data["state"]
+        check_ctx = StopCheckContext(
+            data["response"],
+            None,
+            data["history"],
+            state.step,
+            data["context"],
+            data["from_tools"],
+        )
+        return await _evaluate(dependencies(), check_ctx, state)
 
     def bind_completion(ctx: OutputBindingContext) -> ContextPatch:
         done = ctx.output
         state = ctx.context[state_key]
-        patch = {}
-        updates = {}
+        patch: dict[str, Any] = {}
+        updates: dict[str, Any] = {}
         if state.pending_response is not None:
             updates["pending_response"] = None
-        if done.repair:
+        if done["repair"]:
             updates["output_repairs"] = state.output_repairs + 1
         if updates:
             patch[state_key] = state.model_copy(update=updates)
-        if done.feedback:
-            patch[history_key] = [*ctx.context[history_key], *done.feedback]
+        if done["feedback"]:
+            patch[history_key] = [*ctx.context[history_key], *done["feedback"]]
         return ContextPatch(set=patch)
 
     nodes = (
@@ -516,7 +552,9 @@ def build_agent_workflow(
             ),
             map=Map(max_concurrency=tool_max_concurrency),
             timeout=tool_timeout,
-            input_mapping=lambda ctx: ctx.incoming["llm_to_tools"].tool_calls,
+            input_mapping=lambda ctx: (
+                ctx.incoming["llm_to_tools"]["response"].tool_calls
+            ),
             output_binding=bind_tools,
             user_events=events.TOOLS if user_events else None,
         ),
@@ -547,13 +585,13 @@ def build_agent_workflow(
             "evaluate_continue",
             "evaluate_completion",
             "prepare_request",
-            lambda ctx: not ctx.output.should_stop,
+            lambda ctx: ctx.output["reason"] is None,
         ),
         Edge(
             "evaluate_finish",
             "evaluate_completion",
             "finish",
-            lambda ctx: ctx.output.should_stop,
+            lambda ctx: ctx.output["reason"] is not None,
         ),
     )
     return Workflow(workflow_id, nodes, edges, version=version)

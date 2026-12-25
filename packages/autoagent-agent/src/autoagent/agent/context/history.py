@@ -108,8 +108,11 @@ def _units(history: Sequence[LLMItem], repair: str | None) -> list[list[LLMItem]
             continue
         if unit and (
             isinstance(unit[-1], LLMToolResult)
-            or (pending and not isinstance(item, LLMToolCall))
-            or (isinstance(item, LLMReasoning) and isinstance(unit[-1], LLMMessage))
+            or (
+                not pending
+                and isinstance(item, LLMReasoning)
+                and isinstance(unit[-1], LLMMessage)
+            )
         ):
             close()
         if isinstance(item, LLMToolCall):
