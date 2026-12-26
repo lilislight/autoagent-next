@@ -88,7 +88,13 @@ def expand(
                     item for item in frame.nodes if item[0].id in reachable
                 )
                 parent.edges.extend(
-                    item for item in frame.edges if item.edge.source in reachable
+                    item
+                    for item in frame.edges
+                    if item.edge.source in reachable
+                    or (
+                        item.edge.source not in node_ids
+                        and item.edge.target in reachable
+                    )
                 )
 
     # Ownership travels with each node through every selection. A discarded

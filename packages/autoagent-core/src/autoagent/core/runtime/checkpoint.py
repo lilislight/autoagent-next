@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass
 from heapq import heapify
@@ -477,9 +478,11 @@ def _rebuild(
         outputs = None
         if node.definition.map is None:
             _require(
-                next_index == remaining == 1 and "size" not in item,
+                remaining == 1 and next_index in (0, 1) and "size" not in item,
                 "invalid single Unit progress",
             )
+            if next_index == 0 and node.accepts_input:
+                _require("input" in item, f"missing Node input for {node.id!r}")
         else:
             size = item["size"]
             _require(
@@ -778,7 +781,12 @@ def _register_unit(
         "invalid or duplicate Unit",
     )
     _require(
-        unit.budget is None or (type(unit.budget) in (int, float) and unit.budget >= 0),
+        unit.budget is None
+        or (
+            type(unit.budget) in (int, float)
+            and math.isfinite(unit.budget)
+            and unit.budget >= 0
+        ),
         "invalid Timeout budget",
     )
     if unit.continuation is not None:
@@ -831,9 +839,8 @@ def _capture_timing(state: RuntimeState, now: int, wall: int) -> EventProgress |
         )
         execution = state.executions[key]
         units_queue_age_ns = None
-        if execution.outputs is not None and execution.next_index < len(
-            execution.outputs
-        ):
+        size = 1 if execution.outputs is None else len(execution.outputs)
+        if execution.next_index < size:
             if trace.units_ready_ns is not None:
                 units_queue_age_ns = now - trace.units_ready_ns
             elif saved is not None:

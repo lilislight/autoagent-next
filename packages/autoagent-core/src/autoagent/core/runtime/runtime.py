@@ -822,13 +822,17 @@ async def _drive_segments(
                     state.activate_due_retries(perf_counter_ns())
                 # An empty Map can finalize during admission and ready new nodes.
                 for _ in range(len(state.ready)):
-                    if not state.ready or (errors and fail_fast):
+                    if (
+                        not state.ready
+                        or state.observation.status != "running"
+                        or (errors and fail_fast)
+                    ):
                         break
                     key = state.ready.popleft()
                     _start_node(ir, state, key)
-                if not (errors and fail_fast):
+                if state.observation.status == "running" and not (errors and fail_fast):
                     _admit_segments(ir, state, drive)
-            if errors and fail_fast:
+            if state.observation.status == "cancelling" or (errors and fail_fast):
                 break
 
             if state.observation.status == "pausing" and not drive.tasks:
@@ -914,10 +918,19 @@ def _start_node(ir: WorkflowIR, state: RuntimeState, key: OccurrenceKey) -> None
         events.start_node(key, occurrence.activations)
         if events.standard:
             trace = events.nodes[key]
+    if state.observation.status == "cancelling":
+        state.executions[key] = NodeExecution(UNSET, 1)
+        return
     try:
         prepared = _prepare_node(node, occurrence, state, trace)
     except ExecutionFailure as exc:
+        if state.observation.status == "cancelling":
+            state.executions[key] = NodeExecution(UNSET, 1)
+            return
         _node_failed(ir, state, key, exc)
+        return
+    if state.observation.status == "cancelling":
+        state.executions[key] = NodeExecution(UNSET, 1)
         return
 
     if node.definition.map is None:
@@ -1340,10 +1353,18 @@ def _complete_node(
             output = finish_map(
                 node, execution.inputs, execution.outputs, state.context, trace
             )
-        if (binding := node.definition.output_binding) is not None:
-            _commit_binding(binding, output, state, trace)
+            if state.observation.status == "cancelling":
+                return
+        if (
+            binding := node.definition.output_binding
+        ) is not None and not _commit_binding(binding, output, state, trace):
+            return
     except ExecutionFailure as exc:
+        if state.observation.status == "cancelling":
+            return
         _node_failed(ir, state, key, exc)
+        return
+    if state.observation.status == "cancelling":
         return
 
     occurrence = state.occurrences[key]
@@ -1358,7 +1379,9 @@ def _complete_node(
         and (mapper := node.user_events.node_output) is not None
     ):
         state.user_events.map(mapper, "node_output", key, output)
-    if state.observation.errors and ir.failure_policy != "continue_running_branch":
+    if state.observation.status == "cancelling" or (
+        state.observation.errors and ir.failure_policy != "continue_running_branch"
+    ):
         state.settle_completed_route(occurrence, output, None)
         return
     if events is None or not ir.outgoing(node.id):
@@ -1483,7 +1506,7 @@ def _commit_binding(
     output: Any,
     state: RuntimeState,
     trace: NodeTrace | None = None,
-) -> None:
+) -> bool:
     started = perf_counter_ns() if trace is not None else None
     try:
         result = call_hook(binding, OutputBindingContext(state.context, output))
@@ -1496,18 +1519,21 @@ def _commit_binding(
             raise ContractError("OutputBinding must return ContextPatch or None.")
     except Exception as exc:
         failure = ExecutionFailure("output_binding", exc)
-        if trace is not None:
+        if trace is not None and state.observation.status != "cancelling":
             trace.hook(
                 "OutputBound",
                 perf_counter_ns() - started,
                 error=failure.info(trace.key),
             )
         raise failure from exc
+    if state.observation.status == "cancelling":
+        return False
     deleted = state.apply_context_patch(sets, deletes)
     if trace is not None:
         stopped = perf_counter_ns()
         data = {"set": sets, "deleted": deleted} if trace.full else _NO_DATA
         trace.hook("OutputBound", stopped - started, data=data, started=stopped)
+    return True
 
 
 def _settle_outgoing(
@@ -1524,6 +1550,9 @@ def _settle_outgoing(
     timed = routing is not None and routing.recorder.standard
     node_id = occurrence.node_id
     for edge in workflow.outgoing(node_id):
+        if state.observation.status == "cancelling":
+            state.settle_completed_route(occurrence, output, None)
+            return
         if edge.condition is None:
             selected.add(edge.id)
             if routing is not None:
@@ -1540,6 +1569,9 @@ def _settle_outgoing(
             if type(decision) is not bool:
                 raise ContractError("Condition must return bool.")
         except Exception as exc:  # noqa: BLE001 - Condition is user code.
+            if state.observation.status == "cancelling":
+                state.settle_completed_route(occurrence, output, None)
+                return
             timing = (
                 routing.condition(edge.id, started) if routing is not None else None
             )
@@ -1566,6 +1598,9 @@ def _settle_outgoing(
                 routing.evaluations[edge.id] = decision
             if decision:
                 selected.add(edge.id)
+    if state.observation.status == "cancelling":
+        state.settle_completed_route(occurrence, output, None)
+        return
     scheduler = loop if state.uses_loops else dag
     if failed is None:
         delta = scheduler.complete(workflow, state, key, selected)

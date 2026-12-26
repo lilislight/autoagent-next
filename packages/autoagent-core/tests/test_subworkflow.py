@@ -527,6 +527,16 @@ def test_only_ancestral_workflow_reference_is_recursive(indirect: bool) -> None:
         (
             embedded(
                 Workflow(
+                    "child-dangling-source",
+                    plain("entry", "end"),
+                    (Edge("fine", "entry", "end"), Edge("bad", "missing", "end")),
+                )
+            ),
+            "EDGE_ENDPOINT_UNKNOWN",
+        ),
+        (
+            embedded(
+                Workflow(
                     "cycle",
                     plain("a", "b"),
                     (Edge("a-b", "a", "b"), Edge("b-a", "b", "a")),

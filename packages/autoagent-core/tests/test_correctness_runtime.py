@@ -5,8 +5,12 @@ import asyncio
 import pytest
 
 from autoagent.core import (
+    CheckpointError,
+    ContextPatch,
+    Edge,
     Invocation,
     InvocationControlError,
+    Map,
     Node,
     Operator,
     RetryPolicy,
@@ -205,3 +209,213 @@ async def test_caught_operator_self_cancellation_preserves_business_failure(
             "operator",
             "business after self-cancel",
         )
+
+
+@pytest.mark.parametrize(
+    "trigger", ["node_started", "input_mapping", "binding", "condition"]
+)
+async def test_eager_cancel_stops_admission_and_uncommitted_publication(trigger):
+    ran = []
+    controls = []
+    events = []
+
+    def cancel_now():
+        controls.append(asyncio.create_task(invocation.cancel()))
+
+    def on_runtime(event):
+        events.append(event)
+        if (
+            trigger == "node_started"
+            and event.event_type == "NodeStarted"
+            and event.payload["node_id"] == "a"
+        ):
+            cancel_now()
+
+    def map_a(ctx):
+        ran.append("map_a")
+        if trigger == "input_mapping":
+            cancel_now()
+        return [1]
+
+    def bind_a(ctx):
+        ran.append("bind_a")
+        if trigger == "binding":
+            cancel_now()
+        return ContextPatch(set={"a_committed": True})
+
+    def cond_after_a(ctx):
+        ran.append("cond_after_a")
+        if trigger == "condition":
+            cancel_now()
+        return True
+
+    def bind_b(ctx):
+        ran.append("bind_b")
+        return ContextPatch(set={"b_committed": True})
+
+    def empty_list():
+        return []
+
+    workflow = Workflow(
+        "eager-cancel-admission",
+        (
+            Node("start", Operator("start", empty_list)),
+            Node(
+                "a",
+                Operator("a", lambda x: x),
+                input_mapping=map_a,
+                output_binding=bind_a,
+            ),
+            Node("after_a", Operator("after_a", lambda x: ran.append("after_a") or x)),
+            Node(
+                "b",
+                Operator("b", lambda x: x),
+                map=Map(1, aggregate=lambda ctx: "b_exit"),
+                output_binding=bind_b,
+            ),
+        ),
+        (
+            Edge("to_a", "start", "a"),
+            Edge("to_b", "start", "b"),
+            Edge("to_after_a", "a", "after_a", cond_after_a),
+        ),
+    )
+    invocation = Invocation(
+        workflow, runtime_event_handler=on_runtime, runtime_event_level="standard"
+    )
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        result = await asyncio.wait_for(invocation.run(), 2)
+        [cancelled] = await asyncio.gather(*controls)
+    finally:
+        loop.set_task_factory(previous)
+
+    assert cancelled is result
+    assert result.state.status == "cancelled"
+    assert not result.errors
+    assert "after_a" not in ran and "after_a" not in result.outputs
+    if trigger in ("node_started", "input_mapping"):
+        assert "bind_b" not in ran and "b" not in result.outputs
+        assert result.context == {}
+    elif trigger == "binding":
+        # Empty-Map sibling 'b' already completed before 'a' settled; keep 'b', drop 'a' patch.
+        assert result.outputs == {"b": "b_exit"}
+        assert result.context == {"b_committed": True}
+    else:
+        assert result.outputs == {"b": "b_exit"}
+        assert result.context == {"b_committed": True, "a_committed": True}
+    started_nodes = {
+        e.payload["node_id"] for e in events if e.event_type == "NodeStarted"
+    }
+    settled_nodes = {
+        e.payload["node_id"]
+        for e in events
+        if e.event_type in ("NodeCompleted", "NodeCancelled", "NodeFailed")
+    }
+    assert started_nodes == settled_nodes
+
+
+@pytest.mark.parametrize("trigger", ["node_started", "input_mapping", "input_mapped"])
+async def test_eager_pause_during_node_startup_parks_before_segment_and_roundtrips_checkpoint(
+    trigger,
+):
+    calls = []
+    pauses = []
+    events = []
+
+    def pause_now():
+        pauses.append(asyncio.create_task(invocation.pause()))
+
+    def on_runtime(event):
+        events.append(event)
+        if (
+            trigger == "node_started"
+            and event.event_type == "NodeStarted"
+            and event.payload["node_id"] == "a"
+        ) or (
+            trigger == "input_mapped"
+            and event.event_type == "InputMapped"
+            and event.payload["node_id"] == "a"
+        ):
+            pause_now()
+
+    def map_a(ctx):
+        calls.append(("map_a", ctx.incoming["to_a"]))
+        if trigger == "input_mapping":
+            pause_now()
+        return ctx.incoming["to_a"] + 1
+
+    def op_a(value):
+        calls.append(("op_a", value))
+        return value * 2
+
+    def op_b(value):
+        calls.append(("op_b", value))
+        return value + 10
+
+    workflow = Workflow(
+        "eager-pause-startup",
+        (
+            Node("start", Operator("start", lambda x: x)),
+            Node("a", Operator("a", op_a), input_mapping=map_a),
+            Node("b", Operator("b", op_b)),
+        ),
+        (Edge("to_a", "start", "a"), Edge("to_b", "start", "b")),
+    )
+    invocation = Invocation(
+        workflow,
+        input=5,
+        runtime_event_handler=on_runtime,
+        runtime_event_level="standard",
+    )
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        paused = await asyncio.wait_for(invocation.run(), 2)
+        [pause_result] = await asyncio.gather(*pauses)
+    finally:
+        loop.set_task_factory(previous)
+
+    assert pause_result is paused
+    assert paused.state.status == "paused"
+    assert calls == [("map_a", 5)]
+    saved = invocation.checkpoint()
+    assert saved["executions"][("a", ())]["next_index"] == 0
+    assert saved["ready"] == (("b", ()),)
+    damaged = {
+        **saved,
+        "executions": {
+            ("a", ()): {
+                k: v for k, v in saved["executions"][("a", ())].items() if k != "input"
+            }
+        },
+    }
+    invocation.unload()
+    with pytest.raises(CheckpointError, match="missing Node input"):
+        Invocation.from_checkpoint(workflow, damaged)
+
+    resumed_events = []
+    restored = Invocation.from_checkpoint(
+        workflow,
+        saved,
+        runtime_event_handler=resumed_events.append,
+        runtime_event_level="standard",
+    )
+    final = await asyncio.wait_for(restored.run(), 2)
+    assert final.state.status == "completed"
+    assert final.outputs == {"a": 12, "b": 15}
+    assert calls == [("map_a", 5), ("op_b", 5), ("op_a", 6)] or calls == [
+        ("map_a", 5),
+        ("op_a", 6),
+        ("op_b", 5),
+    ]
+    [call_a] = [
+        e
+        for e in resumed_events
+        if e.event_type == "OperatorCallStarted" and e.payload["node_id"] == "a"
+    ]
+    assert call_a.timing is not None and call_a.timing.queue_ns is not None
+    assert call_a.timing.queue_ns >= 0
