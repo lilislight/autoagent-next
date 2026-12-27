@@ -76,7 +76,7 @@ def repair_dangling_tool_calls(
 
 - **`segment_atomic_units(history)`**（明确以**每轮模型输出及其闭合工具批次**为切分边界，避免长自治任务聚成巨型单单元）：
   1. 独立的 `LLMMessage`（`role` 为 `"user"` / `"system"` / `"developer"`，且当前无未闭合 `pending` `call_id`）自成一个原子单元；
-  2. 一轮模型输出（连续的 `LLMReasoning*`、`LLMMessage(role="assistant")*`、`LLMToolCall+`）连同紧随其后**所有匹配的 `LLMToolResult`** 组成一个原子单元；一旦该批次最后一个 `LLMToolResult` 使 `pending` 归零，**该单元立即闭合**，下一条模型输出（例如下一轮 `LLMReasoning` / `LLMMessage(assistant)` / `LLMToolCall`）自动开启新单元；
+  2. 一轮模型输出（工具结果回填开始前，同一响应内可任意顺序或交错出现的 `LLMReasoning`、`LLMMessage(role="assistant")`、`LLMToolCall+`，适配 OpenAI Responses API 推理模型多工具交错输出）连同紧随其后**所有匹配的 `LLMToolResult`** 组成一个原子单元；一旦该批次最后一个 `LLMToolResult` 使 `pending` 归零，**该单元立即闭合**，下一条模型输出（例如下一轮 `LLMReasoning` / `LLMMessage(assistant)` / `LLMToolCall`）自动开启新单元；
   3. 不带 `LLMToolCall` 的纯文本/多模态 `assistant` 回复（含紧邻前置的 `LLMReasoning`）在遇到下一条独立消息/下一轮或历史末尾时自成一个原子单元；
   4. 若历史存在未闭合的 `LLMToolCall` 或孤立/重复 `LLMToolResult`，明确抛出 `ValueError`（调用方可在切分前调用 `repair_dangling_tool_calls`）。
   - **预期切分示例**：

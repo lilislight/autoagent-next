@@ -761,7 +761,7 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 1. **历史完整性与锚点（`history.py`）**：
    - `TokenAnchor(fingerprint, input_tokens, item_count, ephemeral_tokens=0)`：指纹仅哈希稳定前缀，命中时扣除上轮 `ephemeral_tokens` 再叠加增量历史（$O(\Delta)$）与本轮 `ephemeral_tokens`，消除临时注入重复计费；失配或压缩后回退全量估算；多模态块按固定常数估算而非 Base64 字节数，`native` 密文不计入字符估算。
-   - `segment_atomic_units` 以每轮模型输出及其闭合工具批次为原子切分边界（`LLMReasoning(native=...)`、`LLMMessage(assistant)`、`LLMToolCall` 及全部匹配 `LLMToolResult` 同组，`pending` 归零即闭合开启下一单元），避免长自治任务聚成巨型单单元。
+   - `segment_atomic_units` 以每轮模型输出及其闭合工具批次为原子切分边界（工具结果回填开始前，同一模型响应内交错出现的 `LLMReasoning(native=...)`、`LLMMessage(assistant)`、`LLMToolCall` 均留在同一单元，连同全部匹配 `LLMToolResult` 在 `pending` 归零时立即闭合开启下一单元），避免长自治任务聚成巨型单单元并兼容 Responses API 推理模型多工具交错输出。
    - `validate_tool_history` 校验配对完整性；`repair_dangling_tool_calls` 在硬打断或异常中断后自动为未闭合 `LLMToolCall` 补齐合成错误 `LLMToolResult`。
 2. **临时上下文注入（`injector.py`）**：
    - `ContextInjector` 为同步/异步函数式 Protocol，接收 `InjectionContext(history, step, context)` 返回 `InjectionResult(instructions, items) | None`。
@@ -778,12 +778,12 @@ Skill 是知识、指令与资源访问对象，不是 Tool、Agent 或 Runtime�
 
 ## 12. Core 集成与 Agent 编排（`orchestration`）
 
-*状态：Phase 8 已验收（2026-12-24，最终提交 `73e7d2f`，AD-023、AD-025），详见 [PHASE8.md](requirements/PHASE8.md) 与 [最终验收](reviews/PHASE8-ACCEPTANCE.md)。*
+*状态：Phase 8 已验收（2026-12-24 初版验收，2026-12-27 合并前收口提交 `828142f` 复审验收，AD-023、AD-025），详见 [PHASE8.md](requirements/PHASE8.md) 与 [最终验收](reviews/PHASE8-ACCEPTANCE.md)。*
 
-- **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态（公开 `AgentState`，含跨 `tools_execute` / 审批挂起边界的 `pending_response: LLMResponse | None`）存放在 `Invocation.context`（`history_key`/`state_key`），保证挂起 Checkpoint 仅含公开 Pydantic Model，天然随 `InvocationResult.context` 公开并随 `checkpoint()` 原子保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
+- **状态与依赖分离（AD-023）**：Turn 内工作历史与轮次状态（公开 `AgentState`，含跨 `tools_execute` / 审批挂起边界的 `pending_response: LLMResponse | None`）存放在 `Invocation.context`（`history_key`/`state_key`），节点间传输载荷统一采用原生 `dict` 与公开 Pydantic Model，保证任意稳定边界（`created` / `paused` / `suspended`）的 `checkpoint()` 均不含私有类或内部 `@dataclass`，天然随 `InvocationResult.context` 公开并可直接供上层 `autoagent-host` 序列化保存；不可序列化的运行期能力通过强类型 `AgentDeps` 经 Core 通用 `Invocation(..., bindings={deps_key: deps})` 与 `RuntimeAPI.current().bindings` 注入。Session 管理、单会话并发防重入、队列与持久化属于宿主/应用层职责；SDK 仅提供 `agent_initial_context` / `extract_agent_history` 纯数据辅助函数。
 - **权限归属工具（AD-022）**：`AgentDeps` 仅承载 `tool_policy_context`，不持有默认工具权限；所有 `policies` 与 `default_policy` 直接挂在具体 `Tool` 上，运行期可原地更新。
 - **6 节点单回边拓扑（AD-025）**：`build_agent_workflow(...)` 生成可编译复用的静态图 `start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> (prepare_request | finish)`，支持作为 `SubWorkflow` 嵌入自定义大工作流或通过自定义 `deps_key`/`history_key` 组合多 Agent。
-  - `start`：自动执行 `repair_dangling_tool_calls` 并规范化本轮输入写入 `history`。
+  - `start`：自动执行 `repair_dangling_tool_calls` 并规范化本轮输入写入 `history`；多 `SubWorkflow` 直连时仅在确认目标 `history_key` 已承接上游 `AgentOutput` 时忽略该输出，独立 `history_key` 直连未配桥接节点时明确抛出 `TypeError`。
   - `prepare_request`（Header）：先非破坏性 `Mailbox.peek()`，执行 `ContextInjector` 与按需 `ContextCompactor`（保护 `peeked` 尾部项），全部成功后在返回前最后一步 `Mailbox.drain(limit=len(peeked))` 并交由同步 `OutputBinding` 原子提交至 `history`，消除注入/压缩失败或取消时的消息丢失窗口。
   - `llm_call`：独立模型调用节点（支持 `Stream`、`RetryPolicy`、`TimeoutPolicy`），重试不重跑压缩或收件箱消费；更新含 `ephemeral_tokens` 的 `TokenAnchor`。
   - `tools_execute`：`Map` 并发 + 参数解析与权限求值分离（非法参数返回错误 `LLMToolResult`，Resolver/Policy 异常原样传播）+ `ask` 挂起审批（保存可序列化 `PendingToolApproval(call, definition_hash)`）与 `after_approval` 续体（恢复时校验工具存在、`definition_hash` 一致且重算策略不为 `deny`），整批按序原子写入 `history`。

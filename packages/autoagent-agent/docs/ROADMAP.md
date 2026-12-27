@@ -22,7 +22,7 @@
 | 6 | Skills | 否（独立资源访问） | 已独立验收（2026-12-14） |
 | 3 / 5 增量 | Tool `default_policy` 归属调整 | 否 | 已验收（2026-12-24，提交 `b0c5b71`）：[最终验收](reviews/TOOL-DEFAULT-POLICY-ACCEPTANCE.md) |
 | 7 | Context Engineering & Mailbox | 否 | 已验收（2026-12-24，提交 `c32dde4`）：[最终验收](reviews/PHASE7-ACCEPTANCE.md) |
-| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS` 已验收） | 已验收（2026-12-24，最终提交 `73e7d2f`）：[最终验收](reviews/PHASE8-ACCEPTANCE.md) |
+| 8 | Agent Orchestration | 是（Core `RUNTIME-BINDINGS` 已验收） | 已验收（2026-12-27 复审收口，最终提交 `828142f`）：[最终验收](reviews/PHASE8-ACCEPTANCE.md) |
 
 Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 Phase 5 上下文已分别调整为 Phase 8 和 Phase 7；新的 Phase 4–6 对应 Harness 能力。历史文档保留当时编号与语义。
 
@@ -87,7 +87,7 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 ### Phase 8 — Agent Orchestration
 
 - **目标**：基于已验收 Core `Runtime Bindings`（`0cdc526`）与 6 节点单回边拓扑（`start -> prepare_request -> llm_call -> (tools_execute?) -> evaluate_completion -> finish`）交付 `AgentDeps`、`OutputContract` 自动修复、`StopChecker`、并发工具审批挂起/恢复（含 `PendingToolApproval` 定义哈希与策略重检）、`UserEvents` 映射与 `SubWorkflow` 组合能力，在根 `tests/` 建立完整跨包端到端测试（AD-013）。
-- **状态**：**已验收（2026-12-24，负责人确认）**，初版实现 `9a43fc2`，审查修复 `73e7d2f`（移除私有 `_AwaitingTools` 子类，收敛为公开 `AgentState.pending_response` 并补充 JSON 往返恢复回归）。本地 Agent 基础/隔离各 132 passed、根编排 `tests/test_agent_workflow.py` 36 passed、全仓基础 1055 passed、双 extra 全仓 1097 passed / 1 skipped，`examples/agent_workflow.py`、Ruff lint/format 与 sdist/wheel 构建通过；初版 [完整三平台 CI #51487795410](https://github.com/lilislight/autoagent-next/actions/runs/51487795410)（Linux/macOS/Windows）与 Intel macOS [Run #51488066647](https://github.com/lilislight/autoagent-next/actions/runs/51488066647) 全绿，审查修复 [Run #51507421491](https://github.com/lilislight/autoagent-next/actions/runs/51507421491) / [#51507568459](https://github.com/lilislight/autoagent-next/actions/runs/51507568459) Linux 与 Windows 通过（macOS 排队中，因纯 Pydantic 公开字段收敛获负责人验收）。详见 [PHASE8.md](requirements/PHASE8.md)、[实施报告](reports/REPORT-PHASE8-ORCHESTRATION.md)、[最终验收](reviews/PHASE8-ACCEPTANCE.md)、DESIGN §12、AD-023/025。
+- **状态**：**已验收（2026-12-24 初版验收，2026-12-27 合并前收口复审验收，负责人确认）**，初版实现 `9a43fc2`，首轮审查修复 `73e7d2f`（收敛公开 `AgentState.pending_response`），合并前收口提交 `828142f`（R1 节点间载荷全原生 `dict`/公开 `Model` 实现三类稳定边界 Checkpoint 全量可直接序列化；C1 支持单轮响应内交错 `Reasoning`/`Assistant`/`ToolCall`；C2 独立 `history_key` 多 `SubWorkflow` 直连保护；C3 根 `pyproject.toml` 排除 `docs/*.md` 格式检查）。本地 Agent 基础/隔离各 133 passed、根编排 `tests/test_agent_workflow.py` 39 passed、全仓基础 1,059 passed、双 extra 全仓 1,101 passed / 1 skipped，`uv run ruff format --check .`（173 文件）、9 个离线示例与 sdist/wheel 构建通过；[最终三平台 CI #51702946944](https://github.com/lilislight/autoagent-next/actions/runs/51702946944)（Linux/macOS/Windows）全绿通过。详见 [PHASE8.md](requirements/PHASE8.md)、[实施报告](reports/REPORT-PHASE8-ORCHESTRATION.md)、[最终验收](reviews/PHASE8-ACCEPTANCE.md)、DESIGN §11–12、AD-023/025。
 
 ## 5. 下一步
 
@@ -95,5 +95,5 @@ Phase 1–3 编号保持不变。此前尚未开始实现的 Phase 4 编排和 P
 2. Phase 3.1–3.2 已验收；简化 Core 合并基线 713 项通过，3.2 实现后 717 项通过（实现报告）。Phase 3.3 已验收（2026-12-14）；实现报告记录原基线 724 项通过，最新 FileTools 报告记录 896 项通过。
 3. Phase 4.1 已验收（代码基线 7555216，报告 896 项全量测试通过）；Phase 4.2 已独立验收（代码基线 999e00c，三平台 Agent 各 84 passed, 1 skipped）；当前 Phase 4 基础工具范围已收口，其他工具按需增补。Core timing correctness 已同步；最新 Skills 修复矩阵三平台通过，但历史 Windows Stream 间歇性超时仍由 Core 负责人独立分析，不以重跑通过代替根因修复。Rules、内置 OperationResolver、独立 Environment 均暂缓（AD-014）。
 4. Phase 5 已独立验收（代码基线 81bea5c）；Phase 6 已独立验收（代码基线 a388abb），当前 Phase 1–6 基础范围已收口。最新三平台矩阵 Run 49319764080 全部通过；Linux 双 extra 全仓 976 passed, 1 skipped。
-5. 2026-12-24 负责人确认正式验收 `TOOL-DEFAULT-POLICY`（`b0c5b71`）、Phase 7（`c32dde4`）与 Phase 8（`9a43fc2` / 审查修复 `73e7d2f`），`autoagent-agent` 计划内 Phase 1–8 v1 功能域全部收口，授权将 `agent-rebuild` 合入 `main`。
+5. 2026-12-24 负责人确认验收 `TOOL-DEFAULT-POLICY`（`b0c5b71`）、Phase 7（`c32dde4`）与 Phase 8（`9a43fc2` / `73e7d2f`）；2026-12-27 负责人正式验收合并前收口提交 `828142f`（R1/C1/C2/C3），`autoagent-agent` 计划内 Phase 1–8 v1 功能域彻底收官，授权同步最新 Core `main`（`5fde2e5`）后将 `agent-rebuild` 合入 `main`。
 6. 后续开发重心转入 `autoagent-host` 与上层应用集成；`autoagent-agent` 转入稳定维护与按需增量模式（真实远端模型联调、更多协议 Adapter、Embedding Provider、内置工具 Rules / Environment 等按实际需求推进）。
