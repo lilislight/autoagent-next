@@ -16,6 +16,8 @@ class _AuthoredEdge:
     edge: Edge
     local_id: str
     local_source: str
+    invalid_source: bool = False
+    invalid_target: bool = False
 
 
 @dataclass(slots=True)
@@ -90,12 +92,20 @@ def expand(
                 parent.edges.extend(
                     item
                     for item in frame.edges
-                    if item.edge.source in reachable
+                    if (not item.invalid_source and item.edge.source in reachable)
                     or (
-                        item.edge.source not in node_ids
+                        item.invalid_source
+                        and not item.invalid_target
                         and item.edge.target in reachable
                     )
                 )
+
+    for item in root.edges:
+        if item.invalid_source or item.invalid_target:
+            raise WorkflowCompileError(
+                f"Unknown endpoint on edge {item.edge.id!r}.",
+                code="EDGE_ENDPOINT_UNKNOWN",
+            )
 
     # Ownership travels with each node through every selection. A discarded
     # node's qualified ID may now belong to an unrelated placement.
@@ -155,7 +165,15 @@ def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
             if (edge_id, source, target) == (edge.id, edge.source, edge.target)
             else replace(edge, id=edge_id, source=source, target=target)
         )
-        frame.edges.append(_AuthoredEdge(resolved, edge.id, edge.source))
+        frame.edges.append(
+            _AuthoredEdge(
+                resolved,
+                edge.id,
+                edge.source,
+                source not in node_ids,
+                target not in node_ids,
+            )
+        )
     return node_ids
 
 
@@ -175,8 +193,10 @@ def _select(frame: _Frame, nodes: set[str]) -> tuple[str, str, set[str]]:
     outgoing: dict[str, list[str]] = defaultdict(list)
     for item in frame.edges:
         edge = item.edge
-        incoming.add(edge.target)
-        outgoing[edge.source].append(edge.target)
+        if not item.invalid_target:
+            incoming.add(edge.target)
+        if not item.invalid_source:
+            outgoing[edge.source].append("" if item.invalid_target else edge.target)
 
     entries = {
         name: entry

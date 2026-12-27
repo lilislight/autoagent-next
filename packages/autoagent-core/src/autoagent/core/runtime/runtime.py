@@ -963,13 +963,14 @@ def _take_unit(execution: NodeExecution) -> int | Unit | None:
 
 
 def _admit_segments(ir: WorkflowIR, state: RuntimeState, drive: _Drive) -> None:
-    while state.runnable:
+    while state.runnable and state.observation.status == "running":
         key, _ = state.runnable.popitem(last=False)
         node, execution = ir.node(key[0]), state.executions[key]
         options = node.definition.map
         limit = options.max_concurrency if options is not None else 1
         while (
-            not execution.abandoned
+            state.observation.status == "running"
+            and not execution.abandoned
             and execution.active < limit
             and (unit := _take_unit(execution)) is not None
         ):
@@ -1004,6 +1005,11 @@ async def _run_slot(
             bookkeeping = perf_counter_ns()
             call = CallTrace(trace)
             events.charge(bookkeeping, trace)
+    aborted = (
+        (lambda: execution.abandoned or state.observation.status == "cancelling")
+        if call is not None
+        else None
+    )
     access = _SlotAccess(asyncio.current_task(), state.bindings)
     token = _current.set(access)
     try:
@@ -1055,6 +1061,7 @@ async def _run_slot(
                 access,
                 call,
                 on_chunk,
+                aborted,
             )
             del continuation
             try:
