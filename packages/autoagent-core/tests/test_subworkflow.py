@@ -726,6 +726,137 @@ def _first_incoming(ctx: InputMappingContext) -> int:
             ),
             (Edge("link", "a", "a/b"),),
         ),
+        # 5a. Self-mount prefix collision on target ("a/end" inside SubWorkflow("a", ...)).
+        Workflow(
+            "self-prefix-target-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            *plain("entry", "mid"),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("e1", "entry", "mid"),
+                            Edge("e2", "mid", "end"),
+                            Edge("bad", "entry", "a/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5b. Self-mount prefix collision on source ("a/entry" inside SubWorkflow("a", ...)).
+        Workflow(
+            "self-prefix-source-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            *plain("entry", "mid"),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("e1", "entry", "mid"),
+                            Edge("e2", "mid", "end"),
+                            Edge("bad", "a/entry", "end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5c. Self-mount prefix collision with existing direct edge must not drift to EDGE_DUPLICATE_ENDPOINTS.
+        Workflow(
+            "self-prefix-duplicate-pair-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            Node("entry", ECHO),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("fine", "entry", "end"),
+                            Edge("bad", "entry", "a/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5d. Multi-level self-mount prefix collision from leaf ("a/b/end" inside "a" -> "b").
+        Workflow(
+            "ancestor-self-prefix-leaf-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "middle",
+                        (
+                            SubWorkflow(
+                                "b",
+                                Workflow(
+                                    "leaf",
+                                    (
+                                        *plain("entry", "mid"),
+                                        Node(
+                                            "end", ECHO, input_mapping=_first_incoming
+                                        ),
+                                    ),
+                                    (
+                                        Edge("e1", "entry", "mid"),
+                                        Edge("e2", "mid", "end"),
+                                        Edge("bad", "entry", "a/b/end"),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        (),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5e. Multi-level self-mount prefix collision from middle ("a/b/end" instead of "b/end" inside "a").
+        Workflow(
+            "ancestor-self-prefix-middle-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "middle",
+                        (
+                            Node("start", ECHO),
+                            SubWorkflow(
+                                "b",
+                                Workflow(
+                                    "leaf",
+                                    (
+                                        Node("entry", ECHO),
+                                        Node(
+                                            "end", ECHO, input_mapping=_first_incoming
+                                        ),
+                                    ),
+                                    (Edge("fine", "entry", "end"),),
+                                ),
+                            ),
+                        ),
+                        (
+                            Edge("e1", "start", "b"),
+                            Edge("bad", "start", "a/b/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
     ],
     ids=[
         "parent-source",
@@ -734,6 +865,11 @@ def _first_incoming(ctx: InputMappingContext) -> int:
         "ancestor-target",
         "sibling-expanded",
         "sibling-prefix",
+        "self-prefix-target",
+        "self-prefix-source",
+        "self-prefix-duplicate-pair",
+        "ancestor-self-prefix-leaf",
+        "ancestor-self-prefix-middle",
     ],
 )
 def test_subworkflow_invalid_endpoints_cannot_resolve_outside_their_scope(
@@ -742,6 +878,21 @@ def test_subworkflow_invalid_endpoints_cannot_resolve_outside_their_scope(
     with pytest.raises(WorkflowCompileError) as caught:
         WorkflowCompiler().compile(workflow)
     assert caught.value.code == "EDGE_ENDPOINT_UNKNOWN"
+
+
+async def test_local_slash_node_matching_mount_prefix_remains_valid() -> None:
+    child = Workflow(
+        "child",
+        (Node("entry", STEP), Node("a/end", STEP)),
+        (Edge("ok", "entry", "a/end"),),
+    )
+    workflow = Workflow("root", (SubWorkflow("a", child),), ())
+    ir = WorkflowCompiler().compile(workflow)
+    assert [(e.id, e.source, e.target) for e in ir.edges] == [
+        ("a/ok", "a/entry", "a/a/end")
+    ]
+    result = await Invocation(ir, input=10).run()
+    assert result.outputs == {"a/a/end": 12}
 
 
 async def test_valid_explicit_expanded_refs_and_pruned_invalid_branches_preserved() -> (

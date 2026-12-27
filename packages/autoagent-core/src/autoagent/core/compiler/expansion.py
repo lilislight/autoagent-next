@@ -158,8 +158,8 @@ def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
         identifier(edge.id, "Edge")
         edge_id = frame.prefix + edge.id
         _require_unique(edge_ids, edge_id, "Edge")
-        source = _endpoint(frame, node_ids, edge.source, 1)
-        target = _endpoint(frame, node_ids, edge.target, 0)
+        source, valid_source = _endpoint(frame, node_ids, edge.source, 1)
+        target, valid_target = _endpoint(frame, node_ids, edge.target, 0)
         resolved = (
             edge
             if (edge_id, source, target) == (edge.id, edge.source, edge.target)
@@ -170,21 +170,25 @@ def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
                 resolved,
                 edge.id,
                 edge.source,
-                source not in node_ids,
-                target not in node_ids,
+                not valid_source,
+                not valid_target,
             )
         )
     return node_ids
 
 
-def _endpoint(frame: _Frame, nodes: set[str], original: str, index: int) -> str:
+def _endpoint(
+    frame: _Frame, nodes: set[str], original: str, index: int
+) -> tuple[str, bool]:
     if not isinstance(original, str):
-        return original
+        return original, False
     if (endpoints := frame.endpoints.get(original)) is not None:
-        return endpoints[index]
+        return endpoints[index], True
     qualified = frame.prefix + original
     # Keep explicit references to expanded IDs available to normal graph validation.
-    return qualified if qualified in nodes else original
+    if qualified in nodes:
+        return qualified, True
+    return original, False
 
 
 def _select(frame: _Frame, nodes: set[str]) -> tuple[str, str, set[str]]:
