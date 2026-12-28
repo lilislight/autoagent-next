@@ -16,6 +16,8 @@ class _AuthoredEdge:
     edge: Edge
     local_id: str
     local_source: str
+    invalid_source: bool = False
+    invalid_target: bool = False
 
 
 @dataclass(slots=True)
@@ -88,8 +90,22 @@ def expand(
                     item for item in frame.nodes if item[0].id in reachable
                 )
                 parent.edges.extend(
-                    item for item in frame.edges if item.edge.source in reachable
+                    item
+                    for item in frame.edges
+                    if (not item.invalid_source and item.edge.source in reachable)
+                    or (
+                        item.invalid_source
+                        and not item.invalid_target
+                        and item.edge.target in reachable
+                    )
                 )
+
+    for item in root.edges:
+        if item.invalid_source or item.invalid_target:
+            raise WorkflowCompileError(
+                f"Unknown endpoint on edge {item.edge.id!r}.",
+                code="EDGE_ENDPOINT_UNKNOWN",
+            )
 
     # Ownership travels with each node through every selection. A discarded
     # node's qualified ID may now belong to an unrelated placement.
@@ -142,25 +158,37 @@ def _add_edges(frame: _Frame, edges: tuple[Edge, ...]) -> set[str]:
         identifier(edge.id, "Edge")
         edge_id = frame.prefix + edge.id
         _require_unique(edge_ids, edge_id, "Edge")
-        source = _endpoint(frame, node_ids, edge.source, 1)
-        target = _endpoint(frame, node_ids, edge.target, 0)
+        source, valid_source = _endpoint(frame, node_ids, edge.source, 1)
+        target, valid_target = _endpoint(frame, node_ids, edge.target, 0)
         resolved = (
             edge
             if (edge_id, source, target) == (edge.id, edge.source, edge.target)
             else replace(edge, id=edge_id, source=source, target=target)
         )
-        frame.edges.append(_AuthoredEdge(resolved, edge.id, edge.source))
+        frame.edges.append(
+            _AuthoredEdge(
+                resolved,
+                edge.id,
+                edge.source,
+                not valid_source,
+                not valid_target,
+            )
+        )
     return node_ids
 
 
-def _endpoint(frame: _Frame, nodes: set[str], original: str, index: int) -> str:
+def _endpoint(
+    frame: _Frame, nodes: set[str], original: str, index: int
+) -> tuple[str, bool]:
     if not isinstance(original, str):
-        return original
+        return original, False
     if (endpoints := frame.endpoints.get(original)) is not None:
-        return endpoints[index]
+        return endpoints[index], True
     qualified = frame.prefix + original
     # Keep explicit references to expanded IDs available to normal graph validation.
-    return qualified if qualified in nodes else original
+    if qualified in nodes:
+        return qualified, True
+    return original, False
 
 
 def _select(frame: _Frame, nodes: set[str]) -> tuple[str, str, set[str]]:
@@ -169,8 +197,10 @@ def _select(frame: _Frame, nodes: set[str]) -> tuple[str, str, set[str]]:
     outgoing: dict[str, list[str]] = defaultdict(list)
     for item in frame.edges:
         edge = item.edge
-        incoming.add(edge.target)
-        outgoing[edge.source].append(edge.target)
+        if not item.invalid_target:
+            incoming.add(edge.target)
+        if not item.invalid_source:
+            outgoing[edge.source].append("" if item.invalid_target else edge.target)
 
     entries = {
         name: entry

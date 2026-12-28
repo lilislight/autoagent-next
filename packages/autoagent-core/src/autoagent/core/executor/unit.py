@@ -89,6 +89,7 @@ async def execute_segment(
     access: _SlotAccess,
     call: CallTrace | None = None,
     on_chunk: Callable[[Any], None] | None = None,
+    aborted: Callable[[], bool] | None = None,
 ) -> Any:
     if continuation is None:
         handler = node.entry
@@ -102,6 +103,8 @@ async def execute_segment(
     if call is not None:
         call.start(input_value, continuation, streaming=handler.stream_kind is not None)
     del continuation
+    if aborted is not None and aborted():
+        return None
 
     access.streaming = handler.stream_kind is not None
     remaining = None

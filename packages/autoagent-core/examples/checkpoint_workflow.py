@@ -1,6 +1,7 @@
-"""Park an invocation, then restore it from a JSON file and respond."""
+"""Park an invocation, persist its native checkpoint externally, and respond."""
 
 import asyncio
+import pickle
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -26,13 +27,11 @@ async def main() -> None:
     parked = await invocation.run()
     [request_id] = parked.state.suspensions
     with TemporaryDirectory() as directory:
-        path = Path(directory) / "parked.json"
-        path.write_text(invocation.checkpoint(), encoding="utf-8")
+        path = Path(directory) / "parked.pkl"
+        path.write_bytes(pickle.dumps(invocation.checkpoint()))
         invocation.unload()
 
-        restored = Invocation.from_checkpoint(
-            workflow, path.read_text(encoding="utf-8")
-        )
+        restored = Invocation.from_checkpoint(workflow, pickle.loads(path.read_bytes()))
         result = await restored.resume({request_id: 2})
         print(result.outputs["exit"])
 
