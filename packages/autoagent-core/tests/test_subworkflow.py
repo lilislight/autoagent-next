@@ -527,6 +527,16 @@ def test_only_ancestral_workflow_reference_is_recursive(indirect: bool) -> None:
         (
             embedded(
                 Workflow(
+                    "child-dangling-source",
+                    plain("entry", "end"),
+                    (Edge("fine", "entry", "end"), Edge("bad", "missing", "end")),
+                )
+            ),
+            "EDGE_ENDPOINT_UNKNOWN",
+        ),
+        (
+            embedded(
+                Workflow(
                     "cycle",
                     plain("a", "b"),
                     (Edge("a-b", "a", "b"), Edge("b-a", "b", "a")),
@@ -552,6 +562,384 @@ def test_invalid_placement_uses_graph_and_boundary_errors(
     with pytest.raises(WorkflowCompileError) as caught:
         WorkflowCompiler().compile(workflow)
     assert caught.value.code == code
+
+
+def _first_incoming(ctx: InputMappingContext) -> int:
+    return next(iter(ctx.incoming.values()))
+
+
+@pytest.mark.parametrize(
+    "workflow",
+    [
+        # 1. Child invalid source collides with parent node name.
+        Workflow(
+            "parent-source-collision",
+            (
+                Node("missing", Operator("seed", lambda: 1)),
+                SubWorkflow(
+                    "stage",
+                    Workflow(
+                        "child",
+                        (
+                            Node("entry", ECHO),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("fine", "entry", "end"),
+                            Edge("bad", "missing", "end"),
+                        ),
+                    ),
+                ),
+            ),
+            (Edge("start", "missing", "stage"),),
+        ),
+        # 2. Child invalid target collides with parent node name.
+        Workflow(
+            "parent-target-collision",
+            (
+                Node("missing", ECHO, input_mapping=_first_incoming),
+                SubWorkflow(
+                    "stage",
+                    Workflow(
+                        "child",
+                        plain("entry", "end"),
+                        (
+                            Edge("fine", "entry", "end"),
+                            Edge("bad", "entry", "missing"),
+                        ),
+                    ),
+                ),
+            ),
+            (Edge("finish", "stage", "missing"),),
+        ),
+        # 3a. Multi-level nested invalid source collides with root ancestor node name.
+        Workflow(
+            "ancestor-source-collision",
+            (
+                Node("missing", Operator("seed", lambda: 1)),
+                SubWorkflow(
+                    "outer",
+                    Workflow(
+                        "middle",
+                        (
+                            SubWorkflow(
+                                "inner",
+                                Workflow(
+                                    "leaf",
+                                    (
+                                        Node("entry", ECHO),
+                                        Node(
+                                            "end", ECHO, input_mapping=_first_incoming
+                                        ),
+                                    ),
+                                    (
+                                        Edge("fine", "entry", "end"),
+                                        Edge("bad", "missing", "end"),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        (),
+                    ),
+                ),
+            ),
+            (Edge("start", "missing", "outer"),),
+        ),
+        # 3b. Multi-level nested invalid target collides with root ancestor node name (including prefixed ID).
+        Workflow(
+            "ancestor-target-collision",
+            (
+                SubWorkflow(
+                    "outer",
+                    Workflow(
+                        "middle",
+                        (
+                            SubWorkflow(
+                                "inner",
+                                Workflow(
+                                    "leaf",
+                                    plain("entry", "end"),
+                                    (
+                                        Edge("fine", "entry", "end"),
+                                        Edge("bad", "entry", "missing"),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        (),
+                    ),
+                ),
+                Node("outer/inner/missing", ECHO, input_mapping=_first_incoming),
+                Node("missing", ECHO, input_mapping=_first_incoming),
+            ),
+            (
+                Edge("to_prefixed", "outer", "outer/inner/missing"),
+                Edge("to_plain", "outer", "missing"),
+            ),
+        ),
+        # 4a. Sibling SubWorkflow collision via sibling expanded ID.
+        Workflow(
+            "sibling-expanded-collision",
+            (
+                SubWorkflow(
+                    "first",
+                    Workflow(
+                        "c1",
+                        plain("entry", "end"),
+                        (
+                            Edge("fine", "entry", "end"),
+                            Edge("bad", "entry", "second/work"),
+                        ),
+                    ),
+                ),
+                SubWorkflow(
+                    "second",
+                    Workflow(
+                        "c2",
+                        (Node("work", ECHO, input_mapping=_first_incoming),),
+                        (),
+                    ),
+                ),
+            ),
+            (Edge("link", "first", "second"),),
+        ),
+        # 4b. Sibling SubWorkflow prefix-concatenation collision ("a" + "b/x" == "a/b" + "x").
+        Workflow(
+            "sibling-prefix-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "c1",
+                        plain("entry", "end"),
+                        (Edge("fine", "entry", "end"), Edge("bad", "entry", "b/x")),
+                    ),
+                ),
+                SubWorkflow(
+                    "a/b",
+                    Workflow(
+                        "c2",
+                        (Node("x", ECHO, input_mapping=_first_incoming),),
+                        (),
+                    ),
+                ),
+            ),
+            (Edge("link", "a", "a/b"),),
+        ),
+        # 5a. Self-mount prefix collision on target ("a/end" inside SubWorkflow("a", ...)).
+        Workflow(
+            "self-prefix-target-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            *plain("entry", "mid"),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("e1", "entry", "mid"),
+                            Edge("e2", "mid", "end"),
+                            Edge("bad", "entry", "a/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5b. Self-mount prefix collision on source ("a/entry" inside SubWorkflow("a", ...)).
+        Workflow(
+            "self-prefix-source-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            *plain("entry", "mid"),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("e1", "entry", "mid"),
+                            Edge("e2", "mid", "end"),
+                            Edge("bad", "a/entry", "end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5c. Self-mount prefix collision with existing direct edge must not drift to EDGE_DUPLICATE_ENDPOINTS.
+        Workflow(
+            "self-prefix-duplicate-pair-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "child",
+                        (
+                            Node("entry", ECHO),
+                            Node("end", ECHO, input_mapping=_first_incoming),
+                        ),
+                        (
+                            Edge("fine", "entry", "end"),
+                            Edge("bad", "entry", "a/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5d. Multi-level self-mount prefix collision from leaf ("a/b/end" inside "a" -> "b").
+        Workflow(
+            "ancestor-self-prefix-leaf-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "middle",
+                        (
+                            SubWorkflow(
+                                "b",
+                                Workflow(
+                                    "leaf",
+                                    (
+                                        *plain("entry", "mid"),
+                                        Node(
+                                            "end", ECHO, input_mapping=_first_incoming
+                                        ),
+                                    ),
+                                    (
+                                        Edge("e1", "entry", "mid"),
+                                        Edge("e2", "mid", "end"),
+                                        Edge("bad", "entry", "a/b/end"),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        (),
+                    ),
+                ),
+            ),
+            (),
+        ),
+        # 5e. Multi-level self-mount prefix collision from middle ("a/b/end" instead of "b/end" inside "a").
+        Workflow(
+            "ancestor-self-prefix-middle-collision",
+            (
+                SubWorkflow(
+                    "a",
+                    Workflow(
+                        "middle",
+                        (
+                            Node("start", ECHO),
+                            SubWorkflow(
+                                "b",
+                                Workflow(
+                                    "leaf",
+                                    (
+                                        Node("entry", ECHO),
+                                        Node(
+                                            "end", ECHO, input_mapping=_first_incoming
+                                        ),
+                                    ),
+                                    (Edge("fine", "entry", "end"),),
+                                ),
+                            ),
+                        ),
+                        (
+                            Edge("e1", "start", "b"),
+                            Edge("bad", "start", "a/b/end"),
+                        ),
+                    ),
+                ),
+            ),
+            (),
+        ),
+    ],
+    ids=[
+        "parent-source",
+        "parent-target",
+        "ancestor-source",
+        "ancestor-target",
+        "sibling-expanded",
+        "sibling-prefix",
+        "self-prefix-target",
+        "self-prefix-source",
+        "self-prefix-duplicate-pair",
+        "ancestor-self-prefix-leaf",
+        "ancestor-self-prefix-middle",
+    ],
+)
+def test_subworkflow_invalid_endpoints_cannot_resolve_outside_their_scope(
+    workflow: Workflow,
+) -> None:
+    with pytest.raises(WorkflowCompileError) as caught:
+        WorkflowCompiler().compile(workflow)
+    assert caught.value.code == "EDGE_ENDPOINT_UNKNOWN"
+
+
+async def test_local_slash_node_matching_mount_prefix_remains_valid() -> None:
+    child = Workflow(
+        "child",
+        (Node("entry", STEP), Node("a/end", STEP)),
+        (Edge("ok", "entry", "a/end"),),
+    )
+    workflow = Workflow("root", (SubWorkflow("a", child),), ())
+    ir = WorkflowCompiler().compile(workflow)
+    assert [(e.id, e.source, e.target) for e in ir.edges] == [
+        ("a/ok", "a/entry", "a/a/end")
+    ]
+    result = await Invocation(ir, input=10).run()
+    assert result.outputs == {"a/a/end": 12}
+
+
+async def test_valid_explicit_expanded_refs_and_pruned_invalid_branches_preserved() -> (
+    None
+):
+    inner = Workflow(
+        "inner",
+        (
+            *plain("keep_start", "dead"),
+            Node("keep_end", ECHO, input_mapping=_first_incoming),
+        ),
+        (
+            Edge("keep", "keep_start", "keep_end"),
+            # Unreachable branch references 'missing' which exists in parent; pruning drops it before validation.
+            Edge("dead_out", "dead", "missing"),
+            Edge("dead_in", "missing", "dead"),
+        ),
+    )
+    middle = Workflow(
+        "middle",
+        (
+            Node("begin", STEP),
+            SubWorkflow("sub", inner, entry_node_id="keep_start"),
+            Node("after", STEP),
+        ),
+        (
+            Edge("explicit_in", "begin", "sub/keep_end"),
+            Edge("explicit_out", "sub/keep_end", "after"),
+        ),
+    )
+    root = Workflow(
+        "root",
+        (
+            Node("missing", STEP),
+            SubWorkflow("box", middle, entry_node_id="begin", exit_node_id="after"),
+        ),
+        (Edge("root_to_box", "missing", "box"),),
+    )
+    ir = WorkflowCompiler().compile(root)
+    assert tuple(n.id for n in ir.nodes) == (
+        "missing",
+        "box/begin",
+        "box/sub/keep_end",
+        "box/after",
+    )
+    result = await Invocation(ir, input=10).run()
+    assert result.outputs == {"box/after": 13}
 
 
 def test_placeholder_has_no_execution_options_and_slashes_are_allowed() -> None:
