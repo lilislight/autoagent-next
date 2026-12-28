@@ -38,7 +38,7 @@ Core 负责其私有运行结构转换、Checkpoint 提取/重建及原生 Event
 
 ## HD-005 — 功能设计先行，基础设施先实现
 
-**状态：负责人已确认（2026-12-13）。**
+**状态：已被 HD-010 替代（2026-12-27）；原确认于 2026-12-13。**
 
 将原先先详细设计 Storage 的路线调整为：Phase 1 先完成 Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Residency、Lifecycle 与统一数据模型的功能设计；Phase 2 再设计并实现 Codec、Storage Contract、MemoryStorage、DatabaseStorage；Phase 3 实现 Events；Phase 4 实现 Host 管理；Phase 5 集成与性能验收。具体阶段见 [ROADMAP](ROADMAP.md)。
 
@@ -79,3 +79,25 @@ SubWorkflow 分组由 Core Compiler 输出真实归属，Host 不猜测节点前
 Registry 以简单注册映射为基础，Metadata 优先普通 JSON 兼容结构、语义只读；查询同源，不建立通用冻结/序列化/类型框架。Schema 由 TypeAdapter 生成完整类型，失败安全降级，不自行递归解析或组合复杂子 Schema；Map 保留数组形状，未知类型无需精细显示。实现范围、非范围和验收以更新后的 [PHASE1.1](requirements/PHASE1.1.md) 为准。首次实现及审查作为历史证据保留；R1/R2/R3 的正确性目标仍适用，保留旧部分 Schema 的实现建议已被重写要求替代。
 
 2026-12-18 负责人确认验收。重写及后续 P1/P2 修复经过独立复验，采用单份静态 Metadata 和 Pydantic 整体 Schema 生成，未知描述局部降级。验收范围及证据见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。HD-006/007/008/009 的功能语义保持有效。
+
+## HD-010 — 聚焦四大组件与纵向 6 阶段递进路线
+
+**状态：负责人已确认（2026-12-27）；替代 HD-005 的大瀑布阶段顺序。**
+
+将 Host 的功能组织与开发节奏调整为更清晰、反馈更快的纵向闭环：
+
+1. **明确核心定位与四大高内聚组件**：Host 是面向单进程 / 单 Worker 的“执行托管容器 + 标准执行数据层”，收敛为 `Registry & Metadata`、`Runtime / Execution Manager`、`Event Pipeline`、`Codec & Storage` 四块核心组件；`Query` 作为驻留态与历史态的统一只读视图、`Lifecycle` 作为跨组件启停与关闭协调，不再拆分为独立子系统。
+2. **明确与 Core / Agent 的单向关系**：`autoagent-host` 仅依赖 `autoagent-core`，不依赖 `autoagent-agent`；`autoagent-agent`（Phase 1–8 已验收）同样仅依赖 `autoagent-core`。上层应用（CLI、Local Server、Coding Agent、Platform Worker）组合 `host` 与 `agent`，同时 `agent_workflow` 作为 Host 各阶段最真实的端到端验证负载（验证 `bindings`、大 `Result.context`、`Suspension`/`Checkpoint` 恢复及高频流式 `UserEvent`）。
+3. **重排为 6 个纵向阶段**（详见 [ROADMAP](ROADMAP.md)）：
+   - Phase 1：Workflow Registry（进程内，已正式验收，沿用原 Phase 1.1 验收基线）；
+   - Phase 2：进程内 Host 运行时闭环（Invocation 托管、前后台 Task 驱动、控制透传、`bindings`、实时事件订阅与优雅关闭）；
+   - Phase 3：统一数据模型、Codec 与 MemoryStorage（落地 5 类标准记录、默认 Codec、`Storage` 契约、Checkpoint/Unload/Load 恢复闭环、终态释放与 Registry 历史留存）；
+   - Phase 4：DatabaseStorage（基于 SQLAlchemy ORM 支持 SQLite / PostgreSQL）；
+   - Phase 5：异步 Event 管线与一致性观测（同步边界编码隔离、Buffer/批量 Writer、Backpressure、flush、历史+实时衔接及性能验证）；
+   - Phase 6：跨包集成与最终验收。
+4. **Phase 2 实施前架构前提**：在进入 Phase 2 编码前先行拍板 Host 对外 API 的同步 / 异步边界，确保 Phase 3–5 接入异步数据库与异步 Event Writer 时均为纯增量扩展，不破坏既有公开签名。
+5. **同步 Core 基线**：纳入已验收并同步至 `host` 的 Core DEC-042（`Invocation Runtime Bindings`，Core 验收提交 `0cdc526`）。
+
+原因：原 HD-005 将全部 6 域纸面设计、Codec/Storage、异步 Event 管线全部前置在能跑通第一条 Workflow 之前，反馈环过长且 Phase 1 与 Phase 4 目录镜像重复。随着 Core（含 DEC-042）与 Agent（Phase 1–8）均已验收，先在内存跑通真实运行时闭环，再用真实运行数据收敛统一数据模型、Codec 与 Storage，既避免了脱离场景拍脑袋定表结构，又能更早暴露并发、控制与事件语义问题。
+
+影响：替代 HD-005 的阶段拆分与实现顺序，不改变 HD-001 至 HD-004 已确认的包边界与独立 Storage 定位，亦不改变 HD-006 至 HD-009 已验收的 Registry 功能语义与历史证据。每个阶段仍遵守“先确认设计并形成 requirements，再编写生产代码，经独立审查与负责人确认后验收”的原则。

@@ -2,23 +2,28 @@
 
 ## 1. 定位
 
-Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent-core 管理已注册 Workflow、Invocation 及标准执行数据。Host 不创建 Worker，不承担分布式协调，不依赖 autoagent-agent 或 HTTP Server。Core 保持独立执行内核，不认识 Host 或 Storage。
+Host 是面向单个 Worker / Process 的可嵌入 Python SDK，核心定位为**单进程 / 单 Worker 的执行托管容器 + 标准执行数据层**。它基于 `autoagent-core` 收口上层应用普遍需要的五类通用运行设施：多 Workflow / 多版本定义托管、多 Invocation 并发运行与控制、`bindings` 注入及稳定边界恢复卸载、双通道事件实时观测与异步落盘、以及 5 类标准执行数据的内存 / 数据库持久化查询。
 
-本文件记录已确认的总体边界。具体 API、数据模型、并发与持久化契约尚待设计确认，不把本文中的功能方向视为实现授权。
+三包保持严格单向依赖、互不循环：
 
-## 2. 功能域
+- `autoagent-core`：零依赖纯执行内核，不认识 Host、Storage 或 Agent；
+- `autoagent-agent`：仅依赖 `core`（不依赖 `host`），提供模型、工具、上下文及可复用的 `agent_workflow`；
+- `autoagent-host`：仅依赖 `core`（不依赖 `agent`、HTTP Server 或 UI），不创建 Worker，不承担分布式调度、Session/Conversation 或用户权限。
 
-| 功能域 | 职责 |
-| --- | --- |
-| Registry | Workflow 注册、ID/Version 查找、编译结果及图元数据；可执行定义由调用方提供 |
-| Invocation | 创建、持有、运行和控制 Invocation；协调执行 Task、稳定边界 Checkpoint、Load/Unload |
-| Storage | 标准运行数据的 Memory 与数据库存储、查询；不持有 Core RuntimeState |
-| Events | 对接 Core 独立同步 Runtime/User Event Handler，处理 Runtime Event / User Event 的保存和实时观测 |
-| Codec | Host 提供默认通用编解码能力；外部公开原生类型及业务对象的序列化与反序列化，具体格式和扩展契约待确认 |
-| Query | 提供当前运行信息和历史记录访问，区分实时状态与已保存事实 |
-| Lifecycle | Host 自身启停、执行 Task 和所用资源的生命周期协调 |
+上层应用（CLI、Coding Agent、本地 Web Server、未来分布式平台 Worker）按需同时组合 `host` 与 `agent`。本文件记录已确认的总体边界与功能契约；具体 API、数据模型、并发与持久化细节按阶段确认，不将未决方向视为实现授权。
 
-上述划分是逻辑职责，不要求每个功能域建立独立 Manager、Package 或接口层。具体文件组织随实现确定。
+## 2. 核心组件划分
+
+Host 在逻辑上收敛为四块高内聚组件：
+
+| 组件 | 核心职责 | 说明 |
+| --- | --- | --- |
+| Registry & Metadata | Workflow 注册、`(workflow_id, version)` 查找、编译共享 `WorkflowIR`、静态图/节点/入口 Schema 提取与历史留存 | 进程内基线已在 Phase 1 验收；历史持久化与跨重启冲突检查在 Phase 3/4 补齐 |
+| Runtime / Execution Manager | 进程内活跃 Invocation 驻留表、前后台 Drive `Task` 管理、控制原语透传、`bindings` 注入、`checkpoint / unload / load` 切换 | 不复制 Core 状态机；驱动与控制语义信任 Core Control Matrix |
+| Event Pipeline | 对接 Core 独立同步 Runtime/User Event Handler；进程内实时订阅；数据库模式下的同步编码隔离、异步缓冲、批量写入、Backpressure 与关闭 flush | 兼顾低延迟实时推流与非阻塞审计落盘，支持历史回放与实时订阅无缝衔接 |
+| Codec & Storage | 默认通用 `Codec` 与可独立使用的 `Storage`（`MemoryStorage` + 基于 SQLAlchemy 的 `DatabaseStorage`） | 负责 5 类标准事实的持久化与查询：Workflow Metadata、Invocation & Result/Context、Checkpoint、RuntimeEvent、UserEvent |
+
+补充职责：`Query` 是驻留内存态与 Storage 历史态的统一只读视图（区分实时状态与已保存事实），`Lifecycle` 是 Runtime、Event Pipeline 与 Storage 的启停及优雅关闭协调；两者为贯穿能力，不强制拆分为独立子系统或独立 Package。上述划分是逻辑职责，具体文件组织随实现确定。
 
 ## 3. Storage 与 Events
 
@@ -34,29 +39,33 @@ Host 是面向单个 Worker / Process 的可嵌入 Python SDK，基于 autoagent
 
 待讨论：Memory 事件所有权与编码、数据库 Event 写入与批次模型、缓冲上限及 Backpressure、持久化失败与 flush、实时订阅与历史查询一致性、Checkpoint/Result/Record 的提交边界、数据库连接/事务及扩展方式。未确定具体表结构、接口、默认配置或自动管理策略。
 
-## 4. 最新 Core 公共接口约束（2026-12-17 同步基线）
+## 4. 最新 Core 公共接口约束（2026-12-27 同步基线）
 
 以下记录已验收 Core 的实际契约，不代表新增 Host 实现决策。
 
-- Checkpoint 是带独立结构版本的原生 dict，包含复合 Key、tuple、set、公开 Core 类型以及业务对象；仅在无 active drive 的 created/paused/suspended 稳定边界获取。运行中和终态不支持 Checkpoint；终态结果单独处理。load/from_checkpoint 需要匹配的 Workflow ID/Version，恢复时重新绑定 Handler 与 level。Core 当前不提供 Fork、运行中 Checkpoint、State Operation 或 Event Replay 恢复 API。
-- Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；所需类型与引用语义在 Phase 1 各功能域及 1.6 汇总确定，Codec 与 Storage 具体支持契约在 Phase 2 确认。
+- Checkpoint 是带独立结构版本的原生 dict，包含复合 Key、tuple、set、公开 Core 类型以及业务对象；仅在无 active drive 的 created/paused/suspended 稳定边界获取。运行中和终态不支持 Checkpoint；终态结果单独处理。load/from_checkpoint 需要匹配的 Workflow ID/Version，恢复时重新绑定 Handler、level 与 bindings。Core 当前不提供 Fork、运行中 Checkpoint、State Operation 或 Event Replay 恢复 API。
+- Checkpoint/事件只提供语义只读，业务对象及部分容器可能共享引用；不能把冻结的 Event 外壳或浅层 dict 当作历史快照。Codec/隔离必须保留缺失与 None、复合键及需要的类型/引用语义；所需类型与引用语义随 Phase 2 跑实后在 Phase 3 统一数据模型与 Codec 契约中最终定稿。
 - RuntimeEvent 与 UserEvent Handler 为独立同步 Callable；不绑定时不生成相应 Event、不调用相应 Mapper、不推进对应序号。两个序号独立，Checkpoint 保留高水位，恢复不补发历史。RuntimeEvent 有 event_type、payload、timing、has_data/data；UserEvent 仅 invocation_id、sequence、timestamp、type、data。两种 timestamp 为 Unix epoch 微秒；Timing duration 为纳秒。普通 Handler 异常被 Core 隔离并记录，不转为业务失败或 Retry。
-- Invocation 构造期间可同步交付 InvocationCreated；Host 接入需考虑 Invocation 尚未登记时的事件。run/resume 可在稳定边界返回而非必然终态；respond 不主动 drive，watch 是当前观察而非历史事件流。Host 应保留 Core 原有控制和 event loop ownership 语义，不能以后台 Task 状态代替 Invocation 状态。
-- Core DEC-041 已正式验收并经 main `f66151725903045a57da89a6b7263d09970babcb` 同步至 host，见 [Invocation Result Context 最终验收](../../autoagent-core/docs/reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。InvocationResult 默认提供原生只读 context: Mapping[str, Any]，与 outputs、errors、state 同为可消费的公开产物，无值时为空 Mapping。resident result/watch 读取当前 Live Context，已提交 Patch 可触发 Watch；非终态稳定边界的控制返回值隔离 Context 顶层 Mapping，业务子值仍共享；completed/failed/cancelled 均保留已提交 Context。Unload/Load 与 Checkpoint 格式及 Event 契约不变，不通过终态 Checkpoint 或 Event 重建 Result Context。
-- Phase 1.2 的 Result 设计须纳入 Context 的原生消费、实时与稳定边界区分、终态引用生命周期以及后续持久化/查询需求。持有 Invocation/Result 或其 Context 视图会延长业务值寿命；Host 自行决定持有、投影、必要隔离/编码、保存及释放策略，不预设全部 Context 必须持久化、不新增 Session 或自动跨 Invocation 传递。具体 DTO、查询 API、存储格式及策略待相应阶段确认，不授权额外生产实现。
+- Invocation 构造期间可同步交付 InvocationCreated；Host 接入需考虑 Invocation 尚未登记时的初始化顺序与失败回滚。run/resume 可在稳定边界返回而非必然终态；respond 不主动 drive，watch 是当前观察而非历史事件流。Host 应保留 Core 原有控制和 event loop ownership 语义，不能以后台 Task 状态代替 Invocation 状态。
+- Core DEC-041 已正式验收并经 main `f66151725903045a57da89a6b7263d09970babcb` 同步至 host，见 [Invocation Result Context 最终验收](../../autoagent-core/docs/reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。InvocationResult 默认提供原生只读 `context: Mapping[str, Any]`，与 outputs、errors、state 同为可消费的公开产物，无值时为空 Mapping。resident result/watch 读取当前 Live Context，已提交 Patch 可触发 Watch；非终态稳定边界的控制返回值隔离 Context 顶层 Mapping，业务子值仍共享；completed/failed/cancelled 均保留已提交 Context。Unload/Load 与 Checkpoint 格式及 Event 契约不变，不通过终态 Checkpoint 或 Event 重建 Result Context。
+- Core DEC-042（Invocation Runtime Bindings）已正式验收（Core 正式源码验收提交 `0cdc526`）并同步至 host，见 [Invocation Runtime Bindings](../../autoagent-core/docs/requirements/RUNTIME-BINDINGS.md)。`Invocation.__init__`、`load`、`from_checkpoint` 均接受可选 `bindings: Mapping[str, Any] | None = None`（校验顶层 `str` 键并浅隔离顶层容器，值原样借用）；Operator 内通过 `RuntimeAPI.current().bindings` 读取只读视图；独立嵌套 Invocation 与外层 `RuntimeAPI` 及 `bindings` 严格隔离；Core 绝不自动将 `bindings` 纳入 `Context`、`InvocationResult`、`watch()`、`RuntimeEvent`、`UserEvent` 或 `checkpoint()`，并在 `unload()` 与终态立即释放引用（不负责调用外部绑定对象的清理方法）。Host Phase 2 需明确 `bindings` 在创建与驱动中的透传边界，Phase 3/4 恢复时由调用方显式重绑定。
+- Phase 2 / Phase 3 的 Result 与数据模型设计须纳入 `context` 的原生消费、实时与稳定边界区分、终态引用生命周期以及持久化/查询策略。持有 Invocation/Result 或其 Context 视图会延长业务值寿命；Host 自行决定持有、投影、必要隔离/编码、保存及释放策略，不预设全部 Context 必须持久化、不新增 Session 或自动跨 Invocation 传递。具体 DTO、查询 API、存储格式及策略待相应阶段确认，不授权额外生产实现。
 - 待设计（不视为批准）：事件接收失败的可见性与持久化状态、序号空洞及从旧 Checkpoint 恢复时的历史冲突、Memory 历史隔离、原生与编码记录的边界、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
 
 ## 5. 上层边界
 
-本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host 或 Storage，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可嵌入 Host 并自行管理业务数据。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
+本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host 或 Storage，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可同时组合 `autoagent-host` 与 `autoagent-agent`：由 `agent` 提供 `agent_workflow`、工具与状态模型，由上层应用管理 Session ↔ Invocation 映射、将运行期依赖（如 `AgentDeps`）通过 `bindings` 注入并交由 `host` 托管执行、流式订阅与挂起恢复。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
 
-## 6. 功能与数据基础设施的设计依赖
+## 6. 纵向递进设计与实现策略（HD-010）
 
-负责人于 2026-12-13 确认（HD-005）：先确定 Host 各功能域的能力、对象关系、数据内容、读写/查询需求、所有权、生命周期及异常语义，再据此设计 Codec、Storage Contract 与数据库表结构。实现顺序仍以数据基础设施为先；不为了编码、数据库或实现便利性改变已确认的合法功能语义。
+负责人于 2026-12-27 确认调整开发策略（HD-010，替代 HD-005）：放弃先写完 6 域纸面设计再自底向上建库的瀑布节奏，改为**“先跑通进程内运行时闭环，再用真实运行数据沉淀统一数据模型与存储，最后补齐高频异步事件管线”**的 6 阶段纵向递进路线（见 [ROADMAP](ROADMAP.md)）。
 
-Workflow Registry、Invocation/Task/Result、Events、Checkpoint/Recovery/Residency、Host Lifecycle 的详细契约在 Phase 1 逐步补充到本文件；统一数据模型与内容重复需求在 1.6 汇总。具体 Codec 格式、类型注册、Storage API、ORM schema、索引及实现策略在 Phase 2 按确认需求设计；不提前选定 Artifact Store 或通用引用系统。Phase 1 为设计阶段，不编写生产代码。
+核心原则保持不变：
 
-每个重要结论经负责人确认后及时更新本文件及必要的 DECISIONS，不必等待整个 Phase 完成；未决问题明确标记。实现前形成相应 requirements，阶段范围与进度以 [ROADMAP](ROADMAP.md) 为准。
+- **不为了编码、数据库或实现便利性改变已确认的合法功能语义**；
+- **同步 / 异步边界前置对齐**：在 Phase 2 敲定 `Host` 公开 API 前，预先明确纯内存同步操作与未来可能触发异步 Storage I/O 的 `async` 操作边界，使 Phase 3（MemoryStorage）、Phase 4（DatabaseStorage）与 Phase 5（异步 Event 管线）平滑增量接入；
+- **渐进设计、先契约后实现**：每个阶段开始编码前先确认该阶段设计决策并更新本文件及 `DECISIONS.md`，随后形成阶段 `requirements` 再实施，不将讨论中的提案或路线图视为实现授权；
+- **历史映射说明**：原 Phase 1.1（进程内 Workflow Registry）对应新路线图 Phase 1（已正式验收，契约见下文 §7）；原 Phase 4.1 中依赖 Storage 的历史 Metadata 持久化与跨重启结构冲突检查分别在 Phase 3（MemoryStorage）与 Phase 4（DatabaseStorage）补齐。
 
 ## 7. Workflow Registry
 
