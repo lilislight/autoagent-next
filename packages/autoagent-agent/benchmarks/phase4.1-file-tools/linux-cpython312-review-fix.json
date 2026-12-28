@@ -1,0 +1,99 @@
+{
+  "environment": {
+    "base_revision": "6207b5113d28f25aa6eaf44c6e13289c6a04f36b",
+    "python": "3.12.16",
+    "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.43",
+    "cpus": 4,
+    "pathspec": "1.1.1",
+    "regex": "2026.12.10",
+    "source_sha256": {
+      "__init__.py": "02237675f5302e84bfe0f50cd7c5383cc2661af23f5ec40e625388fe30597def",
+      "_file_content.py": "e08458a1d1e3b7b2c5681441dbc50bb32cd696ea1d7e0e615417d3a454964c70",
+      "_file_io.py": "4a88aa2fdcfe46324101dc47e63692ed4fca21058b9de4cb9f8bf63fa3cf31b1",
+      "_file_manage.py": "e24a5cb23c37b8aa1c1bb0d7e215fc178b241098a067816c8f1ad59629cb0990",
+      "_file_search.py": "3c7765c18f262924afa20e2affd6aae179bd6dd99f20e82fb89276902ffa4e9b",
+      "files.py": "038a088ec9aa4373addaafdbc7c40c6322acc285f7158bcfd4d59e9ca9cc0764"
+    },
+    "repeats": 3,
+    "warmups": 1
+  },
+  "scan_rows_before_match": 240000,
+  "scan_bytes": 14400017,
+  "dense_input_bytes": 600000,
+  "dense_matches_per_edit": 300000,
+  "tree_files": 100,
+  "results": {
+    "ordinary_edit": {
+      "samples_ms": [
+        0.849,
+        0.709,
+        0.641
+      ],
+      "median_ms": 0.709,
+      "python_peak_bytes": 118495
+    },
+    "dense_single_edit": {
+      "samples_ms": [
+        1.369,
+        1.276,
+        1.41
+      ],
+      "median_ms": 1.369,
+      "python_peak_bytes": 2408197
+    },
+    "dense_batch_edit": {
+      "samples_ms": [
+        334.295,
+        324.788,
+        325.173
+      ],
+      "median_ms": 325.173,
+      "python_peak_bytes": 1544638
+    },
+    "reject_expansion": {
+      "samples_ms": [
+        0.708,
+        0.642,
+        0.577
+      ],
+      "median_ms": 0.642,
+      "python_peak_bytes": 1221949
+    },
+    "read_late_offset": {
+      "samples_ms": [
+        61.146,
+        63.264,
+        61.012
+      ],
+      "median_ms": 61.146,
+      "python_peak_bytes": 41440
+    },
+    "grep_large_text": {
+      "samples_ms": [
+        527.367,
+        540.047,
+        528.236
+      ],
+      "median_ms": 528.236,
+      "python_peak_bytes": 44351
+    },
+    "pathological_glob": {
+      "samples_ms": [
+        8.283,
+        7.992,
+        8.033
+      ],
+      "median_ms": 8.033,
+      "python_peak_bytes": 22647
+    },
+    "pathological_include": {
+      "samples_ms": [
+        7.65,
+        7.803,
+        7.684
+      ],
+      "median_ms": 7.684,
+      "python_peak_bytes": 16192
+    }
+  }
+}
