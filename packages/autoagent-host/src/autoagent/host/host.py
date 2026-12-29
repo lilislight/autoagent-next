@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import weakref
-from collections.abc import AsyncIterator, Coroutine, Iterable, Mapping
-from contextlib import aclosing, suppress
-from dataclasses import dataclass, field
+from collections.abc import AsyncIterator, Iterable, Mapping
+from contextlib import aclosing
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 from time import time_ns
@@ -54,18 +55,11 @@ def _copy_bindings(bindings: Mapping[str, Any] | None) -> dict[str, Any]:
     return copied
 
 
-def _is_admitted(
-    entry: _InvocationEntry,
-    *,
-    prev_status: InvocationStatus | None,
-    responses: Mapping[SuspensionID, Any] | None,
-) -> bool:
-    state = entry.invocation.result.state
-    if prev_status is not None and state.status == prev_status:
-        return False
-    if responses is not None and isinstance(responses, Mapping):
-        return not any(sid in state.suspensions for sid in responses)
-    return True
+async def _wait_until_terminal(invocation: Invocation) -> None:
+    """Wait for an already-cancelling foreground invocation to settle."""
+    async with aclosing(invocation.watch()) as watcher:
+        async for _ in watcher:
+            pass
 
 
 class _HostLifecycle(Enum):
@@ -97,7 +91,6 @@ class _InvocationEntry:
     created_at: int
     updated_at: int
     drive_task: asyncio.Task[InvocationResult] | None = None
-    control_tasks: set[asyncio.Task[InvocationResult]] = field(default_factory=set)
     last_drive_error: BaseException | None = None
     last_drive_traceback: TracebackType | None = None
 
@@ -190,24 +183,54 @@ class _HostWatch(AsyncIterator[InvocationResult]):
         if next_task is None and core_iter is None:
             return
 
-        done = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
         self._close_done = done
+        close_task = asyncio.Task(
+            self._close_core(next_task, core_iter),
+            loop=loop,
+            eager_start=True,
+        )
+        external_cancel: asyncio.CancelledError | None = None
         try:
-            if next_task is not None:
-                if not next_task.done():
-                    next_task.cancel()
-                with suppress(
-                    asyncio.CancelledError,
-                    StopAsyncIteration,
-                    InvocationControlError,
-                ):
-                    await next_task
-            if core_iter is not None:
-                await core_iter.aclose()
+            while not close_task.done():
+                try:
+                    await asyncio.shield(close_task)
+                except asyncio.CancelledError as exc:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling() > 0:
+                        if external_cancel is None:
+                            external_cancel = exc
+                    else:
+                        raise
+            close_task.result()
         finally:
             self._close_done = None
             if not done.done():
                 done.set_result(None)
+        if external_cancel is not None:
+            raise external_cancel
+
+    @staticmethod
+    async def _close_core(
+        next_task: asyncio.Task[InvocationResult] | None,
+        core_iter: Any,
+    ) -> None:
+        try:
+            if next_task is not None:
+                if not next_task.done():
+                    next_task.cancel()
+                try:
+                    await next_task
+                except (
+                    asyncio.CancelledError,
+                    StopAsyncIteration,
+                    InvocationControlError,
+                ):
+                    pass
+        finally:
+            if core_iter is not None:
+                await core_iter.aclose()
 
 
 class Host:
@@ -298,34 +321,54 @@ class Host:
 
     async def _perform_close(self, loop: asyncio.AbstractEventLoop) -> None:
         try:
+            entries = tuple(self._invocations.values())
+            pending: list[asyncio.Task[Any]] = []
+
+            # Cancel queued background submits synchronously before any await so
+            # they cannot begin executing after close() has started.
+            for entry in entries:
+                self._settle_done_drive(entry)
+                drive_task = entry.drive_task
+                if (
+                    drive_task is not None
+                    and inspect.getcoroutinestate(drive_task.get_coro())
+                    == inspect.CORO_CREATED
+                ):
+                    drive_task.cancel()
+                    pending.append(drive_task)
+
             for watch in tuple(self._watches):
                 await watch.aclose()
 
-            pending: list[asyncio.Task[InvocationResult]] = []
-            for entry in tuple(self._invocations.values()):
+            for entry in entries:
                 self._settle_done_drive(entry)
-                pending.extend(t for t in entry.control_tasks if not t.done())
                 drive_task = entry.drive_task
-                if drive_task is None or drive_task.done():
-                    continue
-                pending.append(drive_task)
-                if entry.invocation.result.state.status in ("running", "pausing"):
+                if drive_task is not None and drive_task not in pending:
+                    pending.append(drive_task)
+
+                status = entry.invocation.result.state.status
+                if status in ("running", "pausing"):
                     cancel_task = asyncio.Task(
                         entry.invocation.cancel(),
                         loop=loop,
                         name=f"autoagent-host:close-cancel:{entry.invocation.id}",
                         eager_start=True,
                     )
-                    if cancel_task.done():
-                        exc = (
-                            None if cancel_task.cancelled() else cancel_task.exception()
-                        )
-                        if exc is not None and not isinstance(
-                            exc, InvocationControlError
-                        ):
-                            raise exc
-                    else:
+                    if not cancel_task.done():
                         pending.append(cancel_task)
+                        continue
+                    exc = None if cancel_task.cancelled() else cancel_task.exception()
+                    if exc is not None and not isinstance(exc, InvocationControlError):
+                        raise exc
+                    status = entry.invocation.result.state.status
+
+                if status == "cancelling" and drive_task is None:
+                    pending.append(
+                        loop.create_task(
+                            _wait_until_terminal(entry.invocation),
+                            name=f"autoagent-host:close-wait:{entry.invocation.id}",
+                        )
+                    )
 
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -335,7 +378,6 @@ class Host:
     def _release_resources(self) -> None:
         for entry in self._invocations.values():
             entry.drive_task = None
-            entry.control_tasks.clear()
             entry.last_drive_error = entry.last_drive_traceback = None
         self._invocations.clear()
         self._watches.clear()
@@ -409,83 +451,108 @@ class Host:
         )
         return invocation.id
 
-    async def run(self, invocation_id: str) -> InvocationResult:
-        """Drive an invocation to its next stable boundary."""
-        loop, entry = self._resolve_entry("run", invocation_id, settle=True)
-        task = self._start_drive(loop, entry, entry.invocation.run())
-        return await self._await_drive(entry, task)
-
-    async def launch(
-        self,
-        invocation_id: str,
-        *,
-        responses: Mapping[SuspensionID, Any] | None = None,
-    ) -> None:
-        """Start or resume an invocation in the background once Core admits it."""
-        loop, entry = self._resolve_entry("launch", invocation_id, settle=True)
-        if responses is not None and entry.drive_task is not None:
-            control = self._start_running_resume(loop, entry, responses)
-            await self._wait_admitted(entry, control, responses=responses)
+    async def submit(self, invocation_id: str) -> None:
+        """Schedule invocation.run() in the background, reusing an unfinished Task."""
+        loop, entry = self._resolve_entry("submit", invocation_id, settle=True)
+        if entry.drive_task is not None:
             return
 
-        prev_status = entry.invocation.result.state.status
-        coro = (
-            entry.invocation.run()
-            if responses is None
-            else entry.invocation.resume(responses)
-        )
-        task = self._start_drive(loop, entry, coro)
-        await self._wait_admitted(
-            entry, task, prev_status=prev_status, responses=responses
-        )
+        coro = entry.invocation.run()
+        try:
+            task = loop.create_task(
+                coro,
+                name=f"autoagent-host:drive:{entry.invocation.id}",
+            )
+        except BaseException:
+            coro.close()
+            raise
+
+        entry.last_drive_error = entry.last_drive_traceback = None
+        entry.drive_task = task
+        entry.updated_at = _now_us()
+        if task.done():
+            self._on_drive_done(entry, task)
+        else:
+            task.add_done_callback(partial(self._on_drive_done, entry))
+
+    async def wait(self, invocation_id: str) -> InvocationResult:
+        """Wait for the current background Task, or propagate its error / read result."""
+        _, entry = self._resolve_entry("wait", invocation_id, settle=True)
+        task = entry.drive_task
+        if task is None:
+            if entry.last_drive_error is not None:
+                raise entry.last_drive_error.with_traceback(entry.last_drive_traceback)
+            return entry.invocation.result
+
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            self._settle_done_drive(entry)
+            if isinstance(entry.last_drive_error, asyncio.CancelledError):
+                raise entry.last_drive_error.with_traceback(
+                    entry.last_drive_traceback
+                ) from None
+            raise
+        except BaseException as exc:
+            self._settle_done_drive(entry)
+            if entry.last_drive_error is exc:
+                raise exc.with_traceback(entry.last_drive_traceback)
+            raise
+        self._settle_done_drive(entry)
+        return result
+
+    async def run(self, invocation_id: str) -> InvocationResult:
+        """Delegate invocation.run() directly to Core."""
+        _, entry = self._resolve_entry("run", invocation_id)
+        try:
+            result = await entry.invocation.run()
+        except asyncio.CancelledError:
+            entry.updated_at = _now_us()
+            raise
+        entry.updated_at = _now_us()
+        return result
 
     async def resume(
         self,
         invocation_id: str,
         responses: Mapping[SuspensionID, Any],
     ) -> InvocationResult:
-        """Atomically submit suspension responses and wait for the drive boundary."""
-        loop, entry = self._resolve_entry("resume", invocation_id, settle=True)
-        if entry.drive_task is not None:
-            task = self._start_running_resume(loop, entry, responses)
-        else:
-            task = self._start_drive(loop, entry, entry.invocation.resume(responses))
-        return await self._await_drive(entry, task)
+        """Delegate atomic invocation.resume(responses) directly to Core."""
+        _, entry = self._resolve_entry("resume", invocation_id)
+        try:
+            result = await entry.invocation.resume(responses)
+        except asyncio.CancelledError:
+            entry.updated_at = _now_us()
+            raise
+        entry.updated_at = _now_us()
+        return result
 
     async def respond(
         self,
         invocation_id: str,
         responses: Mapping[SuspensionID, Any],
     ) -> None:
-        """Submit suspension responses without starting a new drive."""
+        """Delegate synchronous invocation.respond(responses) directly to Core."""
         _, entry = self._resolve_entry("respond", invocation_id)
         entry.invocation.respond(responses)
         entry.updated_at = _now_us()
 
     async def pause(self, invocation_id: str) -> InvocationResult:
-        """Delegate pause to Core and wait for the settled boundary."""
+        """Delegate invocation.pause() directly to Core."""
         _, entry = self._resolve_entry("pause", invocation_id)
         result = await entry.invocation.pause()
-        self._settle_done_drive(entry)
         entry.updated_at = _now_us()
         return result
 
     async def cancel(self, invocation_id: str) -> InvocationResult:
-        """Delegate cancel to Core and wait for the settled terminal boundary."""
+        """Delegate invocation.cancel() directly to Core."""
         _, entry = self._resolve_entry("cancel", invocation_id)
         result = await entry.invocation.cancel()
-        self._settle_done_drive(entry)
         entry.updated_at = _now_us()
         return result
-
-    async def wait(self, invocation_id: str) -> InvocationResult:
-        """Wait for the current active drive boundary, or read the current result."""
-        _, entry = self._resolve_entry("wait", invocation_id, settle=True)
-        if entry.drive_task is not None:
-            return await self._await_drive(entry, entry.drive_task)
-        if entry.last_drive_error is not None:
-            raise entry.last_drive_error.with_traceback(entry.last_drive_traceback)
-        return entry.invocation.result
 
     async def get_invocation(self, invocation_id: str) -> InvocationInfo:
         """Return lightweight metadata for one hosted invocation."""
@@ -523,112 +590,6 @@ class Host:
         self._watches.add(watcher)
         return watcher
 
-    def _start_drive(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        entry: _InvocationEntry,
-        coro: Coroutine[Any, Any, InvocationResult],
-    ) -> asyncio.Task[InvocationResult]:
-        prev_status = entry.invocation.result.state.status
-        task = asyncio.Task(
-            coro,
-            loop=loop,
-            name=f"autoagent-host:drive:{entry.invocation.id}",
-            eager_start=True,
-        )
-        if task.done():
-            exc = None if task.cancelled() else task.exception()
-            if exc is not None:
-                if entry.invocation.result.state.status != prev_status:
-                    # Core admitted the drive and failed synchronously before yielding.
-                    self._record_drive_error(entry, exc)
-                    return task
-                raise exc
-            if not task.cancelled():
-                entry.last_drive_error = entry.last_drive_traceback = None
-                entry.updated_at = _now_us()
-            return task
-
-        entry.last_drive_error = entry.last_drive_traceback = None
-        entry.drive_task = task
-        entry.updated_at = _now_us()
-        task.add_done_callback(partial(self._on_drive_done, entry))
-        return task
-
-    def _start_running_resume(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        entry: _InvocationEntry,
-        responses: Mapping[SuspensionID, Any],
-    ) -> asyncio.Task[InvocationResult]:
-        task = asyncio.Task(
-            entry.invocation.resume(responses),
-            loop=loop,
-            name=f"autoagent-host:resume:{entry.invocation.id}",
-            eager_start=True,
-        )
-        if task.done():
-            exc = None if task.cancelled() else task.exception()
-            if exc is not None:
-                raise exc
-            entry.updated_at = _now_us()
-            return task
-
-        entry.control_tasks.add(task)
-        entry.updated_at = _now_us()
-        task.add_done_callback(partial(self._on_control_done, entry))
-        return task
-
-    async def _wait_admitted(
-        self,
-        entry: _InvocationEntry,
-        task: asyncio.Task[InvocationResult],
-        *,
-        prev_status: InvocationStatus | None = None,
-        responses: Mapping[SuspensionID, Any] | None = None,
-    ) -> None:
-        if task.done() or _is_admitted(
-            entry, prev_status=prev_status, responses=responses
-        ):
-            return
-
-        async with aclosing(entry.invocation.watch()) as core_watch:
-            while not task.done():
-                step = asyncio.create_task(core_watch.__anext__())
-                try:
-                    done, _ = await asyncio.wait(
-                        (task, step), return_when=asyncio.FIRST_COMPLETED
-                    )
-                finally:
-                    if not step.done():
-                        step.cancel()
-                    with suppress(asyncio.CancelledError, StopAsyncIteration):
-                        await step
-                if task in done:
-                    exc = None if task.cancelled() else task.exception()
-                    if exc is not None and not _is_admitted(
-                        entry, prev_status=prev_status, responses=responses
-                    ):
-                        raise exc
-                    return
-                if _is_admitted(entry, prev_status=prev_status, responses=responses):
-                    return
-
-    async def _await_drive(
-        self,
-        entry: _InvocationEntry,
-        task: asyncio.Task[InvocationResult],
-    ) -> InvocationResult:
-        try:
-            return await asyncio.shield(task)
-        except BaseException as exc:
-            self._settle_done_drive(entry)
-            if entry.last_drive_error is exc:
-                raise exc.with_traceback(entry.last_drive_traceback)
-            raise
-        finally:
-            self._settle_done_drive(entry)
-
     def _settle_done_drive(self, entry: _InvocationEntry) -> None:
         task = entry.drive_task
         if task is not None and task.done():
@@ -639,27 +600,19 @@ class Host:
         entry: _InvocationEntry,
         task: asyncio.Task[InvocationResult],
     ) -> None:
-        exc = None if task.cancelled() else task.exception()
+        if task.cancelled():
+            try:
+                task.result()
+            except asyncio.CancelledError as err:
+                exc: BaseException | None = err
+        else:
+            exc = task.exception()
         if entry.drive_task is not task:
             return
         entry.drive_task = None
         if exc is not None:
-            self._record_drive_error(entry, exc)
-        else:
-            entry.updated_at = _now_us()
-
-    def _on_control_done(
-        self,
-        entry: _InvocationEntry,
-        task: asyncio.Task[InvocationResult],
-    ) -> None:
-        if not task.cancelled():
-            task.exception()
-        entry.control_tasks.discard(task)
-
-    def _record_drive_error(self, entry: _InvocationEntry, exc: BaseException) -> None:
-        entry.last_drive_error = exc
-        entry.last_drive_traceback = exc.__traceback__
+            entry.last_drive_error = exc
+            entry.last_drive_traceback = exc.__traceback__
         entry.updated_at = _now_us()
 
     def _is_closing_or_closed(self) -> bool:
