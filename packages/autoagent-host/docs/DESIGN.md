@@ -136,3 +136,56 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 2026-12-17 负责人要求直接重写未验收的 Phase 1.1（HD-009）。Registry 使用简单进程内注册映射，Metadata 优先为普通 JSON 兼容描述数据，语义只读，不建设通用不可变包装、序列化或类型处理框架。查询由一份逻辑 Metadata 派生，不为每个视图或嵌套字段创建专门公开 DTO。旧实现 API/DTO 不构成兼容要求；功能契约不变，具体简化及验收范围以更新后的 PHASE1.1 为准。
 
 2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；完整 Host 与 Storage 集成按 Phase 4.1 进行。
+
+## 8. Host 运行时托管（Phase 2 已确认契约）
+
+本节记录 2026-12-28 负责人确认的 Phase 2 进程内 Host 运行时托管契约（依据 HD-010 / HD-011，实施细则见 [PHASE2](requirements/PHASE2.md)）。本阶段聚焦基于 Core 的纯内存多任务托管，不包含事件推流/落盘、Codec、Storage 与 Checkpoint/Unload/Load。
+
+### 8.1 全异步边界与演进前提
+
+- 后续 Phase 3/4 的 `Storage` 协议统一全 `async`，不维护同步与异步双套存储契约。
+- `Host` 对外凡涉及生命周期协调、工作流注册、任务创建与控制、以及未来会触及 Storage I/O 的读写与查询接口一律采用 `async def`（含 `register` 与 `respond`）。
+- 仅 `Host(...)` 构造、纯内存只读属性（如 `registry` 及状态属性）与 `watch(...)`（与 Core `Invocation.watch()` 对齐，直接返回 `AsyncIterator`）保持同步形态。
+- Phase 1 已验收的独立 `WorkflowRegistry` 维持纯同步进程内能力不变；`Host` 组合持有它作为进程内编译与静态描述底座。
+
+### 8.2 Host 生命周期与优雅关闭
+
+- `Host` 显式区分未启动、运行中、已关闭状态，支持 `async with host:` 管理启停。
+- `start()` 绑定当前运行的 asyncio Event Loop（遵循 Core 单 Event Loop 所有权约束），并按顺序完成初始化配置中传入工作流的注册；未启动或已关闭状态下调用注册、创建、驱动、控制或查询操作抛出明确状态错误。
+- `close()` 具备幂等性：进入关闭流程后立即拒绝新的注册、创建与驱动请求；对所有当前存在活跃驱动任务的 Invocation 发起 Core `cancel()` 并等待其抵达终态收尾；对处于 `paused` / `suspended` 且无活跃驱动的 Invocation 不强行取消；全部活跃驱动收尾后清理驻留表并释放引用。
+
+### 8.3 Workflow 注册与静态查询集成
+
+- 支持在构造 Host 时传入初始工作流列表（于 `start()` 自动注册），也支持运行期间调用异步注册接口动态新增 `Workflow` 或已编译 `WorkflowIR`。
+- 注册规则完全沿用 §7 与 Phase 1 验收契约：以 `(workflow_id, version)` 为唯一键，多版本共存，同键重复注册报错，编译失败不留半注册条目，不提供覆盖替换或注销。
+- 静态定义、摘要、图结构与入口输入 Schema 查询直接复用 `WorkflowRegistry` 同源静态元数据。
+
+### 8.4 Invocation 创建、驻留与 Runtime Bindings
+
+- 创建任务时依据 `workflow_id`（及可选 `version`）从当前注册表获取共享的不可变 `WorkflowIR`：
+  - 当该 `workflow_id` 仅注册了 1 个版本时，允许省略 `version` 自动解析；
+  - 当该 `workflow_id` 注册了多个版本时，省略 `version` 必须报错，要求显式指定版本号。
+- 支持自动生成或由调用方显式指定 `invocation_id`；若 `invocation_id` 在当前 Host 中已存在，直接报错拒绝。
+- 业务输入（`input`）、初始上下文（`context`）与指定入口（`entry`）按 Core 原生契约透传，不在 Host 内新增外部 JSON 转换或强制 Schema 校验。
+- 运行期依赖（Core DEC-042 `bindings`）：Host 支持配置全局默认 `bindings`，单次创建任务时支持传入局部 `bindings`；两者按顶层键浅合并（同名键以单次调用为准），业务值原样借用、不拷贝。Host 不自行调用外部绑定对象的清理方法，终态释放交由 Core 自动完成。
+- 构造 Core `Invocation` 失败时（如非法入口、重复 ID 或非法 `bindings` 键），必须保证原子回滚，不留脏驻留条目。
+
+### 8.5 前后台驱动、等待与控制透传
+
+- **单一托管驱动模型**：无论前台执行还是后台启动，内部均在同一活跃驱动槽位上以受托管的 `asyncio.Task` 驱动 Core `Invocation`，清晰区分“活跃驱动 Task 已结束”与“逻辑 Invocation 进入终态”。任务停在 `paused` 或 `suspended` 稳定边界时，活跃驱动正常结束并释放 Task 句柄，但逻辑任务仍处于非终态驻留。
+- **前台操作**：提供前台运行与前台恢复，直接等待本次驱动抵达下一个稳定边界并返回 Core 原生 `InvocationResult`。
+- **后台操作与原子恢复**：提供统一的后台运行入口——不传回复时后台启动执行，传入回复时直接调用 Core 原子 `resume(responses)` 在后台继续执行；启动入口须确认 Core 已合法受理驱动后再返回，非法控制状态直接向调用方报错而不吞入后台任务。
+- **等待语义**：等待指定任务的当前活跃驱动抵达下一稳定边界并返回 `InvocationResult`；取消外部等待协程绝不取消后台运行中的任务。若目标任务当前没有活跃驱动（新建未启动、已暂停、已挂起或已终态），不死等，直接返回当前结果快照。
+- **控制透传**：暂停、取消、提交回复、恢复均直接委托给 Core `Invocation`，状态准入、并发竞争与 Event Loop 归属完全信任 Core Control Matrix，Host 不复制第二套状态机。
+
+### 8.6 查询、结果观察与终态驻留
+
+- **轻量摘要与列表查询**：单任务摘要与多任务筛选列表（按 `workflow_id`、`status` 过滤）仅返回轻量元数据（任务 ID、所属工作流 ID 与版本、当前状态、是否存在活跃驱动、当前挂起数量、创建与更新时间），不夹带大体积 `outputs` 或 `context`。
+- **单任务结果与实时观察**：查单任务结果直接返回 Core 原生 `InvocationResult`（包含 `outputs`、`context`、`errors` 与 `state`，遵循 DEC-041 语义）；`watch` 直接透传 Core `Invocation.watch()`。
+- **Phase 2 终态驻留策略**：在 Phase 3 接入 Storage 之前，进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
+
+### 8.7 本阶段明确延后的能力
+
+- RuntimeEvent / UserEvent 回调接入与进程内实时订阅延后至 Phase 5 与异步落盘管线统一设计实施；
+- 统一持久化数据模型、Codec、`Storage` 契约、`MemoryStorage` 及稳定边界 `checkpoint / unload / load` 延后至 Phase 3；
+- SQLAlchemy `DatabaseStorage` 与跨进程重启恢复延后至 Phase 4。

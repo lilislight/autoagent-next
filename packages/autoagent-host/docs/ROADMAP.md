@@ -11,7 +11,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - Core DEC-041（Invocation Result Context）：经 main `f66151725903045a57da89a6b7263d09970babcb` 同步；
 - Core DEC-042（Invocation Runtime Bindings）：Core 正式验收提交 `0cdc526` 已同步至 host，见 [DESIGN §4](DESIGN.md#4-最新-core-公共接口约束2026-12-27-同步基线)。
 
-2026-12-27 负责人确认调整路线图（HD-010，替代 HD-005）：不再按原 17 个子阶段做全套纸面设计与大瀑布建库，收敛为 **6 个纵向递进阶段**——先跑通进程内 Host 运行时闭环，再基于真实执行数据沉淀统一数据模型、Codec 与 MemoryStorage，随后落地 SQLAlchemy DatabaseStorage、高频异步 Event 管线，最后完成跨包集成与性能验收。下一步进入 **Phase 2（进程内 Host 运行时闭环）** 的 API 同步/异步边界对齐与详细设计。路线图本身不构成未确认功能的实现授权。
+2026-12-27 负责人确认调整为纵向 6 阶段路线图（HD-010，替代 HD-005）；2026-12-28 负责人确认全异步公开边界与 Phase 2 运行时托管范围（HD-011），将实时事件订阅统一并入 Phase 5。**Phase 2 设计与需求（[PHASE2](requirements/PHASE2.md)）已确认，下一步进入 Phase 2 实施。** 路线图本身不构成未确认功能的实现授权。
 
 ## 2. 阶段总览
 
@@ -19,10 +19,10 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 | --- | --- | --- | --- |
 | 0 | Initialization | 工程骨架、Workspace lockfile、Core 同步 | 已完成（未独立构建验收） |
 | 1 | Workflow Registry（进程内） | `WorkflowRegistry`、编译共享 `WorkflowIR`、单份静态 Metadata 与 Entry Schema | **已正式验收**（2026-12-18，原 Phase 1.1） |
-| 2 | 进程内 Host 运行时闭环 | `Host` 核心对象、Invocation 驻留与前后台 Task、控制透传、`bindings`、实时事件订阅与优雅关闭 | **下一步：设计对齐** |
+| 2 | 进程内 Host 运行时闭环 | `Host` 启停与优雅关闭、工作流注册集成、Invocation 驻留与前后台驱动、控制透传、`bindings` 注入、摘要/结果/Watch 观察 | **需求已确认，待实施** |
 | 3 | 统一数据模型、Codec 与 MemoryStorage | 5 类标准记录契约、默认通用 `Codec`、`Storage` 契约、`MemoryStorage`、Checkpoint/Unload/Load、终态释放与 Registry 历史留存 | 待设计与实现 |
 | 4 | DatabaseStorage（SQLAlchemy） | SQLite / PostgreSQL ORM 表结构、索引、事务、分页查询与批量写入，打通跨进程重启恢复 | 待设计与实现 |
-| 5 | 异步 Event 管线与一致性观测 | 同步边界编码隔离、Event Buffer 与批量 Writer、Backpressure、flush、失败可见性、历史+实时衔接及性能验证 | 待设计与实现 |
+| 5 | Event 管线与一致性观测 | Core 双通道同步 Handler 接入、进程内实时订阅、同步边界编码隔离、异步 Buffer 与批量 Writer、Backpressure、flush、历史+实时衔接及性能验证 | 待设计与实现 |
 | 6 | 跨包集成与最终验收 | 结合真实 `autoagent-agent` 模拟 CLI / Local Server / Evaluation 消费场景、并发/故障回归、Benchmark 与发版验收 | 待实施 |
 
 ## 3. Phase 0 — Initialization
@@ -39,15 +39,15 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 ## 5. Phase 2 — 进程内 Host 运行时闭环
 
-目标：在纯进程内跑通多 Workflow、多 Invocation 并发托管的完整运行闭环，为后续存储与持久化提供真实接口与运行负载验证。
+目标：在纯进程内跑通基于 Core 的多 Workflow、多 Invocation 并发托管闭环，为后续存储、持久化与事件管线提供稳定且零破坏演进的运行时底座。需求见 [PHASE2](requirements/PHASE2.md)，契约见 [DESIGN §8](DESIGN.md#8-host-运行时托管phase-2-已确认契约) 与 HD-011。
 
-- **前置架构拍板（编码前必做）**：明确 `Host` 对外公开 API 的同步 / 异步边界（哪些方法因未来接入异步 Storage 必须设计为 `async`，哪些纯内存只读视图可保持同步），保证 Phase 3–5 增量扩展零破坏。
-- **Invocation 托管与前后台 Task 驱动**：明确创建、驻留表、前台 `run` 与后台驱动 `Task`、等待（`wait`）语义；清晰区分活跃 Drive `Task` 生命周期与逻辑 `Invocation` 生命周期（`paused` / `suspended` 稳定边界下 Task 已结束但 Invocation 仍非终态）。
-- **控制透传与并发语义**：透传 `run / pause / cancel / respond / resume / watch`，直接信任 Core Control Matrix 与 event loop ownership，不复制第二套状态机；明确控制调用、驻留状态与外部输入边界（原生 Python 调用为主，评估是否需要轻量 JSON 入口辅助）。
-- **Runtime Bindings（Core DEC-042）与 Result Context（Core DEC-041）**：明确 `bindings` 在 Host / 单次调用层的透传与合并约定；明确驻留期 live view 与稳定边界快照的 `outputs / context / errors / suspensions` 消费方式及终态驻留策略。
-- **同步 Event 接入与进程内实时订阅**：对接 Core 独立同步 `runtime_event_handler` / `user_event_handler` 与 `runtime_event_level`，妥善处理构造期 `InvocationCreated` 登记时序与 Handler 异常隔离，提供进程内实时订阅能力（支撑流式输出观测）。
-- **Host 生命周期与优雅关闭**：明确 Host 启停、活跃 Task 与资源所有权、关闭时的取消/等待策略。
-- **阶段验收标志**：能用 `Host` 在内存中并发运行真实 Workflow（含 `autoagent-agent` 的流式 `UserEvent` 订阅、工具审批 `Suspension` 恢复、取消与 Host 关闭收尾）。
+- **全异步边界**：确认 `Storage` 统一全 `async`，`Host` 写/控制/注册/查询全 `async`，仅构造、只读属性与 `watch` 保持同步入口，确保 Phase 3–5 增量扩展零破坏。
+- **Host 生命周期与优雅关闭**：显式启停、绑定单 Event Loop、自动注册初始工作流；关闭时拒绝新操作，仅取消活跃驱动并等待收尾，不强行取消已暂停或挂起中的非活跃任务。
+- **Workflow 注册集成**：复用 Phase 1 `WorkflowRegistry`，支持初始化与运行期异步注册、静态定义/图/入口查询。
+- **Invocation 托管、前后台驱动与控制透传**：创建与唯一 ID 驻留、单版本可省版本号/多版本必传、`bindings` 顶层浅合并透传；前台 `run`/`resume`、统一后台运行/原子恢复入口、`wait`（取消隔离且无活跃驱动直接返回当前快照）；控制原语全权信任 Core Control Matrix，不复制第二套状态机。
+- **观察与结果**：轻量任务摘要与多任务筛选列表（不含大上下文/产出）、单任务原生 `InvocationResult`（含 DEC-041 `context`）与 `watch` 透传。
+- **明确不包含**：本阶段不接入 Core Runtime/User Event 回调与实时事件订阅（统一归入 Phase 5），不做 Codec、Storage 与 Checkpoint/Unload/Load（归入 Phase 3/4）。
+- **阶段验收标志**：能用 `Host` 在内存中并发托管多个真实 Workflow（含暂停、挂起审批恢复、后台运行与等待取消保护、`bindings` 注入、多版本隔离与 Host 优雅关闭收尾）。
 
 ## 6. Phase 3 — 统一数据模型、Codec 与 MemoryStorage
 
@@ -68,10 +68,11 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - **内存约束**：数据库模式不维护完整内存历史副本；本阶段提供同步/批量写入接口，暂不实现后台异步缓冲 Writer（留至 Phase 5）。
 - **阶段验收标志**：进程重启后可从 SQLite / PostgreSQL 查询全部历史 Metadata、Invocation、Result 与 Event，并基于数据库中的 Checkpoint 注入新 `bindings` 恢复挂起中的 Workflow。
 
-## 8. Phase 5 — 异步 Event 管线与一致性观测
+## 8. Phase 5 — Event 管线与一致性观测
 
-目标：在数据库模式下彻底解耦高频事件采集与磁盘 I/O，保障高吞吐流式场景下的执行延迟、内存可控性与观测一致性。
+目标：统一接入 Core 的 RuntimeEvent / UserEvent 双通道回调，补齐进程内实时事件订阅与数据库模式下的高频异步落盘管线，保障高吞吐流式场景下的执行延迟、内存可控性与观测一致性。
 
+- **双通道 Handler 接入与进程内实时事件订阅**：对接 Core 独立同步 `runtime_event_handler` / `user_event_handler` 与 `runtime_event_level`，妥善处理构造期 `InvocationCreated` 登记时序与 Handler 异常隔离；提供低延迟进程内实时事件订阅与慢消费者隔离机制。
 - **同步边界编码隔离与异步 Writer**：在 Core 同步 Event Handler 返回前完成必要的快照编码/隔离，交由异步 Buffer 与批量 Writer 落盘；提交成功后及时释放临时内存引用，不依赖 Invocation 进入终态。
 - **Backpressure、错误可见性与 Flush**：落地 Buffer 上限、背压策略、写入失败重试与持久化失败对外可见性，以及 Host 关闭 / 显式查询前的可靠 flush 协调。
 - **实时订阅与历史查询一致性**：实现“历史/增量查询 + 实时订阅”的无遗漏、无乱序衔接，覆盖断线重连与订阅取消，支撑上层 Server / CLI / Agent App（不引入分布式消息总线）。
