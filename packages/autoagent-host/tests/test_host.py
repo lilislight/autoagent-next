@@ -2217,20 +2217,20 @@ async def test_r6_close_waits_for_cancelling_foreground_even_with_queued_submit(
 
         close_a = asyncio.Task(host.close(), loop=loop, eager_start=True)
         close_b = asyncio.create_task(host.close())
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-        # Before cleanup is released, close() must NOT complete.
-        assert not host.closed
-        assert not close_a.done()
-        assert not close_b.done()
-        assert not cleanup_done.is_set()
-        assert not run_task.done()
-        assert not cancel_task.done()
-
-        # Releasing cleanup lets close(), run_task, and cancel_task settle cleanly.
-        cleanup_release.set()
-        await asyncio.wait_for(asyncio.gather(close_a, close_b), TEST_TIMEOUT)
+        # Give either caller a chance to return early while cleanup is blocked.
+        # A fixed number of loop turns can miss the queued task's done callbacks.
+        try:
+            finished, _ = await asyncio.wait(
+                {close_a, close_b}, timeout=0.05, return_when=asyncio.FIRST_COMPLETED
+            )
+            assert not finished, "close() returned before foreground cleanup finished"
+            assert not host.closed
+            assert not cleanup_done.is_set()
+            assert not run_task.done()
+            assert not cancel_task.done()
+        finally:
+            cleanup_release.set()
+            await asyncio.wait_for(asyncio.gather(close_a, close_b), TEST_TIMEOUT)
         assert host.closed
         assert cleanup_done.is_set()
         assert fg_live.state.status == "cancelled"
