@@ -2128,3 +2128,369 @@ def test_phase2_non_scope_symbols_not_exported() -> None:
         "InvocationIdConflictError",
     ):
         assert not hasattr(host_pkg, forbidden)
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression tests for R6 and R7
+# ---------------------------------------------------------------------------
+
+
+async def test_r6_close_waits_for_cancelling_foreground_even_with_queued_submit() -> (
+    None
+):
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+
+    try:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        cleanup_entered = asyncio.Event()
+        cleanup_release = asyncio.Event()
+        cleanup_done = asyncio.Event()
+
+        p_entered = asyncio.Event()
+        p_release = asyncio.Event()
+        queued_calls = 0
+
+        def counted_op(value: int) -> int:
+            nonlocal queued_calls
+            queued_calls += 1
+            return value + 1
+
+        host = Host(
+            [
+                _gated_workflow(
+                    entered,
+                    release,
+                    workflow_id="r6-fg",
+                    cleanup_entered=cleanup_entered,
+                    cleanup_release=cleanup_release,
+                    cleanup_done=cleanup_done,
+                ),
+                _gated_workflow(p_entered, p_release, workflow_id="r6-pause"),
+                _ask_workflow(workflow_id="r6-ask"),
+                _linear("r6-queued", first_op=counted_op),
+            ]
+        )
+        await host.start()
+
+        # Inactive invocations that must keep their state across close().
+        created_id = await host.create_invocation("r6-queued", input=1)
+        created_live = await host.get_result(created_id)
+
+        paused_id = await host.create_invocation("r6-pause", input=2)
+        paused_live = await host.get_result(paused_id)
+        await host.submit(paused_id)
+        await asyncio.wait_for(p_entered.wait(), TEST_TIMEOUT)
+        pause_task = asyncio.create_task(host.pause(paused_id))
+        p_release.set()
+        assert (await asyncio.wait_for(pause_task, TEST_TIMEOUT)).state.status == (
+            "paused"
+        )
+
+        suspended_id = await host.create_invocation("r6-ask", input=3)
+        suspended_live = await host.get_result(suspended_id)
+        assert (await host.run(suspended_id)).state.status == "suspended"
+
+        # Exact R6 scenario:
+        # 1. Foreground run() enters operator.
+        # 2. cancel() transitions invocation to cancelling and blocks in cleanup.
+        # 3. submit() queues a background Task (drive_task is not None).
+        # 4. Concurrent close() must wait for cleanup_release before closing.
+        fg_id = await host.create_invocation("r6-fg", input=4)
+        fg_live = await host.get_result(fg_id)
+        run_task = asyncio.create_task(host.run(fg_id))
+        await asyncio.wait_for(entered.wait(), TEST_TIMEOUT)
+
+        cancel_task = asyncio.create_task(host.cancel(fg_id))
+        await asyncio.wait_for(cleanup_entered.wait(), TEST_TIMEOUT)
+        assert (await host.get_invocation(fg_id)).status == "cancelling"
+
+        # Queue background submits on both the cancelling foreground invocation and
+        # the idle created invocation right before closing.
+        await host.submit(fg_id)
+        await host.submit(created_id)
+        assert (await host.get_invocation(fg_id)).has_active_drive is True
+        assert (await host.get_invocation(created_id)).has_active_drive is True
+
+        close_a = asyncio.Task(host.close(), loop=loop, eager_start=True)
+        close_b = asyncio.create_task(host.close())
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        # Before cleanup is released, close() must NOT complete.
+        assert not host.closed
+        assert not close_a.done()
+        assert not close_b.done()
+        assert not cleanup_done.is_set()
+        assert not run_task.done()
+        assert not cancel_task.done()
+
+        # Releasing cleanup lets close(), run_task, and cancel_task settle cleanly.
+        cleanup_release.set()
+        await asyncio.wait_for(asyncio.gather(close_a, close_b), TEST_TIMEOUT)
+        assert host.closed
+        assert cleanup_done.is_set()
+        assert fg_live.state.status == "cancelled"
+
+        # External caller tasks were NOT cancelled; both received Core's result.
+        run_res = await asyncio.wait_for(run_task, TEST_TIMEOUT)
+        cancel_res = await asyncio.wait_for(cancel_task, TEST_TIMEOUT)
+        assert run_res.state.status == "cancelled"
+        assert cancel_res.state.status == "cancelled"
+
+        # Queued submit on created did not start; inactive states remained intact.
+        assert queued_calls == 0
+        assert created_live.state.status == "created"
+        assert paused_live.state.status == "paused"
+        assert suspended_live.state.status == "suspended"
+
+        # close() remains idempotent.
+        await host.close()
+
+        stray = [
+            t
+            for t in asyncio.all_tasks()
+            if not t.done() and t.get_name().startswith("autoagent-host:")
+        ]
+        assert stray == []
+        gc.collect()
+        await asyncio.sleep(0)
+        assert unhandled == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+async def test_r7_foreground_and_control_updated_at_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import autoagent.core.runtime.runtime as core_runtime
+    import autoagent.host.host as host_module
+
+    ticks = iter(range(1_000, 100_000, 1_000))
+    monkeypatch.setattr(host_module, "_now_us", lambda: next(ticks))
+
+    class _FaultError(RuntimeError):
+        pass
+
+    real_settle = core_runtime._settle_slot
+
+    def _faulty_settle(*args: Any, **kwargs: Any) -> Any:
+        raise _FaultError("injected fault")
+
+    def _ask_then_block_wf(
+        workflow_id: str,
+        cont_entered: asyncio.Event,
+        cont_release: asyncio.Event,
+    ) -> Workflow:
+        def ask(value: int) -> Suspension:
+            return RuntimeAPI.current().suspend(request="go", output=value)
+
+        async def cont(value: int, ok: bool) -> int:
+            cont_entered.set()
+            await cont_release.wait()
+            return value + 10 if ok else value
+
+        return Workflow(
+            id=workflow_id,
+            nodes=(Node("exit", Operator("ab", ask, continuations={"c": cont})),),
+            edges=(),
+            version="1",
+        )
+
+    run_ok_entered = asyncio.Event()
+    run_ok_release = asyncio.Event()
+    run_cancel_entered = asyncio.Event()
+    run_cancel_release = asyncio.Event()
+    run_err_entered = asyncio.Event()
+    run_err_release = asyncio.Event()
+    res_ok_entered = asyncio.Event()
+    res_ok_release = asyncio.Event()
+    res_cancel_entered = asyncio.Event()
+    res_cancel_release = asyncio.Event()
+    res_err_entered = asyncio.Event()
+    res_err_release = asyncio.Event()
+    ctrl_entered = asyncio.Event()
+    ctrl_release = asyncio.Event()
+    ctrl_clean_entered = asyncio.Event()
+    ctrl_clean_release = asyncio.Event()
+
+    async with Host(
+        [
+            _gated_workflow(run_ok_entered, run_ok_release, workflow_id="r7-run-ok"),
+            _gated_workflow(
+                run_cancel_entered, run_cancel_release, workflow_id="r7-run-cancel"
+            ),
+            _gated_workflow(run_err_entered, run_err_release, workflow_id="r7-run-err"),
+            _ask_then_block_wf("r7-res-ok", res_ok_entered, res_ok_release),
+            _ask_then_block_wf("r7-res-cancel", res_cancel_entered, res_cancel_release),
+            _ask_then_block_wf("r7-res-err", res_err_entered, res_err_release),
+            _gated_workflow(
+                ctrl_entered,
+                ctrl_release,
+                workflow_id="r7-ctrl",
+                cleanup_entered=ctrl_clean_entered,
+                cleanup_release=ctrl_clean_release,
+            ),
+            _ask_workflow(workflow_id="r7-ask"),
+        ]
+    ) as host:
+        # 1. Foreground run(): updated while running and again on normal completion.
+        id_ok = await host.create_invocation("r7-run-ok", input=1)
+        info_created = await host.get_invocation(id_ok)
+        assert info_created.updated_at == info_created.created_at
+
+        t_ok = asyncio.create_task(host.run(id_ok))
+        await asyncio.wait_for(run_ok_entered.wait(), TEST_TIMEOUT)
+        info_running = await host.get_invocation(id_ok)
+        assert info_running.status == "running"
+        assert info_running.created_at == info_created.created_at
+        assert info_running.updated_at > info_created.updated_at
+
+        run_ok_release.set()
+        res_ok = await asyncio.wait_for(t_ok, TEST_TIMEOUT)
+        assert res_ok.state.status == "completed"
+        info_done = await host.get_invocation(id_ok)
+        assert info_done.created_at == info_created.created_at
+        assert info_done.updated_at > info_running.updated_at
+
+        # 2. Foreground run(): updated while running and again on external cancel.
+        id_cancel = await host.create_invocation("r7-run-cancel", input=2)
+        c_created = await host.get_invocation(id_cancel)
+        t_cancel = asyncio.create_task(host.run(id_cancel))
+        await asyncio.wait_for(run_cancel_entered.wait(), TEST_TIMEOUT)
+        c_running = await host.get_invocation(id_cancel)
+        assert c_running.created_at == c_created.created_at
+        assert c_running.updated_at > c_created.updated_at
+
+        t_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel
+        c_after = await host.get_invocation(id_cancel)
+        assert c_after.status == "cancelled"
+        assert c_after.created_at == c_created.created_at
+        assert c_after.updated_at > c_running.updated_at
+
+        # 3. Foreground run(): updated while running and again on non-cancel exception.
+        id_err = await host.create_invocation("r7-run-err", input=3)
+        e_created = await host.get_invocation(id_err)
+        t_err = asyncio.create_task(host.run(id_err))
+        await asyncio.wait_for(run_err_entered.wait(), TEST_TIMEOUT)
+        e_running = await host.get_invocation(id_err)
+        assert e_running.created_at == e_created.created_at
+        assert e_running.updated_at > e_created.updated_at
+
+        monkeypatch.setattr(core_runtime, "_settle_slot", _faulty_settle)
+        try:
+            run_err_release.set()
+            with pytest.raises(_FaultError, match="injected fault"):
+                await asyncio.wait_for(t_err, TEST_TIMEOUT)
+        finally:
+            monkeypatch.setattr(core_runtime, "_settle_slot", real_settle)
+        e_after = await host.get_invocation(id_err)
+        assert e_after.status == "failed"
+        assert e_after.created_at == e_created.created_at
+        assert e_after.updated_at > e_running.updated_at
+
+        # 4. Foreground resume(): normal completion, cancellation, and exception exit.
+        id_rok = await host.create_invocation("r7-res-ok", input=4)
+        rok_created = (await host.get_invocation(id_rok)).created_at
+        rok_susp = await host.run(id_rok)
+        [rok_sid] = rok_susp.state.suspensions
+        rok_ts_susp = (await host.get_invocation(id_rok)).updated_at
+
+        t_rok = asyncio.create_task(host.resume(id_rok, {rok_sid: True}))
+        await asyncio.wait_for(res_ok_entered.wait(), TEST_TIMEOUT)
+        rok_running = await host.get_invocation(id_rok)
+        assert rok_running.created_at == rok_created
+        assert rok_running.updated_at > rok_ts_susp
+        res_ok_release.set()
+        assert (await asyncio.wait_for(t_rok, TEST_TIMEOUT)).state.status == "completed"
+        rok_done = await host.get_invocation(id_rok)
+        assert rok_done.created_at == rok_created
+        assert rok_done.updated_at > rok_running.updated_at
+
+        id_rc = await host.create_invocation("r7-res-cancel", input=5)
+        rc_created = (await host.get_invocation(id_rc)).created_at
+        rc_susp = await host.run(id_rc)
+        [rc_sid] = rc_susp.state.suspensions
+        rc_ts_susp = (await host.get_invocation(id_rc)).updated_at
+
+        t_rc = asyncio.create_task(host.resume(id_rc, {rc_sid: True}))
+        await asyncio.wait_for(res_cancel_entered.wait(), TEST_TIMEOUT)
+        rc_running = await host.get_invocation(id_rc)
+        assert rc_running.created_at == rc_created
+        assert rc_running.updated_at > rc_ts_susp
+        t_rc.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_rc
+        rc_after = await host.get_invocation(id_rc)
+        assert rc_after.status == "cancelled"
+        assert rc_after.created_at == rc_created
+        assert rc_after.updated_at > rc_running.updated_at
+
+        id_re = await host.create_invocation("r7-res-err", input=6)
+        re_created = (await host.get_invocation(id_re)).created_at
+        re_susp = await host.run(id_re)
+        [re_sid] = re_susp.state.suspensions
+        re_ts_susp = (await host.get_invocation(id_re)).updated_at
+
+        t_re = asyncio.create_task(host.resume(id_re, {re_sid: True}))
+        await asyncio.wait_for(res_err_entered.wait(), TEST_TIMEOUT)
+        re_running = await host.get_invocation(id_re)
+        assert re_running.created_at == re_created
+        assert re_running.updated_at > re_ts_susp
+        monkeypatch.setattr(core_runtime, "_settle_slot", _faulty_settle)
+        try:
+            res_err_release.set()
+            with pytest.raises(_FaultError, match="injected fault"):
+                await asyncio.wait_for(t_re, TEST_TIMEOUT)
+        finally:
+            monkeypatch.setattr(core_runtime, "_settle_slot", real_settle)
+        re_after = await host.get_invocation(id_re)
+        assert re_after.status == "failed"
+        assert re_after.created_at == re_created
+        assert re_after.updated_at > re_running.updated_at
+
+        # 5. Control primitives: pause, cancel, and respond maintain updated_at while
+        # preserving created_at.
+        id_ctrl = await host.create_invocation("r7-ctrl", input=7)
+        ctrl_created = (await host.get_invocation(id_ctrl)).created_at
+        t_ctrl_run = asyncio.create_task(host.run(id_ctrl))
+        await asyncio.wait_for(ctrl_entered.wait(), TEST_TIMEOUT)
+        ts_ctrl_run = (await host.get_invocation(id_ctrl)).updated_at
+
+        t_pause = asyncio.create_task(host.pause(id_ctrl))
+        await asyncio.sleep(0)
+        pausing_info = await host.get_invocation(id_ctrl)
+        assert pausing_info.status == "pausing"
+        assert pausing_info.created_at == ctrl_created
+        assert pausing_info.updated_at > ts_ctrl_run
+
+        t_cancel_ctrl = asyncio.create_task(host.cancel(id_ctrl))
+        await asyncio.wait_for(ctrl_clean_entered.wait(), TEST_TIMEOUT)
+        cancelling_info = await host.get_invocation(id_ctrl)
+        assert cancelling_info.status == "cancelling"
+        assert cancelling_info.created_at == ctrl_created
+        assert cancelling_info.updated_at > pausing_info.updated_at
+
+        ctrl_clean_release.set()
+        await asyncio.wait_for(
+            asyncio.gather(t_ctrl_run, t_pause, t_cancel_ctrl), TEST_TIMEOUT
+        )
+        ctrl_done = await host.get_invocation(id_ctrl)
+        assert ctrl_done.status == "cancelled"
+        assert ctrl_done.created_at == ctrl_created
+        assert ctrl_done.updated_at > cancelling_info.updated_at
+
+        id_resp = await host.create_invocation("r7-ask", input=8)
+        resp_created = (await host.get_invocation(id_resp)).created_at
+        resp_susp = await host.run(id_resp)
+        [resp_sid] = resp_susp.state.suspensions
+        ts_before_resp = (await host.get_invocation(id_resp)).updated_at
+        await host.respond(id_resp, {resp_sid: True})
+        resp_after = await host.get_invocation(id_resp)
+        assert resp_after.created_at == resp_created
+        assert resp_after.updated_at > ts_before_resp

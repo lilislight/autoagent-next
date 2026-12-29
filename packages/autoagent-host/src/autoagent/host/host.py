@@ -362,7 +362,7 @@ class Host:
                         raise exc
                     status = entry.invocation.result.state.status
 
-                if status == "cancelling" and drive_task is None:
+                if status == "cancelling":
                     pending.append(
                         loop.create_task(
                             _wait_until_terminal(entry.invocation),
@@ -507,13 +507,11 @@ class Host:
     async def run(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.run() directly to Core."""
         _, entry = self._resolve_entry("run", invocation_id)
-        try:
-            result = await entry.invocation.run()
-        except asyncio.CancelledError:
-            entry.updated_at = _now_us()
-            raise
         entry.updated_at = _now_us()
-        return result
+        try:
+            return await entry.invocation.run()
+        finally:
+            entry.updated_at = _now_us()
 
     async def resume(
         self,
@@ -522,13 +520,11 @@ class Host:
     ) -> InvocationResult:
         """Delegate atomic invocation.resume(responses) directly to Core."""
         _, entry = self._resolve_entry("resume", invocation_id)
-        try:
-            result = await entry.invocation.resume(responses)
-        except asyncio.CancelledError:
-            entry.updated_at = _now_us()
-            raise
         entry.updated_at = _now_us()
-        return result
+        try:
+            return await entry.invocation.resume(responses)
+        finally:
+            entry.updated_at = _now_us()
 
     async def respond(
         self,
@@ -543,16 +539,20 @@ class Host:
     async def pause(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.pause() directly to Core."""
         _, entry = self._resolve_entry("pause", invocation_id)
-        result = await entry.invocation.pause()
         entry.updated_at = _now_us()
-        return result
+        try:
+            return await entry.invocation.pause()
+        finally:
+            entry.updated_at = _now_us()
 
     async def cancel(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.cancel() directly to Core."""
         _, entry = self._resolve_entry("cancel", invocation_id)
-        result = await entry.invocation.cancel()
         entry.updated_at = _now_us()
-        return result
+        try:
+            return await entry.invocation.cancel()
+        finally:
+            entry.updated_at = _now_us()
 
     async def get_invocation(self, invocation_id: str) -> InvocationInfo:
         """Return lightweight metadata for one hosted invocation."""
