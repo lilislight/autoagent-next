@@ -1,10 +1,15 @@
 """Worker-local hosting infrastructure for AutoAgent Core."""
 
 from .errors import (
+    AmbiguousWorkflowVersionError,
     HostError,
+    HostStateError,
+    InvocationAlreadyExistsError,
+    InvocationNotFoundError,
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
 )
+from .host import Host, InvocationInfo
 from .metadata import (
     DefinitionKind,
     extract_workflow_metadata,
@@ -19,8 +24,14 @@ from .registry import WorkflowRegistry
 __version__ = "0.1.0"
 
 __all__ = [
+    "AmbiguousWorkflowVersionError",
     "DefinitionKind",
+    "Host",
     "HostError",
+    "HostStateError",
+    "InvocationAlreadyExistsError",
+    "InvocationInfo",
+    "InvocationNotFoundError",
     "WorkflowAlreadyRegisteredError",
     "WorkflowNotFoundError",
     "WorkflowRegistry",

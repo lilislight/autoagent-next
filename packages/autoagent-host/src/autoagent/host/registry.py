@@ -8,7 +8,11 @@ from typing import Any
 
 from autoagent.core import Workflow, WorkflowCompiler, WorkflowIR
 
-from .errors import WorkflowAlreadyRegisteredError, WorkflowNotFoundError
+from .errors import (
+    AmbiguousWorkflowVersionError,
+    WorkflowAlreadyRegisteredError,
+    WorkflowNotFoundError,
+)
 from .metadata import (
     DefinitionKind,
     extract_workflow_metadata,
@@ -34,15 +38,23 @@ class WorkflowRegistry:
 
     def register(self, workflow: Workflow | WorkflowIR) -> WorkflowIR:
         """Compile (if Workflow), extract Metadata, and publish the shared WorkflowIR."""
+        key, ir, metadata = self._prepare_registration(workflow)
+        self._entries[key] = (ir, metadata)
+        return ir
+
+    def _prepare_registration(
+        self,
+        workflow: Workflow | WorkflowIR,
+        *,
+        staged: dict[tuple[str, str], tuple[WorkflowIR, dict[str, Any]]] | None = None,
+    ) -> tuple[tuple[str, str], WorkflowIR, dict[str, Any]]:
         if isinstance(workflow, Workflow):
-            if (
-                isinstance(workflow.id, str)
-                and type(workflow.version) is str
-                and (_key_str(workflow.id), workflow.version) in self._entries
-            ):
-                raise WorkflowAlreadyRegisteredError(
-                    _key_str(workflow.id), workflow.version
-                )
+            if isinstance(workflow.id, str) and type(workflow.version) is str:
+                pre_key = (_key_str(workflow.id), workflow.version)
+                if pre_key in self._entries or (
+                    staged is not None and pre_key in staged
+                ):
+                    raise WorkflowAlreadyRegisteredError(pre_key[0], pre_key[1])
             ir = self._compiler.compile(workflow)
         elif isinstance(workflow, WorkflowIR):
             if (
@@ -53,7 +65,7 @@ class WorkflowRegistry:
             if type(workflow.version) is not str or not workflow.version.strip():
                 raise ValueError("Workflow version must be a non-empty string.")
             key = (_key_str(workflow.workflow_id), workflow.version)
-            if key in self._entries:
+            if key in self._entries or (staged is not None and key in staged):
                 raise WorkflowAlreadyRegisteredError(key[0], key[1])
             ir = workflow
         else:
@@ -61,10 +73,39 @@ class WorkflowRegistry:
 
         metadata = extract_workflow_metadata(ir)
         key = (metadata["workflow_id"], metadata["version"])
-        if key in self._entries:
+        if key in self._entries or (staged is not None and key in staged):
             raise WorkflowAlreadyRegisteredError(key[0], key[1])
-        self._entries[key] = (ir, metadata)
-        return ir
+        return key, ir, metadata
+
+    def _register_batch(self, workflows: Iterable[Workflow | WorkflowIR]) -> None:
+        staged: dict[tuple[str, str], tuple[WorkflowIR, dict[str, Any]]] = {}
+        for workflow in workflows:
+            key, ir, metadata = self._prepare_registration(workflow, staged=staged)
+            staged[key] = (ir, metadata)
+        self._entries.update(staged)
+
+    def _resolve_ir(
+        self, workflow_id: str, version: str | None
+    ) -> tuple[WorkflowIR, str]:
+        if version is not None:
+            ir = self.get_ir(workflow_id, version)
+            return ir, ir.version
+        if not isinstance(workflow_id, str):
+            raise TypeError("workflow_id must be a string.")
+        wf_id = _key_str(workflow_id)
+        matches = [
+            (entry_version, ir)
+            for (entry_wf_id, entry_version), (ir, _) in self._entries.items()
+            if entry_wf_id == wf_id
+        ]
+        if not matches:
+            raise WorkflowNotFoundError(wf_id)
+        if len(matches) > 1:
+            raise AmbiguousWorkflowVersionError(
+                wf_id, tuple(entry_version for entry_version, _ in matches)
+            )
+        resolved_version, ir = matches[0]
+        return ir, resolved_version
 
     def get_ir(self, workflow_id: str, version: str) -> WorkflowIR:
         """Return the shared executable WorkflowIR for (workflow_id, version)."""

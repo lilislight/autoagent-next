@@ -19,11 +19,46 @@ class WorkflowAlreadyRegisteredError(HostError, ValueError):
 
 
 class WorkflowNotFoundError(HostError, LookupError):
-    """Raised when a requested (workflow_id, version) is not registered."""
+    """Raised when a requested workflow or (workflow_id, version) is not registered."""
 
-    def __init__(self, workflow_id: str, version: str) -> None:
+    def __init__(self, workflow_id: str, version: str | None = None) -> None:
         self.workflow_id = workflow_id
         self.version = version
+        if version is None:
+            message = f"Workflow {workflow_id!r} is not registered."
+        else:
+            message = f"Workflow {workflow_id!r} version {version!r} is not registered."
+        super().__init__(message)
+
+
+class HostStateError(HostError, RuntimeError):
+    """Raised when a Host operation violates lifecycle or event loop ownership rules."""
+
+
+class AmbiguousWorkflowVersionError(HostError, ValueError):
+    """Raised when version is omitted for a workflow with multiple registered versions."""
+
+    def __init__(self, workflow_id: str, versions: tuple[str, ...]) -> None:
+        self.workflow_id = workflow_id
+        self.versions = versions
+        joined = ", ".join(repr(v) for v in versions)
         super().__init__(
-            f"Workflow {workflow_id!r} version {version!r} is not registered."
+            f"Workflow {workflow_id!r} has multiple registered versions ({joined}); "
+            "specify version explicitly."
         )
+
+
+class InvocationAlreadyExistsError(HostError, ValueError):
+    """Raised when creating an invocation with an ID already present in the Host."""
+
+    def __init__(self, invocation_id: str) -> None:
+        self.invocation_id = invocation_id
+        super().__init__(f"Invocation {invocation_id!r} already exists in this Host.")
+
+
+class InvocationNotFoundError(HostError, LookupError):
+    """Raised when a requested invocation ID is not hosted by this Host."""
+
+    def __init__(self, invocation_id: str) -> None:
+        self.invocation_id = invocation_id
+        super().__init__(f"Invocation {invocation_id!r} is not hosted by this Host.")
