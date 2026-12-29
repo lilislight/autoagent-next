@@ -1,5 +1,7 @@
 # Host Phase 2 审查与修复要求
 
+> 2026-12-29 更新：以下为历史审查。HD-013 已替代 R1、R5 和清理表中针对 launch、后台原子恢复及受理确认的要求。执行 [最新需求 §5、§9、§10](../requirements/PHASE2.md)，保留仍适用的回归覆盖。
+
 2026-12-29 · 分支 `host` · [审查基线 97f03c2](https://github.com/lilislight/autoagent-next/commit/97f03c2c929623ee8fb452cc8770f2cc5eb76f1c) · 待修复、复验，尚未验收
 
 依据 [Phase 2 需求](../requirements/PHASE2.md)、[DESIGN §8](../DESIGN.md#8-host-运行时托管phase-2-已确认契约)、[HD-011 / HD-012](../DECISIONS.md) 与根 AGENTS.md。以下行号对应基线 [host.py](../../src/autoagent/host/host.py)。保留已确认的公开 API、Core 控制语义和现有有效测试。

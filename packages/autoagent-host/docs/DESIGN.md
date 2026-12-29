@@ -152,7 +152,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 - `async with host:` 管理启停。启动时按顺序验证并一次发布初始注册批次，失败不进入运行态且保留外部 Registry 原状。成功启动后绑定当前 Event Loop，禁止重复启动及关闭后重启。
 - Host 自行检查生命周期和 Loop 归属，覆盖注册、查询、控制、观察及关闭。Core 继续负责 Invocation 控制准入。Host 进入关闭流程即拒绝新业务操作，并发关闭者等待同一次清理。
-- 关闭时结束存量观察，对仍在驱动的 Invocation 发起 Core 取消，等待驱动和 Operator 收尾。已在取消的只等待，已到达稳定边界的尊重实际结果。无驱动的 created、paused、suspended 保持原状态。最后释放 Host 持有的运行引用。
+- 结束存量观察。关闭时阻止尚未开始的后台提交在关闭后启动。对于已运行的前台或后台驱动，沿用 Core cancel 并等待收尾，已在取消的只等待。不得取消调用方的业务 Task。无驱动的 created、paused、suspended 不强制取消。清理后释放 Host 持有的运行引用。
 
 ### 8.3 Workflow 注册与静态查询集成
 
@@ -172,14 +172,14 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 ### 8.5 前后台驱动、等待与控制透传
 
-- **单一托管驱动模型**：无论前台执行还是后台启动，内部均在同一活跃驱动槽位上以受托管的 `asyncio.Task` 驱动 Core `Invocation`，清晰区分“活跃驱动 Task 已结束”与“逻辑 Invocation 进入终态”。任务停在 `paused` 或 `suspended` 稳定边界时，活跃驱动正常结束并释放 Task 句柄，但逻辑任务仍处于非终态驻留。
-- **受理与等待**：`run` 和 `resume` 等待本次稳定边界。`launch` 省略响应或传入 `None` 时执行 run，其他情况执行原子 resume。后台入口等到 Core 受理即返回，准入错误在调用处原样抛出。
-- **运行中审批**：已有驱动时，Core 仍可接受合法 resume。前台等待原驱动边界，后台确认提交后返回。控制调用和等待者可并存，不能替换现有驱动。重复 run 及无效响应由 Core 拒绝。pause、cancel、respond 沿用 Core 语义。
-- **所有权与异常**：调用者超时或取消不影响已受理驱动，显式停止使用 cancel 或关闭 Host。wait 等待调用时的驱动，无驱动时立即读取原生结果。若已受理驱动抛出异常，Host 检索并保留该异常，当前及后续 wait 均抛出，直到下一次驱动受理或关闭。正常返回的 failed 结果保持原样。
+- **后台提交**：`await host.submit(id)` 返回 None。Host 只在没有未完成的后台 Task 时调度 `invocation.run()`。重复提交复用未完成的 Task，完成后重新提交。Host 不预判 Core 状态，不等待执行开始，不提供后台回复参数。
+- **等待**：`await host.wait(id)` 绑定取到的后台 Task，等待到本次边界。取消等待不取消任务。无未完成 Task 时重抛最近一次后台异常或读取当前 Core 结果。成功创建下一次后台 Task 时替换上次异常。已在等待旧任务的调用方仍收到旧结果。
+- **前台与审批**：run、resume、pause、cancel、respond 直接委托 Core，保留其取消和并发语义。前台调用不占后台槽位，wait 不等待纯前台调用。运行中可以提交合法回复。需要原子恢复时使用 resume。
+- **错误边界**：Host 自身检查和创建 Task 失败在 submit 处抛出。Core 在后台执行时抛出的异常由 wait 传播，包括非法状态。Host 不通过观察状态、事件或回复推断受理。详见 [Phase 2 §5](requirements/PHASE2.md) 和 HD-013。
 
 ### 8.6 查询、结果观察与终态驻留
 
-- **轻量摘要与列表查询**：单任务摘要与多任务筛选列表（按 `workflow_id`、`status` 过滤）仅返回轻量元数据（任务 ID、所属工作流 ID 与版本、当前状态、是否存在活跃驱动、当前挂起数量、创建与更新时间），不夹带大体积 `outputs` 或 `context`。
+- **摘要**：保留 InvocationInfo 字段。status 表示 Core 状态，has_active_drive 表示存在未完成的后台提交，两者独立。列表仅返回轻量摘要。
 - **结果**：get_result 与空闲时正常返回的 wait 读取 Core 当前结果，非终态为 Live View。等待驱动返回的是该次边界结果，保留 DEC-041 原生引用语义。
 - **观察**：watch 沿用 Core 的最新状态观察与终态交付语义。单个订阅取消不影响执行或其他订阅。Host 关闭时结束存量订阅并唤醒阻塞取值，无需改变 Invocation 状态或等待消费者退出。
 - **Phase 2 终态驻留策略**：在 Phase 3 接入 Storage 之前，进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
