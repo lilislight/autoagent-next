@@ -84,7 +84,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 
 - 调用方提供已经构建的 Workflow 或已经编译的 WorkflowIR。传入 Workflow 时由 Core WorkflowCompiler 编译一次，传入 IR 时直接复用，不重复实现 Compiler 或执行图。
 - Registry 保存可执行 IR，供多个 Invocation 共享。注册时提取并保存对应 Metadata；注册成功后才可被查询和用于新执行，编译/必要存储失败不得留下半注册的可执行条目。具体同步/异步 API、并发准入与提交机制在 Lifecycle / Storage 设计中确定。
 - 支持启动配置中的注册及 Host 运行期间新增注册；例如 Agent 生成代码、外部加载为 Workflow 后调用注册。两条路径遵守同一注册语义。Host 不负责读取 Python 文件、执行源码、代码部署、更新项目 manifest 或自动扫描。
-- Registry 生命周期随 Host；关闭后释放可执行注册项，不因此删除历史记录。SubWorkflow 是静态展开的 placement，不自动作为独立可执行 Workflow 注册。
+- Host 自建的 Registry 随 Host 释放，外部传入的 Registry 由调用方持有，关闭 Host 不清空外部注册项或删除历史记录。SubWorkflow 是静态展开的 placement，不自动作为独立可执行 Workflow 注册。
 - 可执行定义仅驻留内存，不把 Workflow/IR 中的 Callable、Reducer 等代码对象持久化。历史 Metadata 可独立保存、查询，即使当前 Host 未注册对应版本。
 
 ### 7.3 Workflow Metadata
@@ -150,15 +150,15 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 ### 8.2 Host 生命周期与优雅关闭
 
-- `Host` 显式区分未启动、运行中、已关闭状态，支持 `async with host:` 管理启停。
-- `start()` 绑定当前运行的 asyncio Event Loop（遵循 Core 单 Event Loop 所有权约束），并按顺序完成初始化配置中传入工作流的注册；未启动或已关闭状态下调用注册、创建、驱动、控制或查询操作抛出明确状态错误。
-- `close()` 具备幂等性：进入关闭流程后立即拒绝新的注册、创建与驱动请求；对所有当前存在活跃驱动任务的 Invocation 发起 Core `cancel()` 并等待其抵达终态收尾；对处于 `paused` / `suspended` 且无活跃驱动的 Invocation 不强行取消；全部活跃驱动收尾后清理驻留表并释放引用。
+- `async with host:` 管理启停。启动时按顺序验证并一次发布初始注册批次，失败不进入运行态且保留外部 Registry 原状。成功启动后绑定当前 Event Loop，禁止重复启动及关闭后重启。
+- Host 自行检查生命周期和 Loop 归属，覆盖注册、查询、控制、观察及关闭。Core 继续负责 Invocation 控制准入。Host 进入关闭流程即拒绝新业务操作，并发关闭者等待同一次清理。
+- 关闭时结束存量观察，对仍在驱动的 Invocation 发起 Core 取消，等待驱动和 Operator 收尾。已在取消的只等待，已到达稳定边界的尊重实际结果。无驱动的 created、paused、suspended 保持原状态。最后释放 Host 持有的运行引用。
 
 ### 8.3 Workflow 注册与静态查询集成
 
 - 支持在构造 Host 时传入初始工作流列表（于 `start()` 自动注册），也支持运行期间调用异步注册接口动态新增 `Workflow` 或已编译 `WorkflowIR`。
 - 注册规则完全沿用 §7 与 Phase 1 验收契约：以 `(workflow_id, version)` 为唯一键，多版本共存，同键重复注册报错，编译失败不留半注册条目，不提供覆盖替换或注销。
-- 静态定义、摘要、图结构与入口输入 Schema 查询直接复用 `WorkflowRegistry` 同源静态元数据。
+- 静态查询复用 `host.registry`。该属性返回原 Registry，直接访问沿用独立同步语义，绕过 Host 生命周期检查。受托管的动态注册使用 `await host.register(...)`。
 
 ### 8.4 Invocation 创建、驻留与 Runtime Bindings
 
@@ -173,15 +173,15 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 ### 8.5 前后台驱动、等待与控制透传
 
 - **单一托管驱动模型**：无论前台执行还是后台启动，内部均在同一活跃驱动槽位上以受托管的 `asyncio.Task` 驱动 Core `Invocation`，清晰区分“活跃驱动 Task 已结束”与“逻辑 Invocation 进入终态”。任务停在 `paused` 或 `suspended` 稳定边界时，活跃驱动正常结束并释放 Task 句柄，但逻辑任务仍处于非终态驻留。
-- **前台操作**：提供前台运行与前台恢复，直接等待本次驱动抵达下一个稳定边界并返回 Core 原生 `InvocationResult`。
-- **后台操作与原子恢复**：提供统一的后台运行入口——不传回复时后台启动执行，传入回复时直接调用 Core 原子 `resume(responses)` 在后台继续执行；启动入口须确认 Core 已合法受理驱动后再返回，非法控制状态直接向调用方报错而不吞入后台任务。
-- **等待语义**：等待指定任务的当前活跃驱动抵达下一稳定边界并返回 `InvocationResult`；取消外部等待协程绝不取消后台运行中的任务。若目标任务当前没有活跃驱动（新建未启动、已暂停、已挂起或已终态），不死等，直接返回当前结果快照。
-- **控制透传**：暂停、取消、提交回复、恢复均直接委托给 Core `Invocation`，状态准入、并发竞争与 Event Loop 归属完全信任 Core Control Matrix，Host 不复制第二套状态机。
+- **受理与等待**：`run` 和 `resume` 等待本次稳定边界。`launch` 省略响应或传入 `None` 时执行 run，其他情况执行原子 resume。后台入口等到 Core 受理即返回，准入错误在调用处原样抛出。
+- **运行中审批**：已有驱动时，Core 仍可接受合法 resume。前台等待原驱动边界，后台确认提交后返回。控制调用和等待者可并存，不能替换现有驱动。重复 run 及无效响应由 Core 拒绝。pause、cancel、respond 沿用 Core 语义。
+- **所有权与异常**：调用者超时或取消不影响已受理驱动，显式停止使用 cancel 或关闭 Host。wait 等待调用时的驱动，无驱动时立即读取原生结果。若已受理驱动抛出异常，Host 检索并保留该异常，当前及后续 wait 均抛出，直到下一次驱动受理或关闭。正常返回的 failed 结果保持原样。
 
 ### 8.6 查询、结果观察与终态驻留
 
 - **轻量摘要与列表查询**：单任务摘要与多任务筛选列表（按 `workflow_id`、`status` 过滤）仅返回轻量元数据（任务 ID、所属工作流 ID 与版本、当前状态、是否存在活跃驱动、当前挂起数量、创建与更新时间），不夹带大体积 `outputs` 或 `context`。
-- **单任务结果与实时观察**：查单任务结果直接返回 Core 原生 `InvocationResult`（包含 `outputs`、`context`、`errors` 与 `state`，遵循 DEC-041 语义）；`watch` 直接透传 Core `Invocation.watch()`。
+- **结果**：get_result 与空闲时正常返回的 wait 读取 Core 当前结果，非终态为 Live View。等待驱动返回的是该次边界结果，保留 DEC-041 原生引用语义。
+- **观察**：watch 沿用 Core 的最新状态观察与终态交付语义。单个订阅取消不影响执行或其他订阅。Host 关闭时结束存量订阅并唤醒阻塞取值，无需改变 Invocation 状态或等待消费者退出。
 - **Phase 2 终态驻留策略**：在 Phase 3 接入 Storage 之前，进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
 
 ### 8.7 本阶段明确延后的能力

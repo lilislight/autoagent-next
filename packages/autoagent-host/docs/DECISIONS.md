@@ -123,3 +123,12 @@ Registry 以简单注册映射为基础，Metadata 优先普通 JSON 兼容结�
 原因：提前锁定全 `async` 边界，确保 Phase 3–5 接入 MemoryStorage、DatabaseStorage 与异步 Event 管线时均为纯增量演进、零公开签名破坏；将事件推流剥离出 Phase 2，避免在尚未确立事件与存储整体模型前提前引入两套事件分发逻辑，使 Phase 2 范围更纯净、反馈更快。
 
 影响：微调 HD-010 中 Phase 2 与 Phase 5 的功能切分（事件订阅移至 Phase 5），不改变 HD-001 至 HD-009 已确认的总体定位与 Phase 1 验收成果。具体契约写入 [DESIGN §8](DESIGN.md#8-host-运行时托管phase-2-已确认契约)，实施范围以 [PHASE2](requirements/PHASE2.md) 为准。
+
+## HD-012 — 驱动所有权与观察生命周期
+
+2026-12-29。补充 HD-011，取代其中“当前结果快照”的表述。范围和公开接口保持不变，现行契约见 [DESIGN §8](DESIGN.md#8-host-运行时托管phase-2-已确认契约) 和 [Phase 2 需求](requirements/PHASE2.md)。
+
+- 并行分支可在整体 running 时等待审批。按活跃槽位一律拒绝 resume 会阻断合法操作，因此 Core 决定响应准入，Host 仅维护单一驱动及其等待者。后台启动以 Core 受理为界。
+- 调用者可能超时或断开连接。Host 持有驱动，隔离等待取消，并保留已受理驱动抛出的异常，使 wait 的行为不依赖清槽时机。
+- 直接交出 Core 迭代器会使暂停或挂起任务的观察者在关闭时无限等待。Host 管理订阅结束，保留 Core 结果的实时视图与边界语义，无需引入事件管线。
+- Core 无法检查纯 Host 操作的 Loop 归属，也无法回滚外部 Registry 的半批注册。Host 负责自身 Loop 校验和初始批次原子发布。
