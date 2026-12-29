@@ -1,6 +1,6 @@
 # Phase 2 — 进程内 Host 运行时闭环
 
-状态：基线 60adf8e 已实现旧接口，2026-12-29 按 HD-013 修订，待实施和独立复验。开发分支 `host`。
+状态：2026-12-29 按 HD-013 完成修订、实现和独立复验，负责人已确认[正式验收](../reviews/PHASE2-ACCEPTANCE.md)。开发分支 `host`。
 
 依据：[DESIGN §8](../DESIGN.md#8-host-运行时托管phase-2-已确认契约)、[HD-011 至 HD-013](../DECISIONS.md)、根 AGENTS.md。历史审查中要求 launch、后台原子恢复、受理检测及前台取消隔离的条款已被本版替代。
 

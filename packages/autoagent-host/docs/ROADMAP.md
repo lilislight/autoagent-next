@@ -2,7 +2,7 @@
 
 ## 1. 当前状态
 
-Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e7cc876987bb6`。工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）；**Phase 1（进程内 Workflow Registry，原 Phase 1.1）**已于 2026-12-18 经负责人确认正式验收（[Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)）；Phase 2 已有实现，待按 HD-013 修订和复验。
+Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e7cc876987bb6`。工程骨架已提交（`767de6a`），Workspace lockfile 已更新（`29c1749`）；**Phase 1（进程内 Workflow Registry，原 Phase 1.1）**已于 2026-12-18 经负责人确认正式验收（[Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)）；**Phase 2 已于 2026-12-29 经负责人确认正式验收**，见[验收记录](reviews/PHASE2-ACCEPTANCE.md)。
 
 已同步的 Core 基线：
 
@@ -11,7 +11,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - Core DEC-041（Invocation Result Context）：经 main `f66151725903045a57da89a6b7263d09970babcb` 同步；
 - Core DEC-042（Invocation Runtime Bindings）：Core 正式验收提交 `0cdc526` 已同步至 host，见 [DESIGN §4](DESIGN.md#4-最新-core-公共接口约束2026-12-27-同步基线)。
 
-2026-12-27 负责人确认调整为纵向 6 阶段路线图（HD-010，替代 HD-005）；2026-12-28 负责人确认全异步公开边界与 Phase 2 运行时托管范围（HD-011），将实时事件订阅统一并入 Phase 5。2026-12-29 补充驱动与观察生命周期约定（HD-012）。2026-12-29 确认 HD-013。当前基线 60adf8e，下一步按 [Phase 2](requirements/PHASE2.md) 完成 submit/wait 调整和冗余清理。
+2026-12-27 负责人确认调整为纵向 6 阶段路线图（HD-010，替代 HD-005）；2026-12-28 负责人确认全异步公开边界与 Phase 2 运行时托管范围（HD-011），将实时事件订阅统一并入 Phase 5。2026-12-29 补充驱动与观察生命周期约定（HD-012）。2026-12-29 确认 HD-013。Phase 2 验收基线为 `30c2e5a`。下一步讨论 Phase 3 数据所有权、存储与恢复契约，具体接口待确认。
 
 ## 2. 阶段总览
 
@@ -19,8 +19,8 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 | --- | --- | --- | --- |
 | 0 | Initialization | 工程骨架、Workspace lockfile、Core 同步 | 已完成（未独立构建验收） |
 | 1 | Workflow Registry（进程内） | `WorkflowRegistry`、编译共享 `WorkflowIR`、单份静态 Metadata 与 Entry Schema | **已正式验收**（2026-12-18，原 Phase 1.1） |
-| 2 | 进程内 Host 运行时闭环 | `Host` 启停与优雅关闭、工作流注册集成、Invocation 驻留与前后台驱动、控制透传、`bindings` 注入、摘要/结果/Watch 观察 | **待修订与复验** |
-| 3 | 统一数据模型、Codec 与 MemoryStorage | 5 类标准记录契约、默认通用 `Codec`、`Storage` 契约、`MemoryStorage`、Checkpoint/Unload/Load、终态释放与 Registry 历史留存 | 待设计与实现 |
+| 2 | 进程内 Host 运行时闭环 | `Host` 启停与优雅关闭、工作流注册集成、Invocation 驻留与前后台驱动、控制透传、`bindings` 注入、摘要/结果/Watch 观察 | **已正式验收（2026-12-29）** |
+| 3 | 统一数据模型、Codec 与 MemoryStorage | 5 类标准记录契约、默认通用 `Codec`、`Storage` 契约、`MemoryStorage`、Checkpoint/Unload/Load、终态释放与 Registry 历史留存 | **设计讨论中，未实施** |
 | 4 | DatabaseStorage（SQLAlchemy） | SQLite / PostgreSQL ORM 表结构、索引、事务、分页查询与批量写入，打通跨进程重启恢复 | 待设计与实现 |
 | 5 | Event 管线与一致性观测 | Core 双通道同步 Handler 接入、进程内实时订阅、同步边界编码隔离、异步 Buffer 与批量 Writer、Backpressure、flush、历史+实时衔接及性能验证 | 待设计与实现 |
 | 6 | 跨包集成与最终验收 | 结合真实 `autoagent-agent` 模拟 CLI / Local Server / Evaluation 消费场景、并发/故障回归、Benchmark 与发版验收 | 待实施 |
@@ -38,6 +38,8 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - 后续补齐：历史 Metadata 持久化与跨重启结构冲突检查分别在 Phase 3（MemoryStorage）与 Phase 4（DatabaseStorage）接入，不新增注销或隐式替换接口。
 
 ## 5. Phase 2 — 进程内 Host 运行时闭环
+
+[正式验收记录](reviews/PHASE2-ACCEPTANCE.md) · 2026-12-29 · `30c2e5a`
 
 目标：在纯进程内跑通基于 Core 的多 Workflow、多 Invocation 并发托管闭环，为后续存储、持久化与事件管线提供稳定且零破坏演进的运行时底座。需求见 [PHASE2](requirements/PHASE2.md)，契约见 [DESIGN §8](DESIGN.md#8-host-运行时托管phase-2-已确认契约) 与 HD-011、HD-012、HD-013。
 
