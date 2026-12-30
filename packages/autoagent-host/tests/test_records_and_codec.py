@@ -1830,3 +1830,48 @@ def test_r2_03_snapshot_preserves_exact_int_type_and_precision_without_coercion(
         codec, [shared_ints, shared_ints], as_type=list[list[int]]
     )
     assert list_of_shared[0] is list_of_shared[1]
+
+
+class _FactoryPrivate(BaseModel):
+    items: list[str]
+    _mark: int = PrivateAttr(
+        default_factory=lambda data: data["items"].append("init") or 1
+    )
+
+
+class _SharedPrivate(BaseModel):
+    items: list[str]
+    _cache: list[str] = PrivateAttr(default=[])
+
+
+def test_checkpoint_private_factory_never_mutates_resident_context() -> None:
+    codec = DefaultCodec(trusted_types=[_FactoryPrivate])
+    model = _FactoryPrivate(items=[])
+    workflow = Workflow("private", (Node("exit", Operator("echo", lambda x: x)),), ())
+    inv = Invocation(workflow, input=model, context={"history": model.items})
+    assert model.items == ["init"]
+    with pytest.raises(CodecError, match=r"_FactoryPrivate.*_mark"):
+        CheckpointRecord.from_checkpoint("cp", inv.checkpoint(), codec=codec)
+    assert inv.result.context["history"] is model.items
+    assert model.items == ["init"]
+
+    wire = _json_roundtrip(codec.encode(model))
+    assert codec.json_view(wire) == {"items": ["init"]}
+    with pytest.raises(CodecError, match=r"_FactoryPrivate.*_mark"):
+        codec.decode(wire)
+    assert codec.json_view(wire) == {"items": ["init"]}
+    assert codec.decode({"items": []}, _FactoryPrivate).items == ["init"]
+
+
+def test_private_alias_is_not_silently_replaced_by_equal_default() -> None:
+    codec = DefaultCodec(trusted_types=[_SharedPrivate, _PrivateAttrModel])
+    model = _SharedPrivate(items=[])
+    model._cache = model.items
+    with pytest.raises(CodecError, match=r"_SharedPrivate.*_cache"):
+        codec.encode(model, strict=True)
+    assert model._cache is model.items
+    assert codec.json_view(codec.encode(model)) == {"items": []}
+    restored = codec.decode(
+        _json_roundtrip(codec.encode(_PrivateAttrModel(x=1), strict=True))
+    )
+    assert restored._secret == 0

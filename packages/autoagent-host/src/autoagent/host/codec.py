@@ -458,49 +458,40 @@ def _check_strict_pydantic(
             f"Pydantic model {type_str} at {path} is missing declared fields "
             f"{missing_fields} in strict encoding."
         )
-    priv_actual = value.__pydantic_private__
-    priv_defs = cls.__private_attributes__
-    if priv_actual:
-        for priv_name, priv_val in priv_actual.items():
-            priv_info = priv_defs.get(priv_name)
-            if priv_info is None:
-                raise CodecError(
-                    f"Pydantic model {type_str} at {path} has undeclared private "
-                    f"attribute {priv_name!r} that cannot be preserved in strict encoding."
-                )
-            try:
-                expected_default = (
-                    priv_info.get_default(
-                        call_default_factory=True,
-                        validated_data={**value.__dict__, **priv_actual},
-                    )
-                    if priv_info.default_factory_takes_validated_data
-                    else priv_info.get_default(call_default_factory=True)
-                )
-            except Exception as exc:
-                raise CodecError(
-                    f"Pydantic model {type_str} at {path} has private attribute "
-                    f"{priv_name!r} whose default_factory cannot be verified "
-                    "in strict encoding."
-                ) from exc
-            if (
-                expected_default is PydanticUndefined
-                or type(priv_val) is not type(expected_default)
-                or priv_val != expected_default
-            ):
-                raise CodecError(
-                    f"Pydantic model {type_str} at {path} has non-default private "
-                    f"attribute {priv_name!r} that cannot be preserved in strict encoding."
-                )
-    for priv_name, priv_info in priv_defs.items():
+    defaults = _private_defaults(cls, path)
+    actual = value.__pydantic_private__ or {}
+    for name in actual.keys() | defaults.keys():
+        saved = actual.get(name, PydanticUndefined)
+        default = defaults.get(name, PydanticUndefined)
         if (
-            priv_info.default is not PydanticUndefined
-            or priv_info.default_factory is not None
-        ) and (priv_actual is None or priv_name not in priv_actual):
+            type(saved) is not type(default)
+            or saved != default
+            or (type(saved) is float and saved.hex() != default.hex())
+        ):
             raise CodecError(
-                f"Pydantic model {type_str} at {path} is missing defaulted private "
-                f"attribute {priv_name!r} and cannot be faithfully restored in strict encoding."
+                f"Pydantic model {type_str} at {path} cannot preserve private "
+                f"attribute {name!r} in strict encoding."
             )
+
+
+def _private_defaults(cls: type[BaseModel], path: str) -> dict[str, Any]:
+    """Read static scalars only. A factory can mutate live data and an equal
+    mutable default can hide an alias to a public field.
+    """
+    defaults = {}
+    for name, info in cls.__private_attributes__.items():
+        default = info.default
+        if info.default_factory is not None or (
+            default is not PydanticUndefined
+            and type(default) not in (type(None), bool, int, float, str, bytes)
+        ):
+            raise CodecError(
+                f"Pydantic model {_type_path(cls)} at {path} cannot safely restore "
+                f"private attribute {name!r} without a static scalar default."
+            )
+        if default is not PydanticUndefined:
+            defaults[name] = default
+    return defaults
 
 
 def _check_strict_dataclass(
@@ -1497,36 +1488,17 @@ class DefaultCodec:
         else:
             restored_fields_set = set(decoded_fields) | set(decoded_extra)
 
+        private = _private_defaults(cls, path) if cls.__private_attributes__ else None
         try:
             instance = cls.__new__(cls)
             object.__setattr__(instance, "__dict__", final_fields)
             object.__setattr__(instance, "__pydantic_fields_set__", restored_fields_set)
-            if cls.__pydantic_root_model__:
-                object.__setattr__(instance, "__pydantic_extra__", None)
-                object.__setattr__(instance, "__pydantic_private__", None)
-            else:
-                object.__setattr__(
-                    instance,
-                    "__pydantic_extra__",
-                    decoded_extra if extra_policy == "allow" else None,
-                )
-                if cls.__private_attributes__:
-                    priv: dict[str, Any] = {}
-                    for priv_name, priv_attr in cls.__private_attributes__.items():
-                        if priv_attr.default_factory_takes_validated_data:
-                            default_val = priv_attr.get_default(
-                                call_default_factory=True,
-                                validated_data={**final_fields, **priv},
-                            )
-                        else:
-                            default_val = priv_attr.get_default(
-                                call_default_factory=True
-                            )
-                        if default_val is not PydanticUndefined:
-                            priv[priv_name] = default_val
-                    object.__setattr__(instance, "__pydantic_private__", priv)
-                else:
-                    object.__setattr__(instance, "__pydantic_private__", None)
+            object.__setattr__(
+                instance,
+                "__pydantic_extra__",
+                decoded_extra if extra_policy == "allow" else None,
+            )
+            object.__setattr__(instance, "__pydantic_private__", private)
         except Exception as exc:
             raise CodecError(
                 f"Failed to restore Pydantic model {_type_path(cls)} at {path}: {exc}"
