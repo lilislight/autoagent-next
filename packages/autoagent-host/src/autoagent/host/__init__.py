@@ -6,8 +6,12 @@ from .errors import (
     CodecError,
     HostError,
     HostStateError,
+    InvalidCursorError,
     InvocationAlreadyExistsError,
     InvocationNotFoundError,
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
 )
@@ -41,6 +45,7 @@ from .records import (
     should_persist_user_event,
 )
 from .registry import WorkflowRegistry
+from .storage import MemoryStorage, Storage
 
 __version__ = "0.1.0"
 
@@ -59,14 +64,20 @@ __all__ = [
     "Host",
     "HostError",
     "HostStateError",
+    "InvalidCursorError",
     "InvocationAlreadyExistsError",
     "InvocationInfo",
     "InvocationNotFoundError",
     "InvocationRecord",
     "InvocationSummary",
     "InvocationUpdate",
+    "MemoryStorage",
     "Page",
     "RuntimeEventRecord",
+    "Storage",
+    "StorageConflictError",
+    "StorageError",
+    "StorageNotFoundError",
     "StorageOptions",
     "UserEventRecord",
     "WorkflowAlreadyRegisteredError",

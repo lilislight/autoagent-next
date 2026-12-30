@@ -2118,9 +2118,9 @@ def test_phase2_non_scope_symbols_not_exported() -> None:
     for forbidden in (
         "EventSubscription",
         "HostInvocation",
-        "Storage",
-        "MemoryStorage",
         "DatabaseStorage",
+        "ArtifactStore",
+        "BlobStorage",
         "BackgroundDriveActiveError",
         "HostNotStartedError",
         "HostClosedError",

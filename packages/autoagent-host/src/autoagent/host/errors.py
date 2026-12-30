@@ -66,3 +66,19 @@ class InvocationNotFoundError(HostError, LookupError):
 
 class CodecError(HostError, ValueError):
     """Raised when encoding, decoding, or projecting data violates Codec contracts."""
+
+
+class StorageError(HostError):
+    """Base error for Host Storage backend operations."""
+
+
+class StorageConflictError(StorageError, ValueError):
+    """Raised when a Storage write conflicts with an existing record or duplicate key."""
+
+
+class StorageNotFoundError(StorageError, LookupError):
+    """Raised when a Storage mutation targets a missing record."""
+
+
+class InvalidCursorError(StorageError, ValueError):
+    """Raised when a pagination cursor is malformed or incompatible with the query."""
