@@ -398,7 +398,9 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 
 User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 User Event Handler 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步重入 respond 时 User Event 可能先生成 responded 后生成 suspended；保留实际生成及即时交付，不承诺同一 Suspension 的额外因果排序，不增设通知队列。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。UserEvents 类型化配置继续有效；独立 user_event_handler 接收原生 UserEvent，两类 Recorder 和序号仍独立。
 
-**维护调整（DEC-037）**：最终 UserEvent 只包含 invocation_id、sequence、timestamp（Unix epoch 微秒）、type、data；UserEventSpec 仅 type、data，替代 kind/payload。Core 自动提供前三项，业务类型和数据完全由 Mapper 决定，不附加 phase、node_id、scope、Unit/Attempt/Segment、Handler 或 Suspension 等来源字段，也不增设来源容器。UserEventContext 保留现有完整能力，开发者按需将来源信息写入 data。保留六种触发位置、同步交付、独立序号、原生对象语义、异常隔离及恢复行为。不提供 Core 编解码或 Record 转换方法，外部按需消费原生 Event。详见 [User Event Simplification](requirements/USER-EVENT-SIMPLIFICATION.md)。历史 Phase 4.3/4.3.1 与本调整冲突的最终事件字段以本需求为准。
+**User Event 契约（DEC-037、DEC-043）**：UserEvent 包含 invocation_id、sequence、timestamp（Unix epoch 微秒）、type、data、persist。UserEventSpec 包含 type、data、persist。Core 自动提供前三项，业务类型和数据完全由 Mapper 决定，不附加 phase、node_id、scope、Unit/Attempt/Segment、Handler 或 Suspension 等来源字段，也不增设来源容器。UserEventContext 保留现有完整能力，开发者按需将来源信息写入 data。保留六种触发位置、同步交付、独立序号、原生对象语义、异常隔离及恢复行为。不提供 Core 编解码或 Record 转换方法，外部按需消费原生 Event。详见 [User Event Simplification](requirements/USER-EVENT-SIMPLIFICATION.md)。字段扩展以 [逐事件持久化开关](requirements/USER-EVENT-PERSISTENCE.md) 为准（DEC-043，待实施）。
+
+Mapper 可逐条声明 `persist: bool = True`。False 仍正常编号并实时交付，Host 跳过该条 UserEvent 的历史保存。True 允许消费方按配置保存。Core 不执行持久化。Mapper 返回 None 仍表示不产生事件。
 
 ### 12.4 Checkpoint 与 Load/Unload（DEC-031、DEC-038）
 

@@ -510,3 +510,11 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 后果：延续 `DEC-011`、`DEC-021`、`DEC-027`、`DEC-036` R13、`DEC-038`、`DEC-041`，不改变 Checkpoint 结构版本与既有核心控制/调度语义。外部负责在 `load`/`from_checkpoint` 时重新绑定运行期对象并自行管理其资源关闭。
 
 依据：DESIGN §7、§9、§12.4，[专项维护需求](requirements/RUNTIME-BINDINGS.md)。
+
+## DEC-043 — User Event 逐事件持久化声明
+
+2026-12-30 · 已确认，待实施。仅扩展 DEC-037 的最终字段集合。
+
+流式增量需要实时消费，完整响应可单独保存。统一按事件名或阶段推断会要求 Host 理解业务，同时无法区分同类型事件的不同用途。因此 Mapper 在 UserEventSpec 上声明 persist，默认 True，Core 原样透传到 UserEvent。False 只禁止该条事件进入 Host 历史，保留交付与编号。存储实现仍归外部。
+
+详见 [专项需求](requirements/USER-EVENT-PERSISTENCE.md)。

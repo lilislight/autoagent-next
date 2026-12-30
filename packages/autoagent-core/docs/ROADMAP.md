@@ -235,3 +235,7 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 ### 重入控制与 SubWorkflow 端点作用域修复（定向维护）
 
 **状态：已验收（2026-12-27 负责人确认）。** 审查基线 `core-dev@c34ed09d833b644d787a3f78c965b806b7a9c869`，首轮修复 `f48bff8`，自挂载前缀碰撞补充修复及最终验收提交 `5fde2e5`（生产源码树 `7da7c6791630ba669b1fb46f5004f72a321143d1`）。修复三项正确性边界：① `_admit_segments()` 内外层循环复核 `running` 状态，收敛 `eager_task_factory` 下重入 `pause()`/`cancel()` 后的批次准入；② `OperatorCallStarted` 同步回调触发取消后在 `execute_segment()` 内立即短路跳过业务 Handler/Reducer 执行（`off`/`basic` 零闭包分配，保持 `pausing` 契约）；③ `expansion._endpoint()` 显式返回 `(resolved, valid)` 并配合 `_AuthoredEdge` 非法端点标志与可达裁剪，杜绝跨父/祖先/兄弟及自挂载前缀意外连接（正式收紧历史 `PHASE5-REVIEW.md` §4 R1 端点回退注记，统一报 `EDGE_ENDPOINT_UNKNOWN`）。仅改动 `runtime/runtime.py`、`executor/unit.py`、`compiler/expansion.py` 三文件，零新增依赖。实现方报告新增 25 项回归、Core/Workspace 各 924 passed、隔离无 Pydantic 919 passed/5 skipped、含 Pydantic 924 passed、lint/format/diff/build 通过；[三平台 CI #52070666572](https://github.com/lilislight/autoagent-next/actions/runs/52070666572)（Ubuntu/macOS Intel/Windows）各 924 passed，Windows 五轮计时回归各 25 passed。见 DESIGN §4.3、[实现报告](reports/REPORT-REENTRANT-CONTROL-AND-SUBWORKFLOW-ENDPOINTS.md)、[最终验收](reviews/REENTRANT-CONTROL-AND-SUBWORKFLOW-ENDPOINTS-ACCEPTANCE.md)。负责人授权合入 `main` 后单向同步 `agent-rebuild` 与 `host`。
+
+### User Event 逐事件持久化开关（定向维护）
+
+**2026-12-30 需求确认，待实施与验收。** DEC-043 在 UserEventSpec 和 UserEvent 上增加默认 True 的 persist 字段，保留实时交付与编号。Core 范围见[专项需求](requirements/USER-EVENT-PERSISTENCE.md)，历史写入过滤由 Host 后续接入。
