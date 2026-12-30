@@ -278,7 +278,7 @@
 
 **状态：已确认并验收（含 Phase 4.3.1）；公开配置及 Sink 接口由 DEC-025 更新。**
 
-决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，不设置 persist。
+决策：沿用 V2 Node UserEventMapper，按阶段分别绑定统一 Mapper 类型，增加 Call Output。Mapper 只获取当前结果与身份，不获取原始 Input 或完整 Invocation Context；不侵入 Operator/Reducer/其他 Hook，当时不设置 persist（此项由 DEC-043 更新）。
 
 原因：Operator 可被不同 Node 复用，业务表达应独立于计算；Map 单 Call 输出可即时映射，无关高频 Chunk 不需要调用 Mapper；不为观察延长业务数据生命周期。
 
@@ -513,7 +513,7 @@ R7 选择简单的现有同步即时事件交付：不为重入情况下 User Ev
 
 ## DEC-043 — User Event 逐事件持久化声明
 
-2026-12-30 · 已确认，待实施。仅扩展 DEC-037 的最终字段集合。
+2026-12-30 · 实现 `cf0d79b` 已验收。仅扩展 DEC-037 的最终字段集合。
 
 流式增量需要实时消费，完整响应可单独保存。统一按事件名或阶段推断会要求 Host 理解业务，同时无法区分同类型事件的不同用途。因此 Mapper 在 UserEventSpec 上声明 persist，默认 True，Core 原样透传到 UserEvent。False 只禁止该条事件进入 Host 历史，保留交付与编号。存储实现仍归外部。
 

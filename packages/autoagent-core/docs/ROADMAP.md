@@ -238,4 +238,4 @@ Phase 1–5 的计划内功能开发已结束，Core 进入稳定维护阶段。
 
 ### User Event 逐事件持久化开关（定向维护）
 
-**2026-12-30 需求确认，待实施与验收。** DEC-043 在 UserEventSpec 和 UserEvent 上增加默认 True 的 persist 字段，保留实时交付与编号。Core 范围见[专项需求](requirements/USER-EVENT-PERSISTENCE.md)，历史写入过滤由 Host 后续接入。
+**2026-12-30 已验收。** 实现 `cf0d79b`，见[验收记录](reviews/USER-EVENT-PERSISTENCE-ACCEPTANCE.md)。 DEC-043 在 UserEventSpec 和 UserEvent 上增加默认 True 的 persist 字段，保留实时交付与编号。Core 范围见[专项需求](requirements/USER-EVENT-PERSISTENCE.md)，历史写入过滤由 Host 后续接入。

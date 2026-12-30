@@ -1,6 +1,6 @@
 # User Event 逐事件持久化开关
 
-2026-12-30 · 需求已确认，待实施与验收。开发分支 `core-dev`，需求基线 `9eff46a`。见 [DESIGN §12.3](../DESIGN.md#123-user-event) 与 [DEC-043](../DECISIONS.md#dec-043--user-event-逐事件持久化声明)。
+2026-12-30 · [已验收](../reviews/USER-EVENT-PERSISTENCE-ACCEPTANCE.md)，实现 `cf0d79b`。开发分支 `core-dev`，需求基线 `9eff46a`。见 [DESIGN §12.3](../DESIGN.md#123-user-event) 与 [DEC-043](../DECISIONS.md#dec-043--user-event-逐事件持久化声明)。
 
 ## 目标与用法
 
