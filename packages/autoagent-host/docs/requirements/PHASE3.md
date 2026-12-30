@@ -1,6 +1,6 @@
 # Phase 3 — Record、Codec 与独立 Storage
 
-2026-12-30 · `host` · 设计已确认，二次审查待[专项修复与复验](../reviews/PHASE3-REVIEW-R2.md)。依据 [DESIGN §3](../DESIGN.md#3-storage-与-events) 和 [HD-014 / HD-015 / HD-016 / HD-017](../DECISIONS.md)。按 3.1、3.2、3.3 顺序交付，每步独立验证。
+2026-12-30 · `host` · [已正式验收](../reviews/PHASE3-ACCEPTANCE.md)。依据 [DESIGN §3](../DESIGN.md#3-storage-与-events) 和 [HD-014 / HD-015 / HD-016 / HD-017](../DECISIONS.md)。按 3.1、3.2、3.3 顺序交付，每步独立验证。
 
 本阶段交付可独立使用的数据层。调用方显式编码、构造记录、读写 Storage，需要时主动解码。保持 Phase 2 Host 的构造、执行、查询和关闭行为，禁止为了演示全流程提前接入自动持久化。无需改动 Core 或 Agent。
 
