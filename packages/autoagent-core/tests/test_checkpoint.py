@@ -212,6 +212,33 @@ def test_checkpoint_rejects_unknown_structure_version_without_loading(version) -
     assert inv.load(saved).result.state.status == "created"
 
 
+@pytest.mark.parametrize(
+    "bad_budget", [float("inf"), float("-inf"), float("nan"), -0.1]
+)
+async def test_checkpoint_rejects_non_finite_or_negative_timeout_budget(
+    bad_budget: float,
+) -> None:
+    wf = waiting_workflow(timeout=TimeoutPolicy(1.0))
+    inv = Invocation(wf, input=7)
+    [sid] = (await inv.run()).state.suspensions
+    saved = inv.checkpoint()
+    damaged_waiting = {
+        sid: {
+            **saved["waiting"][sid],
+            "unit": {**saved["waiting"][sid]["unit"], "budget": bad_budget},
+        }
+    }
+    damaged = {**saved, "waiting": damaged_waiting}
+    inv.unload()
+    with pytest.raises(CheckpointError, match="Timeout budget"):
+        Invocation.from_checkpoint(wf, damaged)
+    with pytest.raises(CheckpointError, match="Timeout budget"):
+        inv.load(damaged)
+    with pytest.raises(InvocationControlError):
+        _ = inv.result
+    assert inv.load(saved).result.state.status == "suspended"
+
+
 async def test_checkpoint_preserves_native_cyclic_and_shared_values() -> None:
     class Native:
         def __reduce__(self):
@@ -871,7 +898,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
 
     def message(ctx: UserEventContext) -> UserEventSpec:
         contexts.append(ctx)
-        return UserEventSpec("progress", ctx.value)
+        return UserEventSpec("progress", ctx.value, persist=ctx.phase == "call_output")
 
     workflow = Workflow(
         "event-progress",
@@ -900,6 +927,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
         (1, "progress"),
         (2, "progress"),
     ]
+    assert all(event.persist is False for event in first_sink.user)
     accepted = contexts[0]
     assert (accepted.phase, accepted.segment_index, accepted.handler_name) == (
         "responded",
@@ -927,6 +955,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
     assert final_sink.runtime[0].sequence == first_sink.runtime[-1].sequence + 1
     assert final_sink.user[0].sequence == first_sink.user[-1].sequence + 1
     [last_event] = final_sink.user
+    assert last_event.persist is True
     assert (last_event.invocation_id, last_event.type, last_event.data) == (
         inv.id,
         "progress",

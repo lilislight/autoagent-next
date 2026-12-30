@@ -39,10 +39,11 @@ class UserEventContext:
 
 @dataclass(frozen=True, slots=True)
 class UserEventSpec:
-    """A mapper's requested message. None is valid data."""
+    """A mapper's message. None is valid data. persist allows history storage."""
 
     type: str
     data: Any
+    persist: bool = True
 
 
 UserEventMapper = Callable[[UserEventContext], UserEventSpec | None]
@@ -62,13 +63,14 @@ class UserEvents:
 
 @dataclass(frozen=True, slots=True)
 class UserEvent:
-    """A business message. Timestamp is Unix epoch microseconds."""
+    """A business message delivered regardless of persist. Timestamp is Unix epoch microseconds."""
 
     invocation_id: str
     sequence: int
     timestamp: int
     type: str
     data: Any
+    persist: bool = True
 
 
 UserEventHandler = Callable[[UserEvent], None]

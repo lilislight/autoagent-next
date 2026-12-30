@@ -20,6 +20,7 @@ members = ["packages/*"]
 
 [tool.uv.sources]
 autoagent-core = { workspace = true }
+autoagent-agent = { workspace = true }
 autoagent-host = { workspace = true }
 
 [tool.pytest.ini_options]
@@ -30,6 +31,10 @@ addopts = ["--import-mode=importlib"]
 [tool.ruff]
 target-version = "py312"
 src = ["packages/*/src"]
+extend-exclude = ["*.md"]
+
+[tool.ruff.format]
+exclude = ["**/docs/**/*.md"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["autoagent"]

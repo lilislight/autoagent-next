@@ -4,7 +4,7 @@
 
 本文描述 Core 当前已确认的目标架构与功能语义，按模块组织，不按开发阶段堆叠。实现进度见 [ROADMAP.md](ROADMAP.md)，重要选择及演变见 [DECISIONS.md](DECISIONS.md)。开发规范见[根目录 AGENTS.md](../../../AGENTS.md)。
 
-Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context、Invocation Runtime Bindings 均已验收。当前正式 Core 源码验收提交为 `0cdc526`（2026-12-23 负责人确认；此前基线 `b53e5c02a8ba6aca75f42b067f427f4da1251a21`）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议；DEC-042 确立通用 Invocation 级 Runtime Bindings 与独立嵌套 Invocation 隔离边界（已验收），用于向 Operator 传递不自动进入 Result、Event 与 Checkpoint 的进程内运行期对象引用。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
+Phase 1–5 及后续 Core Correctness Fix、User Event Simplification、Core External Interface Simplification、Core Timing Correctness、SubWorkflow Group Metadata、Invocation Result Context、Invocation Runtime Bindings 及重入控制与 SubWorkflow 端点作用域修复均已验收。当前正式 Core 源码验收提交为 `5fde2e5`（2026-12-27 负责人确认，生产源码树 `7da7c6791630ba669b1fb46f5004f72a321143d1`；此前特性验收基线为 `0cdc526` Invocation Runtime Bindings）。DEC-038 确立原生 Checkpoint 与独立 Event Handler；DEC-039 统一实际计时与期限判断；DEC-040 补充静态 Group Metadata；DEC-041 将 Context 纳入默认 Result 产物与 Watch 观察，保留原有执行和恢复协议；DEC-042 确立通用 Invocation 级 Runtime Bindings 与独立嵌套 Invocation 隔离边界（已验收），用于向 Operator 传递不自动进入 Result、Event 与 Checkpoint 的进程内运行期对象引用。Core 在 core-dev 维护，负责人授权本次合入 main 后由 agent-rebuild 和 host 通过 main 同步。实施与验收进度见 ROADMAP。
 
 依据：
 - [Phase 2 需求](requirements/PHASE2.md)及[验收报告](reports/REPORT-INVOCATION-CONTROL.md)。
@@ -106,7 +106,7 @@ Compiler 负责定义合法性、标识和引用、Hook/Handler 调用协议、�
 
 沿用 [V2 expansion.py](https://github.com/lilislight/AutoAgent/blob/a3e776207c0e676488ca5a00feb29d950860b45e/autoagent/core/compiler/expansion.py) 的编译语义，适配当前声明式 Python 定义与 Native Data Model。SubWorkflow 引用 Workflow 对象，具有实例 ID 和可选的入口、出口选择器。它可与普通 Node 混合定义、嵌套、重复复用，不带独立执行 Hook、策略或 UserEvents。外层 Edge 正常连接占位符。
 
-- Compiler 在普通编译前递归展开，按嵌入实例路径使用 `/` 限定 Node/Edge ID，父边保留其定义层 ID/Condition 并重写真实端点。保留声明顺序，不修改源定义或复制 Operator。允许重复引用，拒绝真实递归、实际 ID 冲突与非法端点；不为命名便利限制原有合法普通图。
+- Compiler 在普通编译前递归展开，按嵌入实例路径使用 `/` 限定 Node/Edge ID，父边保留其定义层 ID/Condition 并重写真实端点。保留声明顺序，不修改源定义或复制 Operator。允许重复引用，拒绝真实递归、实际 ID 冲突与非法端点；边端点仅在当前定义层直接声明或合法向下展开的相对路径中解析，禁止跨外层/祖先/兄弟作用域或借自身挂载前缀意外连接（可达子图上的越界未知端点统一报 `EDGE_ENDPOINT_UNKNOWN`）；不为命名便利限制原有合法普通图。
 - 每个嵌入选一个结构性入口和一个可达结构性出口；单候选自动选择，多候选明确选择，无效选择报错。先按选定入口的结构可达性裁剪节点/边，再选择出口；可达非法引用仍验证。选择出口仅重写外部出边，不裁剪其他可达出口、不隐式 Join、不要求选定出口必然执行。嵌套边界使用定义层局部 ID 递归解析，最终完整图重新分析入口出口、Loop 与调度索引。
 - 保留 V2 的 Hook 局部身份原则：InputMapping.incoming 用真实来边的作者定义 Edge ID；Condition.source_node_id 用该边原定义的 source ID（从占位符出发仍为占位符 ID）。编译期生成必要的最小适配，不恢复 V2 全局 Output Lookup。按 Node 在编译期检查全部结构入边的作者局部 Edge ID；若存在重复，该 Node 的整个 incoming 固定使用全局展开 Edge ID，不随实际激活边切换，不增加别名或覆盖数据。普通未嵌入图行为不变；真实调度、错误、Event、Result、Checkpoint 均使用全局展开 ID。
 - 不建立子 Invocation、Context、Scope、FailurePolicy、独立状态或虚拟入口出口；所有内部 Node 共用原 Invocation 的 Live Context，正常 Hook、数据所有权、失败策略、Map/Stream、Retry/Timeout、Suspension/Continuation 按现有契约。嵌入入口消费实际父边数据，只有真正 Invocation entry 使用 invocation_input，不自动虚构子输入映射。
@@ -396,9 +396,11 @@ Runtime Event 是可选执行日志，依附真实执行事实而非驱动执行
 
 ### 12.3 User Event
 
-User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 User Event Handler 或对应 Mapper 跳过。Spec 不包含 persist 或存储策略。同步重入 respond 时 User Event 可能先生成 responded 后生成 suspended；保留实际生成及即时交付，不承诺同一 Suspension 的额外因果排序，不增设通知队列。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。UserEvents 类型化配置继续有效；独立 user_event_handler 接收原生 UserEvent，两类 Recorder 和序号仍独立。
+User Event 独立于 Runtime Event、Watch、Recovery。Node 通过不可变 UserEvents 配置对象按六个具名字段绑定统一类型的 UserEventMapper，不在 Operator、StreamReducer 或其他 Hook 中主动 emit。在 V2 的映射基础上支持每个成功 Call 的输出。Mapper 仅获得当前输出/结果及实际执行身份，不获得原始 Input 或完整 Invocation Context，不保留历史业务数据。无 User Event Handler 或对应 Mapper 跳过。Spec 的 persist 仅声明是否允许保存该事件，存储策略由外部决定。同步重入 respond 时 User Event 可能先生成 responded 后生成 suspended；保留实际生成及即时交付，不承诺同一 Suspension 的额外因果排序，不增设通知队列。同步映射与交付、触发边界及异常隔离见 [Phase 4.3](requirements/PHASE4.3.md)。UserEvents 类型化配置继续有效；独立 user_event_handler 接收原生 UserEvent，两类 Recorder 和序号仍独立。
 
-**维护调整（DEC-037）**：最终 UserEvent 只包含 invocation_id、sequence、timestamp（Unix epoch 微秒）、type、data；UserEventSpec 仅 type、data，替代 kind/payload。Core 自动提供前三项，业务类型和数据完全由 Mapper 决定，不附加 phase、node_id、scope、Unit/Attempt/Segment、Handler 或 Suspension 等来源字段，也不增设来源容器。UserEventContext 保留现有完整能力，开发者按需将来源信息写入 data。保留六种触发位置、同步交付、独立序号、原生对象语义、异常隔离及恢复行为。不提供 Core 编解码或 Record 转换方法，外部按需消费原生 Event。详见 [User Event Simplification](requirements/USER-EVENT-SIMPLIFICATION.md)。历史 Phase 4.3/4.3.1 与本调整冲突的最终事件字段以本需求为准。
+**User Event 契约（DEC-037、DEC-043）**：UserEvent 包含 invocation_id、sequence、timestamp（Unix epoch 微秒）、type、data、persist。UserEventSpec 包含 type、data、persist。Core 自动提供前三项，业务类型和数据完全由 Mapper 决定，不附加 phase、node_id、scope、Unit/Attempt/Segment、Handler 或 Suspension 等来源字段，也不增设来源容器。UserEventContext 保留现有完整能力，开发者按需将来源信息写入 data。保留六种触发位置、同步交付、独立序号、原生对象语义、异常隔离及恢复行为。不提供 Core 编解码或 Record 转换方法，外部按需消费原生 Event。详见 [User Event Simplification](requirements/USER-EVENT-SIMPLIFICATION.md)。字段扩展以 [逐事件持久化开关](requirements/USER-EVENT-PERSISTENCE.md) 为准（DEC-043，已验收）。
+
+Mapper 可逐条声明 `persist: bool = True`。False 仍正常编号并实时交付，Host 跳过该条 UserEvent 的历史保存。True 允许消费方按配置保存。Core 不执行持久化。Mapper 返回 None 仍表示不产生事件。
 
 ### 12.4 Checkpoint 与 Load/Unload（DEC-031、DEC-038）
 

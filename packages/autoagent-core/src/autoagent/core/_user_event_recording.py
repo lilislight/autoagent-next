@@ -81,13 +81,15 @@ class UserEventRecorder:
                 raise ContractError(
                     "A UserEventMapper must return UserEventSpec or None."
                 )
-            event_type, data = spec.type, spec.data
+            event_type, data, persist = spec.type, spec.data, spec.persist
         except Exception as exc:  # noqa: BLE001 - A spec may have user-defined accessors.
             self._report(context, "spec", exc)
             return
         try:
             if not issubclass(type(event_type), str) or not str.strip(event_type):
                 raise ContractError("A User Event type must be a non-empty string.")
+            if type(persist) is not bool:
+                raise ContractError("UserEventSpec.persist must be a bool.")
             event_type = str.__str__(event_type)
         except ContractError as exc:
             self._report(context, "spec", exc)
@@ -100,6 +102,7 @@ class UserEventRecorder:
             time_ns() // 1_000,
             event_type,
             data,
+            persist,
         )
         try:
             call_hook(self.handler, event)
