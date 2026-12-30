@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from pydantic import BaseModel
@@ -49,6 +49,20 @@ class _NoteModel(BaseModel):
 class _CounterDC:
     step: int
     log: list[str]
+
+
+class _CheckpointHistoryModel(BaseModel):
+    post_init_calls: ClassVar[int] = 0
+    items: list[str]
+
+    def model_post_init(self, context: Any) -> None:
+        _CheckpointHistoryModel.post_init_calls += 1
+        self.items.append("created")
+
+
+@dataclass
+class _CheckpointFloatData:
+    count: float
 
 
 class _RuntimeDep:
@@ -576,3 +590,185 @@ async def test_p1_01_core_checkpoint_shared_refs_survive_sorted_json_keys() -> N
         == r_final.context["a"]
         == ["seed", "from-resume"]
     )
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 3 R2 Regressions on Real Core Checkpoints (R2-01 & R2-03)
+# ---------------------------------------------------------------------------
+
+
+async def test_r2_01_core_checkpoint_model_post_init_not_rerun_across_two_rounds() -> (
+    None
+):
+    wf = Workflow(
+        id="cp-r2-01-history",
+        version="1.0",
+        nodes=(Node("exit", Operator("echo", lambda h: h)),),
+        edges=(),
+    )
+    ir = WorkflowCompiler().compile(wf)
+    storage = MemoryStorage()
+    codec = DefaultCodec(trusted_modules=(__name__,))
+
+    # 1. Resident baseline: History constructed once, post-construction items placed in Context.
+    _CheckpointHistoryModel.post_init_calls = 0
+    res_history = _CheckpointHistoryModel(items=[])
+    assert res_history.items == ["created"]
+    assert _CheckpointHistoryModel.post_init_calls == 1
+
+    inv_res = Invocation(ir, input=res_history, context={"items": res_history.items})
+    res_out = await inv_res.run()
+    assert res_out.state.status == "completed"
+    assert res_out.outputs["exit"].items == ["created"]
+    assert res_out.context["items"] == ["created"]
+    assert res_out.outputs["exit"].items is res_out.context["items"]
+
+    # 2. Single-round Core checkpoint recovery through sorted JSON & MemoryStorage.
+    _CheckpointHistoryModel.post_init_calls = 0
+    cp1_history = _CheckpointHistoryModel(items=[])
+    assert _CheckpointHistoryModel.post_init_calls == 1
+    inv_1 = Invocation(ir, input=cp1_history, context={"items": cp1_history.items})
+    wire_1 = json.loads(
+        json.dumps(
+            codec.encode(inv_1.checkpoint(), strict=True),
+            sort_keys=True,
+            allow_nan=False,
+        )
+    )
+    await storage.save_checkpoint(
+        CheckpointRecord(
+            checkpoint_id="cp-r2-01-round1",
+            invocation_id=inv_1.id,
+            workflow_id="cp-r2-01-history",
+            workflow_version="1.0",
+            status="created",
+            checkpoint=wire_1,
+            created_at=3000,
+        )
+    )
+    loaded_1 = await storage.get_checkpoint("cp-r2-01-round1")
+    assert loaded_1 is not None
+    restored_1 = Invocation.from_checkpoint(ir, codec.decode(loaded_1.checkpoint))
+    assert _CheckpointHistoryModel.post_init_calls == 1
+
+    out_1 = await restored_1.run()
+    assert out_1.state.status == "completed"
+    assert out_1.outputs["exit"].items == res_out.outputs["exit"].items == ["created"]
+    assert out_1.context["items"] == res_out.context["items"] == ["created"]
+    assert out_1.outputs["exit"].items is out_1.context["items"]
+
+    # 3. Two consecutive Core checkpoint recoveries before execution.
+    _CheckpointHistoryModel.post_init_calls = 0
+    cp2_history = _CheckpointHistoryModel(items=[])
+    assert _CheckpointHistoryModel.post_init_calls == 1
+    inv_2a = Invocation(ir, input=cp2_history, context={"items": cp2_history.items})
+    wire_2a = json.loads(
+        json.dumps(
+            codec.encode(inv_2a.checkpoint(), strict=True),
+            sort_keys=True,
+            allow_nan=False,
+        )
+    )
+    await storage.save_checkpoint(
+        CheckpointRecord(
+            checkpoint_id="cp-r2-01-round2a",
+            invocation_id=inv_2a.id,
+            workflow_id="cp-r2-01-history",
+            workflow_version="1.0",
+            status="created",
+            checkpoint=wire_2a,
+            created_at=3001,
+        )
+    )
+    loaded_2a = await storage.get_checkpoint("cp-r2-01-round2a")
+    assert loaded_2a is not None
+    inv_2b = Invocation.from_checkpoint(ir, codec.decode(loaded_2a.checkpoint))
+
+    wire_2b = json.loads(
+        json.dumps(
+            codec.encode(inv_2b.checkpoint(), strict=True),
+            sort_keys=True,
+            allow_nan=False,
+        )
+    )
+    await storage.save_checkpoint(
+        CheckpointRecord(
+            checkpoint_id="cp-r2-01-round2b",
+            invocation_id=inv_2a.id,
+            workflow_id="cp-r2-01-history",
+            workflow_version="1.0",
+            status="created",
+            checkpoint=wire_2b,
+            created_at=3002,
+        )
+    )
+    loaded_2b = await storage.get_checkpoint("cp-r2-01-round2b")
+    assert loaded_2b is not None
+    restored_2 = Invocation.from_checkpoint(ir, codec.decode(loaded_2b.checkpoint))
+    assert _CheckpointHistoryModel.post_init_calls == 1
+
+    out_2 = await restored_2.run()
+    assert out_2.state.status == "completed"
+    assert out_2.outputs["exit"].items == res_out.outputs["exit"].items == ["created"]
+    assert out_2.context["items"] == res_out.context["items"] == ["created"]
+    assert out_2.outputs["exit"].items is out_2.context["items"]
+
+
+async def test_r2_03_core_checkpoint_context_preserves_int_type_and_precision() -> None:
+    wf = Workflow(
+        id="cp-r2-03-precision",
+        version="1.0",
+        nodes=(Node("exit", Operator("ok", lambda x: x)),),
+        edges=(),
+    )
+    ir = WorkflowCompiler().compile(wf)
+    storage = MemoryStorage()
+    codec = DefaultCodec(trusted_modules=(__name__,))
+    large = 2**53 + 1
+
+    # Verify both without shared references and with shared references in Checkpoint Context.
+    for idx, extra_ctx in enumerate(
+        (
+            {},
+            {"s1": (shared := ["ref"]), "s2": shared},
+        )
+    ):
+        inv = Invocation(
+            ir,
+            input=idx,
+            context={
+                "large": _CheckpointFloatData(large),
+                "small": _CheckpointFloatData(1),
+                **extra_ctx,
+            },
+        )
+        wire = json.loads(
+            json.dumps(
+                codec.encode(inv.checkpoint(), strict=True),
+                sort_keys=True,
+                allow_nan=False,
+            )
+        )
+        cp_id = f"cp-r2-03-{idx}"
+        await storage.save_checkpoint(
+            CheckpointRecord(
+                checkpoint_id=cp_id,
+                invocation_id=inv.id,
+                workflow_id="cp-r2-03-precision",
+                workflow_version="1.0",
+                status="created",
+                checkpoint=wire,
+                created_at=4000 + idx,
+            )
+        )
+        loaded = await storage.get_checkpoint(cp_id)
+        assert loaded is not None
+        restored = Invocation.from_checkpoint(ir, codec.decode(loaded.checkpoint))
+        result = await restored.run()
+        assert result.state.status == "completed"
+        assert type(result.context["large"].count) is int
+        assert result.context["large"].count == 9007199254740993
+        assert type(result.context["small"].count) is int
+        assert result.context["small"].count == 1
+        if "s1" in extra_ctx:
+            assert result.context["s1"] is result.context["s2"]

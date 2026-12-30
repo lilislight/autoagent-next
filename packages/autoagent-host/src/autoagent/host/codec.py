@@ -7,28 +7,39 @@ import dataclasses
 import importlib
 import inspect
 import math
+import operator
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableSet
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from functools import cached_property, reduce
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
     Any,
+    Final,
+    Literal,
     Protocol,
+    TypeAliasType,
     Union,
     get_args,
     get_origin,
     get_type_hints,
-    is_typeddict,
     overload,
 )
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    GetCoreSchemaHandler,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic.fields import FieldInfo
 from pydantic.functional_validators import (
     AfterValidator,
@@ -36,7 +47,7 @@ from pydantic.functional_validators import (
     PlainValidator,
     WrapValidator,
 )
-from pydantic_core import PydanticUndefined
+from pydantic_core import PydanticUndefined, core_schema
 
 from autoagent.core import (
     ErrorInfo,
@@ -60,6 +71,7 @@ _FUNCTIONAL_VALIDATORS = (
     PlainValidator,
     WrapValidator,
 )
+_SNAPSHOT_CHECK_CONFIG = ConfigDict(strict=True, arbitrary_types_allowed=True)
 
 _BUILTIN_CORE_TYPES: dict[str, type[Any]] = {
     f"{cls.__module__}:{cls.__qualname__}": cls
@@ -136,7 +148,7 @@ class _DecodeState:
     defs: dict[int, tuple[Mapping[str, Any], str]]
     resolved: dict[int, Any] = field(default_factory=dict)
     resolving: set[int] = field(default_factory=set)
-    shared_ids: set[int] = field(default_factory=set)
+    tagged_count: int = 0
 
 
 @dataclass(slots=True)
@@ -267,18 +279,54 @@ def _index_defs(
     return defs
 
 
-def _is_model_dc_or_typeddict(tp: Any) -> bool:
-    return isinstance(tp, type) and (
-        issubclass(tp, BaseModel) or dataclasses.is_dataclass(tp) or is_typeddict(tp)
-    )
+class _InstanceCheck:
+    """Core-schema marker verifying isinstance() without re-running model validators."""
+
+    __slots__ = ("_cls",)
+
+    def __init__(self, cls: type[Any]) -> None:
+        self._cls = cls
+
+    def __get_pydantic_core_schema__(
+        self, _source: Any, _handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        return core_schema.is_instance_schema(self._cls)
+
+
+class _EnumOrValueCheck:
+    """Core-schema marker accepting an Enum member or its raw value (use_enum_values=True)."""
+
+    __slots__ = ("_cls", "_values")
+
+    def __init__(self, enum_cls: type[Enum]) -> None:
+        self._cls = enum_cls
+        self._values = tuple(member.value for member in enum_cls)
+
+    def __get_pydantic_core_schema__(
+        self, _source: Any, _handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        def _validate(val: Any) -> Any:
+            if isinstance(val, self._cls):
+                return val
+            if any(type(val) is type(ev) and val == ev for ev in self._values):
+                return val
+            raise ValueError(f"Expected {self._cls.__name__} or its enum value")
+
+        return core_schema.no_info_plain_validator_function(_validate)
 
 
 def _unwrap_annotated(ann: Any, metadata: Iterable[Any]) -> tuple[Any, list[Any]]:
     meta = list(metadata)
-    while get_origin(ann) is Annotated:
-        args = get_args(ann)
-        ann = args[0]
-        meta.extend(args[1:])
+    while True:
+        if isinstance(ann, TypeAliasType) and not ann.__type_params__:
+            ann = ann.__value__
+            continue
+        if get_origin(ann) is Annotated:
+            args = get_args(ann)
+            ann = args[0]
+            meta.extend(args[1:])
+            continue
+        break
     filtered: list[Any] = []
     for item in meta:
         if isinstance(item, _FUNCTIONAL_VALIDATORS):
@@ -297,182 +345,93 @@ def _unwrap_annotated(ann: Any, metadata: Iterable[Any]) -> tuple[Any, list[Any]
     return ann, filtered
 
 
-def _validate_outer_container(
-    container_type: Any, metadata: list[Any], value: Any, strict_mode: bool
-) -> None:
-    TypeAdapter(
-        Annotated[(container_type, *metadata)],
-        config=ConfigDict(arbitrary_types_allowed=True, strict=strict_mode),
-    ).validate_python(value)
-
-
-def _validate_elements(
-    elem_types: Iterable[Any],
-    value: Any,
-    *,
-    container_type: Any,
-    meta: list[Any],
-    strict_mode: bool,
-    rebuild: Any,
+def _prepare_snapshot_type(
+    ann: Any, metadata: Iterable[Any], *, use_enum_values: bool = False
 ) -> Any:
-    if meta:
-        _validate_outer_container(container_type, meta, value, strict_mode)
-    validated = [
-        _validate_field_value(tp, (), item, strict_mode=strict_mode)
-        for tp, item in zip(elem_types, value, strict=True)
-    ]
-    if all(new is old for new, old in zip(validated, value, strict=True)):
-        return value
-    return rebuild(validated)
-
-
-def _validate_field_value(
-    ann: Any, metadata: Iterable[Any], value: Any, *, strict_mode: bool = False
-) -> Any:
-    """Validate a snapshot field value against its declared type and constraints
-    without re-running Pydantic model/field validators or dataclass __post_init__."""
+    """Prepare a field annotation for non-mutating snapshot constraint checking."""
     base, meta = _unwrap_annotated(ann, metadata)
-    if base is Any and not meta:
-        return value
-    if (
-        not meta
-        and isinstance(base, type)
+    if base is None:
+        base = type(None)
+    elif (
+        isinstance(base, type)
         and getattr(base, "_is_protocol", False)
         and not getattr(base, "_is_runtime_protocol", False)
     ):
-        return value
-
-    if (
-        not meta
-        and isinstance(base, type)
-        and (issubclass(base, BaseModel) or dataclasses.is_dataclass(base))
-        and isinstance(value, base)
+        base = Any
+    elif isinstance(base, type) and (
+        issubclass(base, BaseModel) or dataclasses.is_dataclass(base)
     ):
-        return value
-
-    origin = get_origin(base)
-    if origin in (Union, UnionType) and not meta:
-        members = get_args(base)
-        for member in members:
-            m_base, m_meta = _unwrap_annotated(member, ())
-            if m_base is type(None) and value is None:
-                return None
-            if (
-                not m_meta
-                and isinstance(m_base, type)
-                and (issubclass(m_base, BaseModel) or dataclasses.is_dataclass(m_base))
-                and isinstance(value, m_base)
-            ):
-                return value
-        if isinstance(value, (list, tuple, dict, set, frozenset)):
-            coerced_candidate: Any = _MISSING
-            for member in members:
-                m_base, _ = _unwrap_annotated(member, ())
-                if m_base is type(None):
-                    continue
-                try:
-                    candidate = _validate_field_value(
-                        member, (), value, strict_mode=strict_mode
-                    )
-                except ValidationError:
-                    continue
-                if _same_value_without_coercion(value, candidate):
-                    return candidate
-                if coerced_candidate is _MISSING:
-                    coerced_candidate = candidate
-            if coerced_candidate is not _MISSING:
-                return coerced_candidate
-
-    if (origin is list and isinstance(value, list)) or (
-        origin is Sequence and isinstance(value, (list, tuple))
-    ):
-        args = get_args(base)
-        if len(args) == 1:
-            return _validate_elements(
-                [args[0]] * len(value),
-                value,
-                container_type=list[Any] if origin is list else Sequence[Any],
-                meta=meta,
-                strict_mode=strict_mode,
-                rebuild=list if isinstance(value, list) else tuple,
+        base = Annotated[Any, _InstanceCheck(base)]
+    elif use_enum_values and isinstance(base, type) and issubclass(base, Enum):
+        base = Annotated[Any, _EnumOrValueCheck(base)]
+    else:
+        origin = get_origin(base)
+        if origin is Final:
+            args = get_args(base)
+            base = (
+                _prepare_snapshot_type(args[0], (), use_enum_values=use_enum_values)
+                if args
+                else Any
             )
-
-    if origin in (dict, Mapping) and isinstance(value, Mapping):
-        args = get_args(base)
-        if len(args) == 2:
-            if meta:
-                container_tp = dict[Any, Any] if origin is dict else Mapping[Any, Any]
-                _validate_outer_container(container_tp, meta, value, strict_mode)
-            changed = False
-            out_dict: dict[Any, Any] = {}
-            for k, v in value.items():
-                vk = _validate_field_value(args[0], (), k, strict_mode=strict_mode)
-                vv = _validate_field_value(args[1], (), v, strict_mode=strict_mode)
-                if vk is not k or vv is not v:
-                    changed = True
-                out_dict[vk] = vv
-            return out_dict if changed else value
-
-    if origin is tuple and isinstance(value, tuple):
-        args = get_args(base)
-        if len(args) == 2 and args[1] is Ellipsis:
-            return _validate_elements(
-                [args[0]] * len(value),
-                value,
-                container_type=tuple[Any, ...],
-                meta=meta,
-                strict_mode=strict_mode,
-                rebuild=tuple,
+        elif origin is AbstractSet:
+            args = get_args(base)
+            elem = (
+                _prepare_snapshot_type(args[0], (), use_enum_values=use_enum_values)
+                if args
+                else Any
             )
-        if args and len(args) == len(value):
-            return _validate_elements(
-                args,
-                value,
-                container_type=tuple[Any, ...],
-                meta=meta,
-                strict_mode=strict_mode,
-                rebuild=tuple,
+            base = set[elem] | frozenset[elem]
+        elif origin is MutableSet:
+            args = get_args(base)
+            elem = (
+                _prepare_snapshot_type(args[0], (), use_enum_values=use_enum_values)
+                if args
+                else Any
             )
+            base = set[elem]
+        elif origin is not None and origin not in (Literal, Callable, type):
+            args = get_args(base)
+            if args:
+                new_args = tuple(
+                    a
+                    if a is Ellipsis or a == ()
+                    else _prepare_snapshot_type(a, (), use_enum_values=use_enum_values)
+                    for a in args
+                )
+                if new_args != args:
+                    if origin in (Union, UnionType):
+                        base = reduce(operator.or_, new_args)
+                    elif len(new_args) == 1:
+                        base = origin[new_args[0]]
+                    else:
+                        base = origin[new_args]
 
-    if origin in (set, frozenset) and isinstance(value, origin):
-        args = get_args(base)
-        if len(args) == 1:
-            return _validate_elements(
-                [args[0]] * len(value),
-                value,
-                container_type=set[Any] if origin is set else frozenset[Any],
-                meta=meta,
-                strict_mode=strict_mode,
-                rebuild=origin,
-            )
-
-    full: Any = Annotated[(base, *meta)] if meta else base
-    if _is_model_dc_or_typeddict(full):
-        return TypeAdapter(full).validate_python(value)
-    return TypeAdapter(
-        full, config=ConfigDict(arbitrary_types_allowed=True, strict=strict_mode)
-    ).validate_python(value)
+    return Annotated[(base, *meta)] if meta else base
 
 
-def _validate_and_reconcile_field(
+def _check_snapshot_value(
     ann: Any,
     metadata: Iterable[Any],
-    expected_val: Any,
+    value: Any,
     *,
-    shared_ids: set[int],
     path: str,
     label: str,
-    strict_mode: bool = False,
-) -> Any:
+    use_enum_values: bool = False,
+) -> None:
+    """Accept or reject a decoded snapshot field value without writing conversions back."""
+    prepared = _prepare_snapshot_type(ann, metadata, use_enum_values=use_enum_values)
+    if prepared is Any:
+        return
     try:
-        validated_val = _validate_field_value(
-            ann, metadata, expected_val, strict_mode=strict_mode
+        TypeAdapter(tuple[prepared], config=_SNAPSHOT_CHECK_CONFIG).validate_python(
+            (value,)
         )
     except ValidationError as exc:
         raise CodecError(f"{label} at {path}: {exc}") from exc
-    if shared_ids:
-        return _reconcile_shared(expected_val, validated_val, shared_ids, path)
-    return validated_val
+
+
+def _is_cached_property(cls: type[Any], attr_name: str) -> bool:
+    return isinstance(inspect.getattr_static(cls, attr_name, None), cached_property)
 
 
 def _check_strict_pydantic(
@@ -483,7 +442,11 @@ def _check_strict_pydantic(
             f"Pydantic model {type_str} at {path} defines custom __new__ "
             "and cannot be faithfully restored in strict encoding."
         )
-    extra_attrs = set(value.__dict__) - set(cls.model_fields)
+    extra_attrs = {
+        attr
+        for attr in set(value.__dict__) - set(cls.model_fields)
+        if not _is_cached_property(cls, attr)
+    }
     if extra_attrs:
         raise CodecError(
             f"Pydantic model {type_str} at {path} has undeclared instance "
@@ -505,20 +468,23 @@ def _check_strict_pydantic(
                     f"Pydantic model {type_str} at {path} has undeclared private "
                     f"attribute {priv_name!r} that cannot be preserved in strict encoding."
                 )
-            expected_default: Any = _MISSING
-            if priv_info.default is not PydanticUndefined:
-                expected_default = priv_info.default
-            elif priv_info.default_factory is not None:
-                try:
-                    expected_default = priv_info.default_factory()
-                except Exception as exc:
-                    raise CodecError(
-                        f"Pydantic model {type_str} at {path} has private attribute "
-                        f"{priv_name!r} whose default_factory cannot be verified "
-                        "in strict encoding."
-                    ) from exc
+            try:
+                expected_default = (
+                    priv_info.get_default(
+                        call_default_factory=True,
+                        validated_data={**value.__dict__, **priv_actual},
+                    )
+                    if priv_info.default_factory_takes_validated_data
+                    else priv_info.get_default(call_default_factory=True)
+                )
+            except Exception as exc:
+                raise CodecError(
+                    f"Pydantic model {type_str} at {path} has private attribute "
+                    f"{priv_name!r} whose default_factory cannot be verified "
+                    "in strict encoding."
+                ) from exc
             if (
-                expected_default is _MISSING
+                expected_default is PydanticUndefined
                 or type(priv_val) is not type(expected_default)
                 or priv_val != expected_default
             ):
@@ -548,7 +514,11 @@ def _check_strict_dataclass(
     declared = {f.name for f in dataclasses.fields(cls)}
     undeclared: set[str] = set()
     if hasattr(value, "__dict__"):
-        undeclared.update(set(value.__dict__) - declared)
+        undeclared.update(
+            attr
+            for attr in set(value.__dict__) - declared
+            if not _is_cached_property(cls, attr)
+        )
     for base in cls.__mro__:
         slots = getattr(base, "__slots__", ())
         if isinstance(slots, str):
@@ -671,151 +641,6 @@ def _is_trackable_ref(obj: Any) -> bool:
             SuspensionInfo,
         )
     return _has_instance_to_dict(obj)
-
-
-def _same_value_without_coercion(expected: Any, actual: Any) -> bool:
-    """Verify Pydantic/dataclass validation did not coerce or alter a shared value."""
-    if expected is actual:
-        return True
-    if type(expected) is not type(actual):
-        return False
-    if isinstance(expected, (list, tuple)):
-        return len(expected) == len(actual) and all(
-            _same_value_without_coercion(e, a)
-            for e, a in zip(expected, actual, strict=True)
-        )
-    if isinstance(expected, dict):
-        return expected.keys() == actual.keys() and all(
-            _same_value_without_coercion(expected[k], actual[k]) for k in expected
-        )
-    if isinstance(expected, (set, frozenset)):
-        return expected == actual
-    if isinstance(expected, BaseModel):
-        return all(
-            _same_value_without_coercion(getattr(expected, name), getattr(actual, name))
-            for name in type(expected).model_fields
-        ) and _same_value_without_coercion(
-            expected.model_extra or {}, actual.model_extra or {}
-        )
-    if dataclasses.is_dataclass(expected) and not isinstance(expected, type):
-        return all(
-            _same_value_without_coercion(
-                getattr(expected, f.name), getattr(actual, f.name)
-            )
-            for f in dataclasses.fields(expected)
-        )
-    if isinstance(expected, float) and math.isnan(expected):
-        return isinstance(actual, float) and math.isnan(actual)
-    return bool(expected == actual)
-
-
-def _contains_shared_id(value: Any, shared_ids: set[int], seen: set[int]) -> bool:
-    obj_id = id(value)
-    if obj_id in shared_ids:
-        return True
-    if obj_id in seen:
-        return False
-    if isinstance(value, (list, tuple, set, frozenset)):
-        seen.add(obj_id)
-        return any(_contains_shared_id(item, shared_ids, seen) for item in value)
-    if isinstance(value, dict):
-        seen.add(obj_id)
-        return any(
-            _contains_shared_id(k, shared_ids, seen)
-            or _contains_shared_id(v, shared_ids, seen)
-            for k, v in value.items()
-        )
-    if isinstance(value, BaseModel):
-        seen.add(obj_id)
-        return any(
-            _contains_shared_id(getattr(value, name), shared_ids, seen)
-            for name in type(value).model_fields
-        )
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        seen.add(obj_id)
-        return any(
-            _contains_shared_id(getattr(value, f.name), shared_ids, seen)
-            for f in dataclasses.fields(value)
-            if hasattr(value, f.name)
-        )
-    return False
-
-
-def _reconcile_shared(
-    expected: Any, actual: Any, shared_ids: set[int], path: str
-) -> Any:
-    """Restore shared container identities after validation, rejecting coerced ones."""
-    if id(expected) in shared_ids:
-        if expected is actual:
-            return actual
-        if not _same_value_without_coercion(expected, actual):
-            raise CodecError(
-                f"Validation transformed shared object at {path}; "
-                "cannot preserve shared reference reliably."
-            )
-        return expected
-    if expected is actual or not _contains_shared_id(expected, shared_ids, set()):
-        return actual
-    if type(expected) is not type(actual):
-        raise CodecError(
-            f"Validation changed container type from {type(expected).__name__} to "
-            f"{type(actual).__name__} at {path}; cannot preserve nested shared reference."
-        )
-    if type(expected) is list:
-        if len(expected) != len(actual):
-            raise CodecError(
-                f"Validation changed list length at {path}; cannot preserve shared reference."
-            )
-        for idx, (exp_item, act_item) in enumerate(zip(expected, actual, strict=True)):
-            actual[idx] = _reconcile_shared(
-                exp_item, act_item, shared_ids, f"{path}[{idx}]"
-            )
-        return actual
-    if type(expected) is tuple:
-        if len(expected) != len(actual):
-            raise CodecError(
-                f"Validation changed tuple length at {path}; cannot preserve shared reference."
-            )
-        return tuple(
-            _reconcile_shared(exp_item, act_item, shared_ids, f"{path}[{idx}]")
-            for idx, (exp_item, act_item) in enumerate(
-                zip(expected, actual, strict=True)
-            )
-        )
-    if type(expected) is dict:
-        if expected.keys() != actual.keys():
-            raise CodecError(
-                f"Validation changed dict keys at {path}; cannot preserve shared reference."
-            )
-        for idx, k in enumerate(expected):
-            actual[k] = _reconcile_shared(
-                expected[k], actual[k], shared_ids, _dict_value_path(path, k, idx)
-            )
-        return actual
-    if isinstance(expected, BaseModel):
-        for name in type(expected).model_fields:
-            reconciled = _reconcile_shared(
-                getattr(expected, name),
-                getattr(actual, name),
-                shared_ids,
-                f"{path}.{name}",
-            )
-            if reconciled is not getattr(actual, name):
-                object.__setattr__(actual, name, reconciled)
-        return actual
-    if dataclasses.is_dataclass(expected) and not isinstance(expected, type):
-        for f in dataclasses.fields(expected):
-            if hasattr(expected, f.name) and hasattr(actual, f.name):
-                reconciled = _reconcile_shared(
-                    getattr(expected, f.name),
-                    getattr(actual, f.name),
-                    shared_ids,
-                    f"{path}.{f.name}",
-                )
-                if reconciled is not getattr(actual, f.name):
-                    object.__setattr__(actual, f.name, reconciled)
-        return actual
-    return actual
 
 
 class DefaultCodec:
@@ -1364,6 +1189,7 @@ class DefaultCodec:
     def _decode_tagged(
         self, node: Mapping[str, Any], as_type: Any, path: str, state: _DecodeState
     ) -> Any:
+        state.tagged_count += 1
         tag = node[_MARKER]
 
         if tag == "ref":
@@ -1409,7 +1235,6 @@ class DefaultCodec:
 
         if own_ref_id is not None:
             state.resolved[own_ref_id] = decoded
-            state.shared_ids.add(id(decoded))
         return decoded
 
     def _decode_tagged_body(
@@ -1449,9 +1274,9 @@ class DefaultCodec:
                         f"at {path}: {exc}"
                     ) from exc
             if tag == "pydantic":
-                return self._decode_pydantic(cls, node, path, state)
+                return self._restore_pydantic(cls, node, path, state)
             if tag == "dataclass":
-                return self._decode_dataclass(cls, node, path, state)
+                return self._restore_dataclass(cls, node, path, state)
 
             raw_data = self._decode_node(node.get("data"), None, f"{path}.data", state)
             if not isinstance(raw_data, Mapping):
@@ -1580,18 +1405,20 @@ class DefaultCodec:
             self._check_decoded_against_as_type(decoded, as_type, path)
         return decoded
 
-    def _decode_pydantic(
+    def _restore_pydantic(
         self,
         cls: type[BaseModel],
         node: Mapping[str, Any],
         path: str,
         state: _DecodeState,
     ) -> BaseModel:
+        """Restore a completed Pydantic BaseModel snapshot without re-running input aliases
+        or model_post_init, and without writing coerced validation outputs back."""
         raw_fields = node.get("fields")
         if not isinstance(raw_fields, Mapping):
             raise CodecError(f"Invalid Pydantic fields payload at {path}.")
         extra_policy = cls.model_config.get("extra", "ignore")
-        strict_mode = bool(cls.model_config.get("strict", False))
+        use_enum_values = bool(cls.model_config.get("use_enum_values", False))
 
         decoded_fields: dict[str, Any] = {}
         decoded_extra: dict[str, Any] = {}
@@ -1629,23 +1456,27 @@ class DefaultCodec:
                     decoded_extra[name] = decoded_val
 
         final_fields: dict[str, Any] = {}
+        label = f"Pydantic validation failed for {_type_path(cls)}"
         for name, field_info in cls.model_fields.items():
             if name in decoded_fields:
-                final_fields[name] = _validate_and_reconcile_field(
+                saved_val = decoded_fields[name]
+                _check_snapshot_value(
                     field_info.annotation,
                     field_info.metadata,
-                    decoded_fields[name],
-                    shared_ids=state.shared_ids,
+                    saved_val,
                     path=f"{path}.{name}",
-                    label=f"Pydantic validation failed for {_type_path(cls)}",
-                    strict_mode=strict_mode,
+                    label=label,
+                    use_enum_values=use_enum_values,
                 )
+                final_fields[name] = saved_val
             else:
                 if field_info.is_required():
                     raise CodecError(
                         f"Missing required field {name!r} for {_type_path(cls)} at {path}."
                     )
-                final_fields[name] = field_info.get_default(call_default_factory=True)
+                final_fields[name] = field_info.get_default(
+                    call_default_factory=True, validated_data=final_fields
+                )
 
         if "fields_set" in node:
             raw_fields_set = node["fields_set"]
@@ -1667,17 +1498,46 @@ class DefaultCodec:
             restored_fields_set = set(decoded_fields) | set(decoded_extra)
 
         try:
-            return cls.model_construct(
-                _fields_set=restored_fields_set, **final_fields, **decoded_extra
-            )
+            instance = cls.__new__(cls)
+            object.__setattr__(instance, "__dict__", final_fields)
+            object.__setattr__(instance, "__pydantic_fields_set__", restored_fields_set)
+            if cls.__pydantic_root_model__:
+                object.__setattr__(instance, "__pydantic_extra__", None)
+                object.__setattr__(instance, "__pydantic_private__", None)
+            else:
+                object.__setattr__(
+                    instance,
+                    "__pydantic_extra__",
+                    decoded_extra if extra_policy == "allow" else None,
+                )
+                if cls.__private_attributes__:
+                    priv: dict[str, Any] = {}
+                    for priv_name, priv_attr in cls.__private_attributes__.items():
+                        if priv_attr.default_factory_takes_validated_data:
+                            default_val = priv_attr.get_default(
+                                call_default_factory=True,
+                                validated_data={**final_fields, **priv},
+                            )
+                        else:
+                            default_val = priv_attr.get_default(
+                                call_default_factory=True
+                            )
+                        if default_val is not PydanticUndefined:
+                            priv[priv_name] = default_val
+                    object.__setattr__(instance, "__pydantic_private__", priv)
+                else:
+                    object.__setattr__(instance, "__pydantic_private__", None)
         except Exception as exc:
             raise CodecError(
                 f"Failed to restore Pydantic model {_type_path(cls)} at {path}: {exc}"
             ) from exc
+        return instance
 
-    def _decode_dataclass(
+    def _restore_dataclass(
         self, cls: type[Any], node: Mapping[str, Any], path: str, state: _DecodeState
     ) -> Any:
+        """Restore a completed dataclass snapshot without re-running __init__/__post_init__
+        or writing coerced validation outputs back."""
         raw_fields = node.get("fields")
         if not isinstance(raw_fields, Mapping):
             raise CodecError(f"Invalid dataclass fields payload at {path}.")
@@ -1702,22 +1562,19 @@ class DefaultCodec:
                 f"Failed to allocate dataclass {_type_path(cls)} at {path}: {exc}"
             ) from exc
 
+        label = f"Dataclass validation failed for {_type_path(cls)}"
         for f in dataclasses.fields(cls):
             if f.name in decoded_fields:
-                expected_val = decoded_fields[f.name]
-                validated_val = (
-                    _validate_and_reconcile_field(
+                saved_val = decoded_fields[f.name]
+                if f.name in type_hints:
+                    _check_snapshot_value(
                         type_hints[f.name],
                         (),
-                        expected_val,
-                        shared_ids=state.shared_ids,
+                        saved_val,
                         path=f"{path}.{f.name}",
-                        label=f"Dataclass validation failed for {_type_path(cls)}",
+                        label=label,
                     )
-                    if f.name in type_hints
-                    else expected_val
-                )
-                object.__setattr__(instance, f.name, validated_val)
+                object.__setattr__(instance, f.name, saved_val)
             elif f.default is not dataclasses.MISSING:
                 object.__setattr__(instance, f.name, f.default)
             elif f.default_factory is not dataclasses.MISSING:
@@ -1732,8 +1589,22 @@ class DefaultCodec:
     def _decode_plain_as_type(
         self, value: Any, as_type: Any, path: str, state: _DecodeState
     ) -> Any:
+        before_tags = state.tagged_count
         decoded_inner = self._decode_node(value, None, path, state)
+        has_snapshot_tags = state.tagged_count > before_tags
         if get_origin(as_type) is not None:
+            if has_snapshot_tags:
+                try:
+                    _check_snapshot_value(
+                        as_type,
+                        (),
+                        decoded_inner,
+                        path=path,
+                        label=f"Failed to decode value as {as_type!r}",
+                    )
+                    return decoded_inner
+                except CodecError:
+                    pass
             try:
                 return TypeAdapter(as_type).validate_python(decoded_inner)
             except ValidationError as exc:
@@ -1832,9 +1703,7 @@ class DefaultCodec:
                     f"Expected mapping for Pydantic model {_type_path(as_type)} at {path}."
                 )
             try:
-                return as_type.model_validate(
-                    decoded_inner, by_alias=True, by_name=True
-                )
+                return as_type.model_validate(decoded_inner)
             except ValidationError as exc:
                 raise CodecError(
                     f"Pydantic validation failed for {_type_path(as_type)} at {path}: {exc}"
@@ -1869,16 +1738,23 @@ class DefaultCodec:
         if as_type is Any:
             return
         if get_origin(as_type) is not None:
-            try:
-                TypeAdapter(as_type).validate_python(decoded)
-            except ValidationError as exc:
-                raise CodecError(
-                    f"Type conflict at {path}: decoded {type(decoded).__name__} "
-                    f"does not satisfy {as_type!r}: {exc}"
-                ) from exc
+            _check_snapshot_value(
+                as_type,
+                (),
+                decoded,
+                path=path,
+                label=(
+                    f"Type conflict: decoded {type(decoded).__name__} "
+                    f"does not satisfy {as_type!r}"
+                ),
+            )
             return
-        if as_type is int and type(decoded) is bool:
-            raise CodecError(f"Type conflict at {path}: expected int, got bool.")
+        if as_type in (int, float) and type(decoded) is bool:
+            raise CodecError(
+                f"Type conflict at {path}: expected {as_type.__name__}, got bool."
+            )
+        if as_type is float and isinstance(decoded, (int, float)):
+            return
         if as_type is date and isinstance(decoded, datetime):
             raise CodecError(f"Type conflict at {path}: expected date, got datetime.")
         if isinstance(as_type, type) and not isinstance(decoded, as_type):

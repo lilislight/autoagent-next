@@ -11,13 +11,16 @@ from dataclasses import InitVar, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
+from functools import cached_property
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, ClassVar, Self
 from uuid import uuid4
 
 import pytest
 from pydantic import (
     AfterValidator,
+    AliasChoices,
+    AliasPath,
     BaseModel,
     ConfigDict,
     Field,
@@ -303,6 +306,82 @@ class _BadReprKey:
     def __str__(self) -> str:
         type(self).repr_calls += 1
         raise ValueError("str forbidden")
+
+
+class _PostInitHistory(BaseModel):
+    post_init_calls: ClassVar[int] = 0
+    items: list[str]
+
+    def model_post_init(self, context: Any) -> None:
+        _PostInitHistory.post_init_calls += 1
+        self.items.append("created")
+
+
+class _PostInitRevalidateHistory(BaseModel):
+    model_config = ConfigDict(revalidate_instances="always")
+    post_init_calls: ClassVar[int] = 0
+    items: list[str]
+
+    def model_post_init(self, context: Any) -> None:
+        _PostInitRevalidateHistory.post_init_calls += 1
+        self.items.append("created")
+
+
+class _PostInitHolder(BaseModel):
+    history: _PostInitRevalidateHistory
+    histories: list[_PostInitRevalidateHistory] = Field(min_length=1)
+
+
+class _CollidingAliasPair(BaseModel):
+    model_config = ConfigDict(validate_by_name=True, validate_by_alias=False)
+    a: str = Field(alias="b")
+    b: str = "default"
+
+
+class _SwapAliasPair(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    a: str = Field(alias="b")
+    b: str = Field(
+        default="b_def",
+        validation_alias=AliasChoices("a", AliasPath("nested", "b")),
+    )
+
+
+class _ReservedKwargModel(BaseModel):
+    cls: str
+    value: int = 1
+
+
+class _UseEnumValuesModel(BaseModel):
+    model_config = ConfigDict(use_enum_values=True)
+    color: _Color
+
+
+class _CachedPropModel(BaseModel):
+    x: int
+
+    @cached_property
+    def doubled(self) -> int:
+        return self.x * 2
+
+
+@dataclass
+class _CachedPropDC:
+    x: int
+
+    @cached_property
+    def tripled(self) -> int:
+        return self.x * 3
+
+
+@dataclass
+class _FloatAnnotatedData:
+    count: float
+
+
+@dataclass
+class _IntEnumAnnotatedData:
+    priority: int
 
 
 def _json_roundtrip(encoded: Any) -> Any:
@@ -1057,12 +1136,12 @@ def test_codec_shared_references_pydantic_dataclass_and_containers() -> None:
     assert plain_t.a == [2, 4]
     assert plain_t.b == [1, 2]
 
-    # Coercing a shared container during field validation cannot preserve the original
-    # shared reference -> MUST raise CodecError instead of silently altering identity.
+    # Un-coerced mismatched types inside a shared container snapshot are rejected directly
+    # (snapshot checks never coerce values or write transformed values back).
     coerced_shared: Any = ["1", "2"]
     c_model = _SharedListsModel.model_construct(a=coerced_shared, b=coerced_shared)
     c_wire = _json_roundtrip(codec.encode(c_model, strict=True))
-    with pytest.raises(CodecError, match="Validation transformed shared object"):
+    with pytest.raises(CodecError, match="Pydantic validation failed"):
         codec.decode(c_wire)
 
     # Invalid Pydantic data still fails validation (never skips model_validate).
@@ -1564,3 +1643,190 @@ def test_p2_03_json_view_handles_deep_nesting_and_budget_without_recursion_error
     view = codec.json_view(sorted_shared_wire)
     assert view == {"a": [1, 2], "z": [1, 2]}
     assert "__aa__" not in json.dumps(view)
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase 3 R2 Review Regressions (HD-017: R2-01, R2-02, R2-03 & Same-Family)
+# ---------------------------------------------------------------------------
+
+
+def _strict_sorted_roundtrip(
+    codec: DefaultCodec, obj: Any, *, as_type: Any = None
+) -> Any:
+    wire = codec.encode(obj, strict=True)
+    sorted_json = json.loads(json.dumps(wire, sort_keys=True, allow_nan=False))
+    return codec.decode(sorted_json, as_type=as_type)
+
+
+def test_r2_01_model_post_init_not_rerun_on_snapshot_restore() -> None:
+    codec = DefaultCodec(trusted_modules=(__name__,))
+    default_codec = DefaultCodec()
+
+    _PostInitHistory.post_init_calls = 0
+    history = _PostInitHistory(items=[])
+    assert history.items == ["created"]
+    assert _PostInitHistory.post_init_calls == 1
+
+    # Repeated strict JSON roundtrips (auto and explicit as_type) must never re-run model_post_init.
+    cur = history
+    for _ in range(3):
+        cur = _strict_sorted_roundtrip(codec, cur)
+        assert cur.items == ["created"]
+    assert _PostInitHistory.post_init_calls == 1
+
+    explicit_wire = json.loads(
+        json.dumps(codec.encode(history, strict=True), sort_keys=True, allow_nan=False)
+    )
+    explicit_restored = default_codec.decode(explicit_wire, as_type=_PostInitHistory)
+    assert explicit_restored.items == ["created"]
+    assert _PostInitHistory.post_init_calls == 1
+
+    # Nested revalidate_instances="always" with model_post_init inside parent list[T]
+    # must also never re-run model_post_init.
+    _PostInitRevalidateHistory.post_init_calls = 0
+    inner = _PostInitRevalidateHistory(items=[])
+    assert inner.items == ["created"]
+    assert _PostInitRevalidateHistory.post_init_calls == 1
+    holder = _PostInitHolder.model_construct(
+        _fields_set={"history", "histories"}, history=inner, histories=[inner]
+    )
+    holder_restored = _strict_sorted_roundtrip(codec, holder)
+    assert holder_restored.history is holder_restored.histories[0]
+    assert holder_restored.history.items == ["created"]
+    assert _PostInitRevalidateHistory.post_init_calls == 1
+
+    # Plain untagged JSON with explicit as_type MUST invoke model_post_init exactly once.
+    plain_restored = default_codec.decode({"items": []}, as_type=_PostInitHistory)
+    assert plain_restored.items == ["created"]
+    assert _PostInitHistory.post_init_calls == 2
+
+
+def test_r2_02_saved_internal_fields_never_reinterpreted_via_input_aliases() -> None:
+    codec = DefaultCodec(trusted_modules=(__name__,))
+    default_codec = DefaultCodec()
+
+    # 1. Colliding alias (a has alias="b", b has default="default").
+    obj = _CollidingAliasPair(a="a", b="b")
+    assert (obj.a, obj.b) == ("a", "b")
+    assert obj.model_fields_set == {"a", "b"}
+
+    wire = json.loads(
+        json.dumps(codec.encode(obj, strict=True), sort_keys=True, allow_nan=False)
+    )
+    for restored in (
+        codec.decode(wire),
+        default_codec.decode(wire, as_type=_CollidingAliasPair),
+    ):
+        assert (restored.a, restored.b) == ("a", "b")
+        assert restored.model_fields_set == {"a", "b"}
+        assert restored.model_dump(exclude_unset=True) == {"a": "a", "b": "b"}
+
+    # 2. Distinguish omitted default vs explicitly passed identical default.
+    omitted = _CollidingAliasPair(a="a")
+    omitted_wire = json.loads(
+        json.dumps(codec.encode(omitted, strict=True), sort_keys=True, allow_nan=False)
+    )
+    for r_omit in (
+        codec.decode(omitted_wire),
+        default_codec.decode(omitted_wire, as_type=_CollidingAliasPair),
+    ):
+        assert (r_omit.a, r_omit.b) == ("a", "default")
+        assert r_omit.model_fields_set == {"a"}
+        assert r_omit.model_dump(exclude_unset=True) == {"a": "a"}
+
+    explicit_def = _CollidingAliasPair(a="a", b="default")
+    explicit_def_wire = json.loads(
+        json.dumps(
+            codec.encode(explicit_def, strict=True), sort_keys=True, allow_nan=False
+        )
+    )
+    for r_exp in (
+        codec.decode(explicit_def_wire),
+        default_codec.decode(explicit_def_wire, as_type=_CollidingAliasPair),
+    ):
+        assert (r_exp.a, r_exp.b) == ("a", "default")
+        assert r_exp.model_fields_set == {"a", "b"}
+        assert r_exp.model_dump(exclude_unset=True) == {"a": "a", "b": "default"}
+
+    # 3. Plain JSON with explicit as_type respects model_config alias rules.
+    plain_pair = default_codec.decode({"a": "a", "b": "b"}, as_type=_CollidingAliasPair)
+    assert (plain_pair.a, plain_pair.b) == ("a", "b")
+
+    # 4. Same-family hazards: cyclic validation_alias / AliasChoices / AliasPath,
+    # field named "cls", use_enum_values=True, and accessed @cached_property.
+    swapped = _SwapAliasPair(a="first", b="second")
+    assert (swapped.a, swapped.b) == ("second", "first")
+    swapped_r = _strict_sorted_roundtrip(codec, swapped)
+    assert (swapped_r.a, swapped_r.b) == (swapped.a, swapped.b) == ("second", "first")
+    assert swapped_r.model_fields_set == {"a", "b"}
+
+    kw_model = _ReservedKwargModel(cls="MyClass")
+    kw_r = _strict_sorted_roundtrip(codec, kw_model)
+    assert kw_r.cls == "MyClass"
+    assert kw_r.value == 1
+    assert kw_r.model_fields_set == {"cls"}
+
+    enum_val_m = _UseEnumValuesModel(color=_Color.RED)
+    assert enum_val_m.color == "red"
+    enum_val_r = _strict_sorted_roundtrip(codec, enum_val_m)
+    assert enum_val_r.color == "red" and type(enum_val_r.color) is str
+
+    cp_m = _CachedPropModel(x=6)
+    assert cp_m.doubled == 12
+    assert _strict_sorted_roundtrip(codec, cp_m).doubled == 12
+
+    cp_dc = _CachedPropDC(x=6)
+    assert cp_dc.tripled == 18
+    assert _strict_sorted_roundtrip(codec, cp_dc).tripled == 18
+
+
+def test_r2_03_snapshot_preserves_exact_int_type_and_precision_without_coercion() -> (
+    None
+):
+    codec = DefaultCodec(trusted_modules=(__name__,))
+
+    # 1. Large integer > 2**53 in float-annotated dataclass must keep int type & exact precision.
+    large = 2**53 + 1
+    assert large == 9007199254740993
+    assert int(float(large)) != large
+
+    obj_large = _FloatAnnotatedData(large)
+    restored_large = _strict_sorted_roundtrip(codec, obj_large)
+    assert type(restored_large.count) is int
+    assert restored_large.count == 9007199254740993
+
+    # 2. Small integer in float-annotated dataclass must also keep int type (not 1.0 float).
+    obj_small = _FloatAnnotatedData(1)
+    restored_small = _strict_sorted_roundtrip(codec, obj_small)
+    assert type(restored_small.count) is int
+    assert restored_small.count == 1
+
+    # 3. Presence or absence of unrelated shared references must not alter field value/type.
+    shared_tag = ["shared"]
+    with_shared = _strict_sorted_roundtrip(
+        codec,
+        {
+            "large": _FloatAnnotatedData(large),
+            "small": _FloatAnnotatedData(1),
+            "s1": shared_tag,
+            "s2": shared_tag,
+        },
+    )
+    assert type(with_shared["large"].count) is int
+    assert with_shared["large"].count == 9007199254740993
+    assert type(with_shared["small"].count) is int
+    assert with_shared["small"].count == 1
+    assert with_shared["s1"] is with_shared["s2"]
+
+    # 4. Same-family hazards: IntEnum inside int-annotated dataclass keeps IntEnum type,
+    # and generic container as_type on encoded snapshot preserves shared references.
+    enum_dc = _IntEnumAnnotatedData(priority=_Priority.HIGH)
+    enum_dc_r = _strict_sorted_roundtrip(codec, enum_dc)
+    assert type(enum_dc_r.priority) is _Priority
+    assert enum_dc_r.priority is _Priority.HIGH
+
+    shared_ints = [10, 20]
+    list_of_shared = _strict_sorted_roundtrip(
+        codec, [shared_ints, shared_ints], as_type=list[list[int]]
+    )
+    assert list_of_shared[0] is list_of_shared[1]
