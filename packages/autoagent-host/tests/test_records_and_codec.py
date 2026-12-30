@@ -7,16 +7,24 @@ import json
 import math
 import sys
 import types
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Annotated, Any, Self
 from uuid import uuid4
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from autoagent.core import (
     ErrorInfo,
@@ -174,6 +182,127 @@ class _OpaqueObject:
 
     def __repr__(self) -> str:
         return f"SECRET_REPR({self.secret})"
+
+
+class _IncrementingModel(BaseModel):
+    n: int
+
+    @field_validator("n")
+    @classmethod
+    def _inc(cls, value: int) -> int:
+        return value + 1
+
+
+class _IncrementingModelValidator(BaseModel):
+    n: int
+
+    @model_validator(mode="after")
+    def _inc_after(self) -> _IncrementingModelValidator:
+        self.n += 1
+        return self
+
+
+class _AnnotatedIncModel(BaseModel):
+    n: Annotated[int, AfterValidator(lambda v: v + 1)]
+
+
+class _IncrementingRevalidateModel(BaseModel):
+    model_config = ConfigDict(revalidate_instances="always")
+    n: int
+
+    @field_validator("n")
+    @classmethod
+    def _inc(cls, value: int) -> int:
+        return value + 1
+
+
+class _RevalidateHolderModel(BaseModel):
+    child: _IncrementingRevalidateModel
+    items: list[_IncrementingRevalidateModel] = Field(min_length=1)
+
+
+class _DefaultFieldsModel(BaseModel):
+    a: int = 0
+    b: str = "x"
+
+
+class _ConstrainedModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    n: int = Field(gt=0)
+
+    @field_validator("n")
+    @classmethod
+    def _inc(cls, value: int) -> int:
+        return value + 1
+
+
+class _PrivateAttrModel(BaseModel):
+    x: int
+    _secret: int = PrivateAttr(default=0)
+
+
+class _CustomNewModel(BaseModel):
+    x: int
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        return super().__new__(cls)
+
+
+@dataclass
+class _IncrementingDC:
+    post_init_calls = 0
+    n: int
+
+    def __post_init__(self) -> None:
+        type(self).post_init_calls += 1
+        self.n += 1
+
+
+@dataclass
+class _InitVarDC:
+    x: int
+    scale: InitVar[int]
+
+    def __post_init__(self, scale: int) -> None:
+        self.x *= scale
+
+
+@dataclass
+class _UndeclaredAttrDC:
+    x: int
+
+    def __post_init__(self) -> None:
+        self._hidden = self.x * 2
+
+
+@dataclass
+class _CustomNewDC:
+    x: int
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> Self:
+        return super().__new__(cls)
+
+
+class _FailingToDictObj:
+    def to_dict(self) -> dict[str, Any]:
+        raise ValueError("to_dict exploded")
+
+
+class _NonMappingToDictObj:
+    def to_dict(self) -> Any:
+        return 123
+
+
+class _BadReprKey:
+    repr_calls = 0
+
+    def __repr__(self) -> str:
+        type(self).repr_calls += 1
+        raise ValueError("repr forbidden")
+
+    def __str__(self) -> str:
+        type(self).repr_calls += 1
+        raise ValueError("str forbidden")
 
 
 def _json_roundtrip(encoded: Any) -> Any:
@@ -914,13 +1043,27 @@ def test_codec_shared_references_pydantic_dataclass_and_containers() -> None:
     assert m_distinct_dec.a == [1, 2]
     assert m_distinct_dec.a is not m_distinct_dec.b
 
-    # Validator transforming a shared field cannot reliably preserve shared reference ->
-    # MUST raise CodecError instead of silently bypassing validation or breaking identity.
-    t_shared = [1, 2]
+    # Snapshot restore preserves completed state of a model with a transforming validator
+    # without re-running the validator, while plain JSON decode still runs it.
+    t_shared = [2, 4]
     t_model = _TransformingSharedModel.model_construct(a=t_shared, b=t_shared)
     t_wire = _json_roundtrip(codec.encode(t_model, strict=True))
+    t_decoded = codec.decode(t_wire)
+    assert t_decoded.a is t_decoded.b
+    assert t_decoded.a == [2, 4]
+    plain_t = DefaultCodec().decode(
+        {"a": [1, 2], "b": [1, 2]}, as_type=_TransformingSharedModel
+    )
+    assert plain_t.a == [2, 4]
+    assert plain_t.b == [1, 2]
+
+    # Coercing a shared container during field validation cannot preserve the original
+    # shared reference -> MUST raise CodecError instead of silently altering identity.
+    coerced_shared: Any = ["1", "2"]
+    c_model = _SharedListsModel.model_construct(a=coerced_shared, b=coerced_shared)
+    c_wire = _json_roundtrip(codec.encode(c_model, strict=True))
     with pytest.raises(CodecError, match="Validation transformed shared object"):
-        codec.decode(t_wire)
+        codec.decode(c_wire)
 
     # Invalid Pydantic data still fails validation (never skips model_validate).
     bad_wire = _json_roundtrip(
@@ -1019,3 +1162,405 @@ def test_codec_on_demand_trusted_import_and_custom_codec_replacement(
     assert rec.data == {"custom_encoded": {"hello": "world"}, "strict": False}
     assert custom.decode(rec.data) == {"hello": "world"}
     assert custom.json_view(rec.data) == {"hello": "world"}
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 3 Review Regressions (P1-01, P1-02, P2-01, P2-02, P2-03)
+# ---------------------------------------------------------------------------
+
+
+def test_p1_01_decode_resolves_forward_refs_duplicates_missing_and_cycles() -> None:
+    codec = DefaultCodec(trusted_modules=(__name__,))
+
+    shared_list = [1, 2]
+    shared_dict = {"k": shared_list}
+    shared_set = {10, 20}
+    shared_model = _ItemModel.model_construct(name="shared", tags=["t"])
+    shared_dc = _MutableDC(title="dc", items=shared_list)
+    shared_custom = _CustomObj("cust", shared_list)
+
+    # Place definitions under "z_*" keys and references under "a_*" keys so
+    # json.dumps(..., sort_keys=True) places every ref BEFORE its definition.
+    payload = {
+        "z_list": shared_list,
+        "a_list": shared_list,
+        "z_dict": shared_dict,
+        "a_dict": shared_dict,
+        "z_set": shared_set,
+        "a_set": shared_set,
+        "z_model": shared_model,
+        "a_model": shared_model,
+        "z_dc": shared_dc,
+        "a_dc": shared_dc,
+        "z_custom": shared_custom,
+        "a_custom": shared_custom,
+    }
+    encoded = codec.encode(payload, strict=True)
+
+    # Normal key order and sorted key order must decode to identical shared graphs,
+    # constructing each shared object at most once.
+    for sort_keys in (False, True):
+        wire = json.loads(json.dumps(encoded, sort_keys=sort_keys, allow_nan=False))
+        before_calls = _CustomObj.from_dict_calls
+        decoded = codec.decode(wire)
+        assert _CustomObj.from_dict_calls == before_calls + 1
+
+        assert decoded["a_list"] is decoded["z_list"]
+        assert decoded["a_dict"] is decoded["z_dict"]
+        assert decoded["a_dict"]["k"] is decoded["z_list"]
+        assert decoded["a_set"] is decoded["z_set"]
+        assert decoded["a_model"] is decoded["z_model"]
+        assert decoded["a_dc"] is decoded["z_dc"]
+        assert decoded["a_dc"].items is decoded["z_list"]
+        assert decoded["a_custom"] is decoded["z_custom"]
+        assert decoded["a_custom"].payload is decoded["z_list"]
+
+        decoded["a_list"].append(99)
+        assert decoded["z_list"] == [1, 2, 99]
+        assert decoded["z_dict"]["k"] == [1, 2, 99]
+        assert decoded["z_dc"].items == [1, 2, 99]
+        assert decoded["z_custom"].payload == [1, 2, 99]
+
+    # Duplicate definition ID raises locatable CodecError.
+    dup_wire = {
+        "a": {"__aa__": "list", "id": 1, "items": [1]},
+        "b": {"__aa__": "list", "id": 1, "items": [2]},
+    }
+    with pytest.raises(CodecError, match=r"Duplicate ref id 1.*\$\['b'\]"):
+        codec.decode(dup_wire)
+
+    # Missing definition ID raises locatable CodecError.
+    missing_wire = {"a": {"__aa__": "ref", "id": 99}}
+    with pytest.raises(CodecError, match=r"Unresolved reference id 99.*\$\['a'\]"):
+        codec.decode(missing_wire)
+
+    # Non-int ref ID (including bool) raises locatable CodecError.
+    with pytest.raises(CodecError, match=r"\$\['a'\]"):
+        codec.decode({"a": {"__aa__": "list", "id": True, "items": []}})
+
+    # Indirect 2-node reference cycle raises locatable CodecError (no RecursionError).
+    indirect_cycle = {
+        "a": {"__aa__": "ref", "id": 1},
+        "x": {"__aa__": "list", "id": 1, "items": [{"__aa__": "ref", "id": 2}]},
+        "y": {"__aa__": "list", "id": 2, "items": [{"__aa__": "ref", "id": 1}]},
+    }
+    with pytest.raises(CodecError, match=r"Cyclic reference"):
+        codec.decode(indirect_cycle)
+
+
+def test_p1_02_strict_snapshot_preserves_completed_model_state_and_fields_set() -> None:
+    codec = DefaultCodec(trusted_modules=(__name__,))
+    default_codec = DefaultCodec()
+
+    # 1. Pydantic field_validator that mutates n (+1) must NOT re-run on snapshot decode.
+    m = _IncrementingModel(n=1)
+    assert m.n == 2
+    wire = _json_roundtrip(codec.encode(m, strict=True))
+    restored = codec.decode(wire)
+    assert isinstance(restored, _IncrementingModel)
+    assert restored.n == 2
+
+    # Repeated strict encode -> JSON -> decode cycles must never accumulate.
+    cur = restored
+    for _ in range(3):
+        cur = codec.decode(_json_roundtrip(codec.encode(cur, strict=True)))
+        assert cur.n == 2
+
+    # Explicit as_type on snapshot preserves completed state; untrusted auto-decode still fails.
+    assert default_codec.decode(wire, as_type=_IncrementingModel).n == 2
+    with pytest.raises(CodecError, match="Untrusted type"):
+        default_codec.decode(wire)
+
+    # 2. Pydantic model_validator and Annotated AfterValidator must NOT re-run on snapshot decode.
+    mv = _IncrementingModelValidator(n=1)
+    assert mv.n == 2
+    for _ in range(3):
+        mv = codec.decode(_json_roundtrip(codec.encode(mv, strict=True)))
+        assert mv.n == 2
+
+    av = _AnnotatedIncModel(n=1)
+    assert av.n == 2
+    for _ in range(3):
+        av = codec.decode(_json_roundtrip(codec.encode(av, strict=True)))
+        assert av.n == 2
+    assert default_codec.decode({"n": 1}, as_type=_AnnotatedIncModel).n == 2
+
+    # 3. Nested revalidate_instances="always" inside another model (with Field(min_length=1))
+    # must NOT re-validate inner model, and keeps shared identity.
+    inc_inner = _IncrementingRevalidateModel(n=1)
+    assert inc_inner.n == 2
+    holder = _RevalidateHolderModel.model_construct(
+        _fields_set={"child", "items"}, child=inc_inner, items=[inc_inner]
+    )
+    holder_restored = codec.decode(_json_roundtrip(codec.encode(holder, strict=True)))
+    assert holder_restored.child.n == 2
+    assert holder_restored.items[0].n == 2
+    assert holder_restored.child is holder_restored.items[0]
+
+    # 4. Dataclass __post_init__ that mutates n (+1) must NOT re-run on snapshot decode.
+    before_dc_calls = _IncrementingDC.post_init_calls
+    dc = _IncrementingDC(n=1)
+    assert dc.n == 2
+    assert _IncrementingDC.post_init_calls == before_dc_calls + 1
+
+    dc_cur = dc
+    for _ in range(3):
+        dc_wire = _json_roundtrip(codec.encode(dc_cur, strict=True))
+        dc_cur = codec.decode(dc_wire)
+        assert isinstance(dc_cur, _IncrementingDC)
+        assert dc_cur.n == 2
+    assert _IncrementingDC.post_init_calls == before_dc_calls + 1
+    assert default_codec.decode(dc_wire, as_type=_IncrementingDC).n == 2
+    assert _IncrementingDC.post_init_calls == before_dc_calls + 1
+
+    # Dataclass with required InitVar also restores completed state cleanly.
+    iv_dc = _InitVarDC(3, 5)
+    assert iv_dc.x == 15
+    assert codec.decode(_json_roundtrip(codec.encode(iv_dc, strict=True))).x == 15
+
+    # 5. Pydantic model_fields_set & model_dump(exclude_unset=True) preserved exactly
+    # for both omitted defaults and explicitly passed identical defaults.
+    omitted = _DefaultFieldsModel()
+    assert omitted.model_fields_set == set()
+    assert omitted.model_dump(exclude_unset=True) == {}
+    omitted_restored = codec.decode(_json_roundtrip(codec.encode(omitted, strict=True)))
+    assert omitted_restored.a == 0
+    assert omitted_restored.b == "x"
+    assert omitted_restored.model_fields_set == set()
+    assert omitted_restored.model_dump(exclude_unset=True) == {}
+
+    explicit = _DefaultFieldsModel(a=0)
+    assert explicit.model_fields_set == {"a"}
+    assert explicit.model_dump(exclude_unset=True) == {"a": 0}
+    explicit_restored = codec.decode(
+        _json_roundtrip(codec.encode(explicit, strict=True))
+    )
+    assert explicit_restored.a == 0
+    assert explicit_restored.b == "x"
+    assert explicit_restored.model_fields_set == {"a"}
+    assert explicit_restored.model_dump(exclude_unset=True) == {"a": 0}
+
+    # 6. Plain JSON with explicit as_type STILL runs normal validation & __post_init__.
+    assert default_codec.decode({"n": 1}, as_type=_IncrementingModel).n == 2
+    before_plain_dc = _IncrementingDC.post_init_calls
+    assert default_codec.decode({"n": 1}, as_type=_IncrementingDC).n == 2
+    assert _IncrementingDC.post_init_calls == before_plain_dc + 1
+    assert (
+        default_codec.decode({}, as_type=_DefaultFieldsModel).model_dump(
+            exclude_unset=True
+        )
+        == {}
+    )
+    assert default_codec.decode({"a": 0}, as_type=_DefaultFieldsModel).model_dump(
+        exclude_unset=True
+    ) == {"a": 0}
+
+    # 7. Unrecoverable models rejected upfront at strict=True encode time with path & type.
+    # Default-valued PrivateAttr is recoverable; mutated PrivateAttr is rejected.
+    priv_default = _PrivateAttrModel(x=1)
+    assert codec.decode(_json_roundtrip(codec.encode(priv_default, strict=True))).x == 1
+    priv_mutated = _PrivateAttrModel(x=1)
+    priv_mutated._secret = 42
+    with pytest.raises(CodecError, match=r"_PrivateAttrModel.*\$\['m'\]"):
+        codec.encode({"m": priv_mutated}, strict=True)
+
+    with pytest.raises(CodecError, match=r"_CustomNewModel.*\$\['m'\]"):
+        codec.encode({"m": _CustomNewModel(x=1)}, strict=True)
+
+    with pytest.raises(CodecError, match=r"_UndeclaredAttrDC.*\$\['dc'\]"):
+        codec.encode({"dc": _UndeclaredAttrDC(x=5)}, strict=True)
+
+    with pytest.raises(CodecError, match=r"_CustomNewDC.*\$\['dc'\]"):
+        codec.encode({"dc": _CustomNewDC(x=5)}, strict=True)
+
+    # 8. Tampered snapshots still fail field / schema validation (never silently skipped).
+    cm = _ConstrainedModel(n=1)
+    assert cm.n == 2
+    cm_wire = _json_roundtrip(codec.encode(cm, strict=True))
+    assert codec.decode(cm_wire).n == 2
+
+    bad_constraint = copy.deepcopy(cm_wire)
+    bad_constraint["fields"]["n"] = -5
+    with pytest.raises(CodecError, match="Pydantic validation failed"):
+        codec.decode(bad_constraint)
+
+    bad_extra = copy.deepcopy(cm_wire)
+    bad_extra["extra"] = {"rogue": 1}
+    with pytest.raises(CodecError, match="Extra"):
+        codec.decode(bad_extra)
+
+    bad_missing = copy.deepcopy(cm_wire)
+    del bad_missing["fields"]["n"]
+    with pytest.raises(CodecError, match="Missing required field"):
+        codec.decode(bad_missing)
+
+    bad_dc_type = _json_roundtrip(codec.encode(dc, strict=True))
+    bad_dc_type["fields"]["n"] = "not-an-int"
+    with pytest.raises(CodecError, match="Dataclass validation failed"):
+        codec.decode(bad_dc_type)
+
+    bad_dc_unknown = _json_roundtrip(codec.encode(dc, strict=True))
+    bad_dc_unknown["fields"]["unknown_col"] = 1
+    with pytest.raises(CodecError, match="Unknown field"):
+        codec.decode(bad_dc_unknown)
+
+
+def test_p2_01_repeated_degraded_objects_never_emit_dangling_refs() -> None:
+    codec = DefaultCodec(trusted_modules=(__name__,))
+
+    for bad_obj in (_FailingToDictObj(), _NonMappingToDictObj()):
+        # Repeated in a list with a sibling normal value.
+        list_wire = _json_roundtrip(
+            codec.encode([bad_obj, bad_obj, "ok"], strict=False)
+        )
+        list_view = codec.json_view(list_wire)
+        assert "__aa__" not in json.dumps(list_view)
+        assert len(list_view) == 3
+        assert list_view[0]["degraded"] is True
+        assert list_view[1]["degraded"] is True
+        assert list_view[2] == "ok"
+
+        list_decoded = codec.decode(list_wire)
+        assert isinstance(list_decoded[0], DegradedValue)
+        assert isinstance(list_decoded[1], DegradedValue)
+        assert list_decoded[2] == "ok"
+
+        # Repeated across different dict fields with a sibling normal value.
+        dict_wire = _json_roundtrip(
+            codec.encode({"first": bad_obj, "second": bad_obj, "ok": 42}, strict=False)
+        )
+        dict_view = codec.json_view(dict_wire)
+        assert "__aa__" not in json.dumps(dict_view)
+        assert dict_view["first"]["degraded"] is True
+        assert dict_view["second"]["degraded"] is True
+        assert dict_view["ok"] == 42
+
+        dict_decoded = codec.decode(dict_wire)
+        assert isinstance(dict_decoded["first"], DegradedValue)
+        assert isinstance(dict_decoded["second"], DegradedValue)
+        assert dict_decoded["ok"] == 42
+
+        # Strict mode still rejects both objects clearly.
+        with pytest.raises(CodecError):
+            codec.encode([bad_obj, bad_obj], strict=True)
+
+
+def test_p2_02_dict_keys_never_invoke_user_repr_during_encode() -> None:
+    codec = DefaultCodec()
+    bad_key = _BadReprKey()
+
+    # 1. Direct dict key: strict=False degrades locally without calling __repr__/__str__.
+    _BadReprKey.repr_calls = 0
+    direct_wire = _json_roundtrip(
+        codec.encode({bad_key: "secret", "ok": 123}, strict=False)
+    )
+    assert _BadReprKey.repr_calls == 0
+    direct_view = codec.json_view(direct_wire)
+    assert "__aa__" not in json.dumps(direct_view)
+    assert {"key": "ok", "value": 123} in direct_view
+    assert any(
+        isinstance(entry["key"], dict)
+        and entry["key"].get("degraded") is True
+        and entry["value"] == "secret"
+        for entry in direct_view
+    )
+    direct_decoded = codec.decode(direct_wire)
+    assert direct_decoded["ok"] == 123
+    assert any(isinstance(k, DegradedValue) for k in direct_decoded)
+    assert _BadReprKey.repr_calls == 0
+
+    # 2. Direct dict key: strict=True raises CodecError with path & type, never calls repr.
+    _BadReprKey.repr_calls = 0
+    with pytest.raises(CodecError, match=r"_BadReprKey.*\$\.<key:"):
+        codec.encode({bad_key: "secret", "ok": 123}, strict=True)
+    assert _BadReprKey.repr_calls == 0
+
+    # 3. Tuple key containing bad_key: strict=False preserves sibling keys, repr_calls == 0.
+    _BadReprKey.repr_calls = 0
+    tuple_wire = _json_roundtrip(
+        codec.encode({(1, bad_key): "v2", "ok": 456}, strict=False)
+    )
+    assert _BadReprKey.repr_calls == 0
+    tuple_view = codec.json_view(tuple_wire)
+    assert {"key": "ok", "value": 456} in tuple_view
+    assert any(
+        isinstance(entry["key"], list)
+        and entry["key"][0] == 1
+        and isinstance(entry["key"][1], dict)
+        and entry["key"][1].get("degraded") is True
+        for entry in tuple_view
+    )
+
+    # 4. Tuple key containing bad_key: strict=True raises CodecError with path, repr_calls == 0.
+    _BadReprKey.repr_calls = 0
+    with pytest.raises(CodecError, match=r"_BadReprKey.*\$\.<key:<tuple"):
+        codec.encode({(1, bad_key): "v2", "ok": 456}, strict=True)
+    assert _BadReprKey.repr_calls == 0
+
+    # 5. Valid tuple keys still round-trip cleanly in strict=True.
+    valid_tuple_dict = {(1, "a"): "first", ("b", 2): [10, 20]}
+    assert (
+        codec.decode(_json_roundtrip(codec.encode(valid_tuple_dict, strict=True)))
+        == valid_tuple_dict
+    )
+
+
+def test_p2_03_json_view_handles_deep_nesting_and_budget_without_recursion_error() -> (
+    None
+):
+    codec = DefaultCodec()
+
+    # 1. 1500-level nested list MUST raise CodecError, never RecursionError.
+    deep_1500: Any = 1
+    for _ in range(1500):
+        deep_1500 = [deep_1500]
+    with pytest.raises(CodecError, match="maximum nesting depth"):
+        codec.json_view(deep_1500)
+
+    # 2. Large flat input exceeding max_json_view_nodes fails predictably.
+    bounded = DefaultCodec(max_json_view_depth=10, max_json_view_nodes=50)
+    with pytest.raises(CodecError, match="node limit"):
+        bounded.json_view(list(range(200)))
+
+    # 3. Exact boundary inputs MUST succeed (no double-charging between indexing & projection).
+    exact_nodes_codec = DefaultCodec(max_json_view_depth=10, max_json_view_nodes=10)
+    # 1 root list + 9 scalar elements = 10 nodes total.
+    assert exact_nodes_codec.json_view(list(range(9))) == list(range(9))
+
+    # 10 nested lists + 1 leaf scalar = depth 10, 11 nodes total.
+    exact_depth_codec = DefaultCodec(max_json_view_depth=10, max_json_view_nodes=11)
+    exact_depth: Any = 1
+    for _ in range(10):
+        exact_depth = [exact_depth]
+    assert exact_depth_codec.json_view(exact_depth) is not None
+
+    # 4. Exponential DAG expansion and cyclic refs fail with CodecError.
+    dag: Any = [1, 2]
+    for _ in range(18):
+        dag = [dag, dag]
+    dag_wire = _json_roundtrip(codec.encode(dag, strict=True))
+    with pytest.raises(CodecError, match="expanded node limit"):
+        DefaultCodec(max_json_view_depth=32, max_json_view_nodes=500).json_view(
+            dag_wire
+        )
+
+    two_node_cycle = {
+        "a": {"__aa__": "list", "id": 1, "items": [{"__aa__": "ref", "id": 2}]},
+        "b": {"__aa__": "list", "id": 2, "items": [{"__aa__": "ref", "id": 1}]},
+    }
+    with pytest.raises(CodecError, match="Cyclic reference"):
+        codec.json_view(two_node_cycle)
+
+    # 5. Normal non-cyclic shared data (including sorted forward refs) expands cleanly
+    # with zero internal markers and zero business class loading.
+    shared = [1, 2]
+    sorted_shared_wire = json.loads(
+        json.dumps(
+            codec.encode({"z": shared, "a": shared}, strict=True),
+            sort_keys=True,
+            allow_nan=False,
+        )
+    )
+    view = codec.json_view(sorted_shared_wire)
+    assert view == {"a": [1, 2], "z": [1, 2]}
+    assert "__aa__" not in json.dumps(view)

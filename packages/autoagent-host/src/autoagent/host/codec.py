@@ -8,17 +8,35 @@ import importlib
 import inspect
 import math
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import MappingProxyType, UnionType
-from typing import Annotated, Any, Protocol, Union, get_args, get_origin, overload
+from typing import (
+    Annotated,
+    Any,
+    Protocol,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+    is_typeddict,
+    overload,
+)
 from uuid import UUID
 
-from pydantic import BaseModel, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic.fields import FieldInfo
+from pydantic.functional_validators import (
+    AfterValidator,
+    BeforeValidator,
+    PlainValidator,
+    WrapValidator,
+)
+from pydantic_core import PydanticUndefined
 
 from autoagent.core import (
     ErrorInfo,
@@ -31,6 +49,17 @@ from .errors import CodecError
 
 _MARKER = "__aa__"
 _MISSING = object()
+_INDEX_EXIT = object()
+_REF_DEFINING_TAGS = frozenset(
+    {"list", "set", "dict", "pydantic", "dataclass", "custom"}
+)
+_SAFE_REPR_TYPES = (bool, int, float, str)
+_FUNCTIONAL_VALIDATORS = (
+    AfterValidator,
+    BeforeValidator,
+    PlainValidator,
+    WrapValidator,
+)
 
 _BUILTIN_CORE_TYPES: dict[str, type[Any]] = {
     f"{cls.__module__}:{cls.__qualname__}": cls
@@ -98,18 +127,21 @@ class _EncodeState:
     emitted: dict[int, int] = field(default_factory=dict)
     next_ref_id: int = 1
     custom_dicts: dict[int, Mapping[str, Any]] = field(default_factory=dict)
+    failed_custom: set[int] = field(default_factory=set)
     keepalive: list[Any] = field(default_factory=list)
 
 
 @dataclass(slots=True)
 class _DecodeState:
-    refs: dict[int, Any] = field(default_factory=dict)
+    defs: dict[int, tuple[Mapping[str, Any], str]]
+    resolved: dict[int, Any] = field(default_factory=dict)
+    resolving: set[int] = field(default_factory=set)
     shared_ids: set[int] = field(default_factory=set)
 
 
 @dataclass(slots=True)
 class _ViewState:
-    defs: dict[int, Mapping[str, Any]]
+    defs: dict[int, tuple[Mapping[str, Any], str]]
     max_depth: int
     budget: int
     active_refs: set[int] = field(default_factory=set)
@@ -117,6 +149,422 @@ class _ViewState:
 
 def _type_path(cls: type[Any]) -> str:
     return f"{cls.__module__}:{cls.__qualname__}"
+
+
+def _is_safe_repr_value(value: Any, _depth: int = 0) -> bool:
+    if value is None or type(value) in _SAFE_REPR_TYPES:
+        return True
+    if type(value) is tuple and _depth < 8:
+        return all(_is_safe_repr_value(item, _depth + 1) for item in value)
+    return False
+
+
+def _safe_key_label(key: Any, index: int | None = None) -> str:
+    """Format a mapping key for diagnostic paths without invoking user __repr__/__str__."""
+    if _is_safe_repr_value(key):
+        return repr(key)
+    suffix = f"#{index}" if index is not None else ""
+    if type(key) is tuple:
+        return f"<tuple{suffix}>"
+    return f"<{_type_path(type(key))}{suffix}>"
+
+
+def _dict_key_path(path: str, key: Any, index: int) -> str:
+    return f"{path}.<key:{_safe_key_label(key, index)}>"
+
+
+def _dict_value_path(path: str, key: Any, index: int | None = None) -> str:
+    return f"{path}[{_safe_key_label(key, index)}]"
+
+
+def _safe_view_key(key: Any, index: int) -> str:
+    if type(key) is str:
+        return key
+    if key is None or type(key) in (bool, int, float):
+        return str(key)
+    return _safe_key_label(key, index)
+
+
+def _index_defs(
+    value: Any,
+    *,
+    max_depth: int | None = None,
+    max_nodes: int | None = None,
+) -> dict[int, tuple[Mapping[str, Any], str]]:
+    """Iteratively index ref-defining nodes without executing business code."""
+    defs: dict[int, tuple[Mapping[str, Any], str]] = {}
+    visited = 0
+    on_stack: set[int] = set()
+    stack: list[tuple[Any, Any, int]] = [(value, "$", 0)]
+    while stack:
+        node, path, depth = stack.pop()
+        if node is _INDEX_EXIT:
+            on_stack.discard(path)
+            continue
+        if max_depth is not None and depth > max_depth:
+            raise CodecError(f"json_view exceeded maximum nesting depth ({max_depth}).")
+        visited += 1
+        if max_nodes is not None and visited > max_nodes:
+            raise CodecError(f"json_view exceeded maximum node limit ({max_nodes}).")
+        if not isinstance(node, (list, Mapping)):
+            continue
+
+        obj_id = id(node)
+        if obj_id in on_stack:
+            raise CodecError(f"Circular reference detected at {path}.")
+        on_stack.add(obj_id)
+        stack.append((_INDEX_EXIT, obj_id, 0))
+
+        if isinstance(node, list):
+            for idx in range(len(node) - 1, -1, -1):
+                stack.append((node[idx], f"{path}[{idx}]", depth + 1))
+            continue
+        if _MARKER not in node:
+            items = list(node.items())
+            for idx in range(len(items) - 1, -1, -1):
+                k, v = items[idx]
+                stack.append((v, _dict_value_path(path, k, idx), depth + 1))
+            continue
+
+        tag = node[_MARKER]
+        if tag != "ref" and "id" in node:
+            if tag not in _REF_DEFINING_TAGS:
+                raise CodecError(f"Unexpected ref id on {tag!r} node at {path}.")
+            ref_id = node["id"]
+            if type(ref_id) is not int:
+                raise CodecError(f"Invalid ref id {ref_id!r} at {path}.")
+            if ref_id in defs:
+                raise CodecError(f"Duplicate ref id {ref_id!r} at {path}.")
+            defs[ref_id] = (node, path)
+
+        if tag in ("list", "tuple", "set", "frozenset"):
+            raw_items = node.get("items")
+            if isinstance(raw_items, list):
+                for idx in range(len(raw_items) - 1, -1, -1):
+                    stack.append((raw_items[idx], f"{path}[{idx}]", depth + 1))
+        elif tag == "dict":
+            raw_items = node.get("items")
+            if isinstance(raw_items, list):
+                for idx in range(len(raw_items) - 1, -1, -1):
+                    pair = raw_items[idx]
+                    if isinstance(pair, list) and len(pair) == 2:
+                        stack.append((pair[1], f"{path}[{idx}].value", depth + 1))
+                        stack.append((pair[0], f"{path}[{idx}].key", depth + 1))
+        elif tag in ("pydantic", "dataclass"):
+            sections = ("fields", "extra") if tag == "pydantic" else ("fields",)
+            children: list[tuple[Any, str, int]] = []
+            for section in sections:
+                mapping = node.get(section)
+                if isinstance(mapping, Mapping):
+                    for idx, (k, v) in enumerate(mapping.items()):
+                        field_label = k if type(k) is str else _safe_key_label(k, idx)
+                        children.append((v, f"{path}.{field_label}", depth + 1))
+            stack.extend(reversed(children))
+        elif tag == "custom" and "data" in node:
+            stack.append((node["data"], f"{path}.data", depth + 1))
+        elif tag == "enum" and "value" in node:
+            stack.append((node["value"], f"{path}.value", depth + 1))
+    return defs
+
+
+def _is_model_dc_or_typeddict(tp: Any) -> bool:
+    return isinstance(tp, type) and (
+        issubclass(tp, BaseModel) or dataclasses.is_dataclass(tp) or is_typeddict(tp)
+    )
+
+
+def _unwrap_annotated(ann: Any, metadata: Iterable[Any]) -> tuple[Any, list[Any]]:
+    meta = list(metadata)
+    while get_origin(ann) is Annotated:
+        args = get_args(ann)
+        ann = args[0]
+        meta.extend(args[1:])
+    filtered: list[Any] = []
+    for item in meta:
+        if isinstance(item, _FUNCTIONAL_VALIDATORS):
+            continue
+        if isinstance(item, FieldInfo):
+            if item.metadata:
+                filtered.extend(
+                    m
+                    for m in item.metadata
+                    if not isinstance(m, _FUNCTIONAL_VALIDATORS)
+                )
+            continue
+        if type(item).__name__ == "Discriminator" and hasattr(item, "discriminator"):
+            continue
+        filtered.append(item)
+    return ann, filtered
+
+
+def _validate_outer_container(
+    container_type: Any, metadata: list[Any], value: Any, strict_mode: bool
+) -> None:
+    TypeAdapter(
+        Annotated[(container_type, *metadata)],
+        config=ConfigDict(arbitrary_types_allowed=True, strict=strict_mode),
+    ).validate_python(value)
+
+
+def _validate_elements(
+    elem_types: Iterable[Any],
+    value: Any,
+    *,
+    container_type: Any,
+    meta: list[Any],
+    strict_mode: bool,
+    rebuild: Any,
+) -> Any:
+    if meta:
+        _validate_outer_container(container_type, meta, value, strict_mode)
+    validated = [
+        _validate_field_value(tp, (), item, strict_mode=strict_mode)
+        for tp, item in zip(elem_types, value, strict=True)
+    ]
+    if all(new is old for new, old in zip(validated, value, strict=True)):
+        return value
+    return rebuild(validated)
+
+
+def _validate_field_value(
+    ann: Any, metadata: Iterable[Any], value: Any, *, strict_mode: bool = False
+) -> Any:
+    """Validate a snapshot field value against its declared type and constraints
+    without re-running Pydantic model/field validators or dataclass __post_init__."""
+    base, meta = _unwrap_annotated(ann, metadata)
+    if base is Any and not meta:
+        return value
+    if (
+        not meta
+        and isinstance(base, type)
+        and getattr(base, "_is_protocol", False)
+        and not getattr(base, "_is_runtime_protocol", False)
+    ):
+        return value
+
+    if (
+        not meta
+        and isinstance(base, type)
+        and (issubclass(base, BaseModel) or dataclasses.is_dataclass(base))
+        and isinstance(value, base)
+    ):
+        return value
+
+    origin = get_origin(base)
+    if origin in (Union, UnionType) and not meta:
+        members = get_args(base)
+        for member in members:
+            m_base, m_meta = _unwrap_annotated(member, ())
+            if m_base is type(None) and value is None:
+                return None
+            if (
+                not m_meta
+                and isinstance(m_base, type)
+                and (issubclass(m_base, BaseModel) or dataclasses.is_dataclass(m_base))
+                and isinstance(value, m_base)
+            ):
+                return value
+        if isinstance(value, (list, tuple, dict, set, frozenset)):
+            coerced_candidate: Any = _MISSING
+            for member in members:
+                m_base, _ = _unwrap_annotated(member, ())
+                if m_base is type(None):
+                    continue
+                try:
+                    candidate = _validate_field_value(
+                        member, (), value, strict_mode=strict_mode
+                    )
+                except ValidationError:
+                    continue
+                if _same_value_without_coercion(value, candidate):
+                    return candidate
+                if coerced_candidate is _MISSING:
+                    coerced_candidate = candidate
+            if coerced_candidate is not _MISSING:
+                return coerced_candidate
+
+    if (origin is list and isinstance(value, list)) or (
+        origin is Sequence and isinstance(value, (list, tuple))
+    ):
+        args = get_args(base)
+        if len(args) == 1:
+            return _validate_elements(
+                [args[0]] * len(value),
+                value,
+                container_type=list[Any] if origin is list else Sequence[Any],
+                meta=meta,
+                strict_mode=strict_mode,
+                rebuild=list if isinstance(value, list) else tuple,
+            )
+
+    if origin in (dict, Mapping) and isinstance(value, Mapping):
+        args = get_args(base)
+        if len(args) == 2:
+            if meta:
+                container_tp = dict[Any, Any] if origin is dict else Mapping[Any, Any]
+                _validate_outer_container(container_tp, meta, value, strict_mode)
+            changed = False
+            out_dict: dict[Any, Any] = {}
+            for k, v in value.items():
+                vk = _validate_field_value(args[0], (), k, strict_mode=strict_mode)
+                vv = _validate_field_value(args[1], (), v, strict_mode=strict_mode)
+                if vk is not k or vv is not v:
+                    changed = True
+                out_dict[vk] = vv
+            return out_dict if changed else value
+
+    if origin is tuple and isinstance(value, tuple):
+        args = get_args(base)
+        if len(args) == 2 and args[1] is Ellipsis:
+            return _validate_elements(
+                [args[0]] * len(value),
+                value,
+                container_type=tuple[Any, ...],
+                meta=meta,
+                strict_mode=strict_mode,
+                rebuild=tuple,
+            )
+        if args and len(args) == len(value):
+            return _validate_elements(
+                args,
+                value,
+                container_type=tuple[Any, ...],
+                meta=meta,
+                strict_mode=strict_mode,
+                rebuild=tuple,
+            )
+
+    if origin in (set, frozenset) and isinstance(value, origin):
+        args = get_args(base)
+        if len(args) == 1:
+            return _validate_elements(
+                [args[0]] * len(value),
+                value,
+                container_type=set[Any] if origin is set else frozenset[Any],
+                meta=meta,
+                strict_mode=strict_mode,
+                rebuild=origin,
+            )
+
+    full: Any = Annotated[(base, *meta)] if meta else base
+    if _is_model_dc_or_typeddict(full):
+        return TypeAdapter(full).validate_python(value)
+    return TypeAdapter(
+        full, config=ConfigDict(arbitrary_types_allowed=True, strict=strict_mode)
+    ).validate_python(value)
+
+
+def _validate_and_reconcile_field(
+    ann: Any,
+    metadata: Iterable[Any],
+    expected_val: Any,
+    *,
+    shared_ids: set[int],
+    path: str,
+    label: str,
+    strict_mode: bool = False,
+) -> Any:
+    try:
+        validated_val = _validate_field_value(
+            ann, metadata, expected_val, strict_mode=strict_mode
+        )
+    except ValidationError as exc:
+        raise CodecError(f"{label} at {path}: {exc}") from exc
+    if shared_ids:
+        return _reconcile_shared(expected_val, validated_val, shared_ids, path)
+    return validated_val
+
+
+def _check_strict_pydantic(
+    value: BaseModel, cls: type[BaseModel], type_str: str, path: str
+) -> None:
+    if cls.__new__ not in (BaseModel.__new__, object.__new__):
+        raise CodecError(
+            f"Pydantic model {type_str} at {path} defines custom __new__ "
+            "and cannot be faithfully restored in strict encoding."
+        )
+    extra_attrs = set(value.__dict__) - set(cls.model_fields)
+    if extra_attrs:
+        raise CodecError(
+            f"Pydantic model {type_str} at {path} has undeclared instance "
+            f"attributes {sorted(extra_attrs)} that cannot be preserved in strict encoding."
+        )
+    missing_fields = [name for name in cls.model_fields if name not in value.__dict__]
+    if missing_fields:
+        raise CodecError(
+            f"Pydantic model {type_str} at {path} is missing declared fields "
+            f"{missing_fields} in strict encoding."
+        )
+    priv_actual = value.__pydantic_private__
+    priv_defs = cls.__private_attributes__
+    if priv_actual:
+        for priv_name, priv_val in priv_actual.items():
+            priv_info = priv_defs.get(priv_name)
+            if priv_info is None:
+                raise CodecError(
+                    f"Pydantic model {type_str} at {path} has undeclared private "
+                    f"attribute {priv_name!r} that cannot be preserved in strict encoding."
+                )
+            expected_default: Any = _MISSING
+            if priv_info.default is not PydanticUndefined:
+                expected_default = priv_info.default
+            elif priv_info.default_factory is not None:
+                try:
+                    expected_default = priv_info.default_factory()
+                except Exception as exc:
+                    raise CodecError(
+                        f"Pydantic model {type_str} at {path} has private attribute "
+                        f"{priv_name!r} whose default_factory cannot be verified "
+                        "in strict encoding."
+                    ) from exc
+            if (
+                expected_default is _MISSING
+                or type(priv_val) is not type(expected_default)
+                or priv_val != expected_default
+            ):
+                raise CodecError(
+                    f"Pydantic model {type_str} at {path} has non-default private "
+                    f"attribute {priv_name!r} that cannot be preserved in strict encoding."
+                )
+    for priv_name, priv_info in priv_defs.items():
+        if (
+            priv_info.default is not PydanticUndefined
+            or priv_info.default_factory is not None
+        ) and (priv_actual is None or priv_name not in priv_actual):
+            raise CodecError(
+                f"Pydantic model {type_str} at {path} is missing defaulted private "
+                f"attribute {priv_name!r} and cannot be faithfully restored in strict encoding."
+            )
+
+
+def _check_strict_dataclass(
+    value: Any, cls: type[Any], type_str: str, path: str
+) -> None:
+    if cls.__new__ is not object.__new__:
+        raise CodecError(
+            f"Dataclass {type_str} at {path} defines custom __new__ "
+            "and cannot be faithfully restored in strict encoding."
+        )
+    declared = {f.name for f in dataclasses.fields(cls)}
+    undeclared: set[str] = set()
+    if hasattr(value, "__dict__"):
+        undeclared.update(set(value.__dict__) - declared)
+    for base in cls.__mro__:
+        slots = getattr(base, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot_name in slots:
+            if (
+                slot_name not in ("__dict__", "__weakref__")
+                and slot_name not in declared
+                and hasattr(value, slot_name)
+            ):
+                undeclared.add(slot_name)
+    if undeclared:
+        raise CodecError(
+            f"Dataclass {type_str} at {path} has undeclared instance attributes "
+            f"{sorted(undeclared)} that cannot be preserved in strict encoding."
+        )
 
 
 def _is_valid_dotted_ident(text: str) -> bool:
@@ -339,9 +787,9 @@ def _reconcile_shared(
             raise CodecError(
                 f"Validation changed dict keys at {path}; cannot preserve shared reference."
             )
-        for k in expected:
+        for idx, k in enumerate(expected):
             actual[k] = _reconcile_shared(
-                expected[k], actual[k], shared_ids, f"{path}[{k!r}]"
+                expected[k], actual[k], shared_ids, _dict_value_path(path, k, idx)
             )
         return actual
     if isinstance(expected, BaseModel):
@@ -448,6 +896,9 @@ class DefaultCodec:
                 )
             return
 
+        if obj_id in state.failed_custom:
+            return
+
         if _is_trackable_ref(value):
             if obj_id in state.counts:
                 state.counts[obj_id] += 1
@@ -462,12 +913,13 @@ class DefaultCodec:
                 for idx, item in enumerate(value):
                     self._scan_refs(item, f"{path}[{idx}]", state)
             elif obj_type is dict or isinstance(value, MappingProxyType):
-                for k, v in value.items():
-                    self._scan_refs(k, f"{path}.<key:{k!r}>", state)
-                    self._scan_refs(v, f"{path}[{k!r}]", state)
+                for idx, (k, v) in enumerate(value.items()):
+                    self._scan_refs(k, _dict_key_path(path, k, idx), state)
+                    self._scan_refs(v, _dict_value_path(path, k, idx), state)
             elif isinstance(value, BaseModel):
                 for name in type(value).model_fields:
-                    self._scan_refs(getattr(value, name), f"{path}.{name}", state)
+                    if name in value.__dict__:
+                        self._scan_refs(value.__dict__[name], f"{path}.{name}", state)
                 if value.model_extra:
                     for name, extra_val in value.model_extra.items():
                         self._scan_refs(extra_val, f"{path}.{name}", state)
@@ -486,6 +938,8 @@ class DefaultCodec:
                             f"to_dict() failed for {_type_path(type(value))} "
                             f"at {path}: {exc}"
                         ) from exc
+                    state.counts.pop(obj_id, None)
+                    state.failed_custom.add(obj_id)
                     return
                 if not isinstance(raw, Mapping):
                     if state.strict:
@@ -493,6 +947,8 @@ class DefaultCodec:
                             f"to_dict() for {_type_path(type(value))} at {path} "
                             f"must return a mapping, got {type(raw).__name__}."
                         )
+                    state.counts.pop(obj_id, None)
+                    state.failed_custom.add(obj_id)
                     return
                 raw_to_scan = (
                     raw
@@ -504,6 +960,15 @@ class DefaultCodec:
                 self._scan_refs(raw_to_scan, f"{path}.to_dict()", state)
         finally:
             state.ancestors.discard(obj_id)
+
+    @staticmethod
+    def _alloc_ref(obj_id: int, state: _EncodeState) -> int | None:
+        if state.counts.get(obj_id, 0) > 1:
+            ref_id = state.next_ref_id
+            state.next_ref_id += 1
+            state.emitted[obj_id] = ref_id
+            return ref_id
+        return None
 
     def _encode_node(self, value: Any, path: str, state: _EncodeState) -> Any:
         # 1. Primitive & enum scalars (check bool before int; Enum before int/str).
@@ -571,18 +1036,13 @@ class DefaultCodec:
         if obj_id in state.emitted:
             return {_MARKER: "ref", "id": state.emitted[obj_id]}
 
-        ref_id: int | None = None
-        if state.counts.get(obj_id, 0) > 1:
-            ref_id = state.next_ref_id
-            state.next_ref_id += 1
-            state.emitted[obj_id] = ref_id
-
         state.ancestors.add(obj_id)
         try:
             obj_type = type(value)
 
             # 3. Built-in containers.
             if obj_type is list:
+                ref_id = self._alloc_ref(obj_id, state)
                 items = [
                     self._encode_node(item, f"{path}[{idx}]", state)
                     for idx, item in enumerate(value)
@@ -601,6 +1061,7 @@ class DefaultCodec:
                 }
 
             if obj_type is set:
+                ref_id = self._alloc_ref(obj_id, state)
                 encoded_set: dict[str, Any] = {
                     _MARKER: "set",
                     "items": [
@@ -622,23 +1083,24 @@ class DefaultCodec:
                 }
 
             if obj_type is dict or isinstance(value, MappingProxyType):
+                ref_id = self._alloc_ref(obj_id, state)
                 if (
                     ref_id is None
                     and all(type(k) is str for k in value)
                     and _MARKER not in value
                 ):
                     return {
-                        k: self._encode_node(v, f"{path}[{k!r}]", state)
-                        for k, v in value.items()
+                        k: self._encode_node(v, _dict_value_path(path, k, idx), state)
+                        for idx, (k, v) in enumerate(value.items())
                     }
                 encoded_dict: dict[str, Any] = {
                     _MARKER: "dict",
                     "items": [
                         [
-                            self._encode_node(k, f"{path}.<key:{k!r}>", state),
-                            self._encode_node(v, f"{path}[{k!r}]", state),
+                            self._encode_node(k, _dict_key_path(path, k, idx), state),
+                            self._encode_node(v, _dict_value_path(path, k, idx), state),
                         ]
-                        for k, v in value.items()
+                        for idx, (k, v) in enumerate(value.items())
                     ],
                 }
                 if ref_id is not None:
@@ -648,18 +1110,23 @@ class DefaultCodec:
             # 4. Pydantic BaseModel (read raw field references directly, never model_dump).
             if isinstance(value, BaseModel):
                 cls = type(value)
-                type_str = (
-                    _check_locatable(cls, path) if state.strict else _type_path(cls)
-                )
+                if state.strict:
+                    type_str = _check_locatable(cls, path)
+                    _check_strict_pydantic(value, cls, type_str, path)
+                else:
+                    type_str = _type_path(cls)
+                ref_id = self._alloc_ref(obj_id, state)
                 envelope: dict[str, Any] = {
                     _MARKER: "pydantic",
                     "type": type_str,
                     "fields": {
                         name: self._encode_node(
-                            getattr(value, name), f"{path}.{name}", state
+                            value.__dict__[name], f"{path}.{name}", state
                         )
                         for name in cls.model_fields
+                        if name in value.__dict__
                     },
+                    "fields_set": sorted(value.model_fields_set),
                 }
                 if value.model_extra:
                     envelope["extra"] = {
@@ -673,9 +1140,12 @@ class DefaultCodec:
             # 5. Dataclass instances (read raw attributes directly, never asdict).
             if dataclasses.is_dataclass(value) and not isinstance(value, type):
                 cls = type(value)
-                type_str = (
-                    _check_locatable(cls, path) if state.strict else _type_path(cls)
-                )
+                if state.strict:
+                    type_str = _check_locatable(cls, path)
+                    _check_strict_dataclass(value, cls, type_str, path)
+                else:
+                    type_str = _type_path(cls)
+                ref_id = self._alloc_ref(obj_id, state)
                 envelope = {
                     _MARKER: "dataclass",
                     "type": type_str,
@@ -715,6 +1185,7 @@ class DefaultCodec:
                         "type": type_str,
                         "reason": "to_dict() failed or returned non-mapping",
                     }
+                ref_id = self._alloc_ref(obj_id, state)
                 envelope = {
                     _MARKER: "custom",
                     "type": type_str,
@@ -750,19 +1221,8 @@ class DefaultCodec:
 
     def decode(self, value: Any, as_type: Any = None) -> Any:
         """Decode encoded or plain JSON ``value`` back to native Python values."""
-        return self._decode_node(value, as_type, "$", _DecodeState())
-
-    @staticmethod
-    def _register_ref(
-        node: Mapping[str, Any], obj: Any, state: _DecodeState, path: str
-    ) -> Any:
-        if "id" in node:
-            ref_id = node["id"]
-            if type(ref_id) is not int or ref_id in state.refs:
-                raise CodecError(f"Invalid or duplicate ref id {ref_id!r} at {path}.")
-            state.refs[ref_id] = obj
-            state.shared_ids.add(id(obj))
-        return obj
+        state = _DecodeState(defs=_index_defs(value))
+        return self._decode_node(value, as_type, "$", state)
 
     def _resolve_trusted_class(
         self, type_str: Any, expected_kind: str, path: str
@@ -894,8 +1354,8 @@ class DefaultCodec:
             ]
         if isinstance(value, Mapping):
             return {
-                k: self._decode_node(v, None, f"{path}[{k!r}]", state)
-                for k, v in value.items()
+                k: self._decode_node(v, None, _dict_value_path(path, k, idx), state)
+                for idx, (k, v) in enumerate(value.items())
             }
         raise CodecError(
             f"Unexpected non-JSON value of type {type(value).__name__} at {path}."
@@ -908,13 +1368,58 @@ class DefaultCodec:
 
         if tag == "ref":
             ref_id = node.get("id")
-            if type(ref_id) is not int or ref_id not in state.refs:
-                raise CodecError(f"Unresolved reference id {ref_id!r} at {path}.")
-            target = state.refs[ref_id]
+            if type(ref_id) is not int:
+                raise CodecError(f"Invalid reference id {ref_id!r} at {path}.")
+            if ref_id in state.resolving:
+                raise CodecError(f"Cyclic reference id {ref_id!r} at {path}.")
+            if ref_id in state.resolved:
+                target = state.resolved[ref_id]
+            else:
+                entry = state.defs.get(ref_id)
+                if entry is None:
+                    raise CodecError(f"Unresolved reference id {ref_id!r} at {path}.")
+                def_node, def_path = entry
+                target = self._decode_tagged(def_node, None, def_path, state)
             if as_type is not None:
                 self._check_decoded_against_as_type(target, as_type, path)
             return target
 
+        own_ref_id: int | None = None
+        if "id" in node:
+            if tag not in _REF_DEFINING_TAGS:
+                raise CodecError(f"Unexpected ref id on {tag!r} node at {path}.")
+            raw_id = node["id"]
+            if type(raw_id) is not int:
+                raise CodecError(f"Invalid ref id {raw_id!r} at {path}.")
+            if raw_id in state.resolved:
+                target = state.resolved[raw_id]
+                if as_type is not None:
+                    self._check_decoded_against_as_type(target, as_type, path)
+                return target
+            if raw_id in state.resolving:
+                raise CodecError(f"Cyclic reference id {raw_id!r} at {path}.")
+            own_ref_id = raw_id
+            state.resolving.add(own_ref_id)
+
+        try:
+            decoded = self._decode_tagged_body(tag, node, as_type, path, state)
+        finally:
+            if own_ref_id is not None:
+                state.resolving.discard(own_ref_id)
+
+        if own_ref_id is not None:
+            state.resolved[own_ref_id] = decoded
+            state.shared_ids.add(id(decoded))
+        return decoded
+
+    def _decode_tagged_body(
+        self,
+        tag: Any,
+        node: Mapping[str, Any],
+        as_type: Any,
+        path: str,
+        state: _DecodeState,
+    ) -> Any:
         if tag == "degraded":
             if as_type is not None and as_type is not DegradedValue:
                 raise CodecError(
@@ -929,7 +1434,7 @@ class DefaultCodec:
         if tag in ("enum", "pydantic", "dataclass", "custom"):
             cls = (
                 self._match_explicit_class(node.get("type"), as_type, tag, path)
-                if as_type is not None
+                if as_type is not None and as_type is not Any
                 else self._resolve_trusted_class(node.get("type"), tag, path)
             )
             if tag == "enum":
@@ -954,25 +1459,23 @@ class DefaultCodec:
                     f"Custom payload data for {_type_path(cls)} at {path} must be a mapping."
                 )
             try:
-                instance = cls.from_dict(
+                return cls.from_dict(
                     raw_data if type(raw_data) is dict else dict(raw_data)
                 )
             except Exception as exc:
                 raise CodecError(
                     f"from_dict() failed for {_type_path(cls)} at {path}: {exc}"
                 ) from exc
-            return self._register_ref(node, instance, state, path)
 
         decoded: Any
         if tag == "list":
             raw_items = node.get("items")
             if not isinstance(raw_items, list):
                 raise CodecError(f"Invalid list payload at {path}.")
-            result_list = [
+            decoded = [
                 self._decode_node(item, None, f"{path}[{idx}]", state)
                 for idx, item in enumerate(raw_items)
             ]
-            decoded = self._register_ref(node, result_list, state, path)
         elif tag == "tuple":
             raw_items = node.get("items")
             if not isinstance(raw_items, list):
@@ -985,11 +1488,10 @@ class DefaultCodec:
             raw_items = node.get("items")
             if not isinstance(raw_items, list):
                 raise CodecError(f"Invalid set payload at {path}.")
-            result_set = {
+            decoded = {
                 self._decode_node(item, None, f"{path}[{idx}]", state)
                 for idx, item in enumerate(raw_items)
             }
-            decoded = self._register_ref(node, result_set, state, path)
         elif tag == "frozenset":
             raw_items = node.get("items")
             if not isinstance(raw_items, list):
@@ -1007,9 +1509,11 @@ class DefaultCodec:
                 if not isinstance(pair, list) or len(pair) != 2:
                     raise CodecError(f"Invalid dict item at {path}[{idx}].")
                 dk = self._decode_node(pair[0], None, f"{path}[{idx}].key", state)
-                dv = self._decode_node(pair[1], None, f"{path}[{dk!r}]", state)
+                dv = self._decode_node(
+                    pair[1], None, _dict_value_path(path, dk, idx), state
+                )
                 result_dict[dk] = dv
-            decoded = self._register_ref(node, result_dict, state, path)
+            decoded = result_dict
         elif tag == "float":
             raw_val = node.get("value")
             if not isinstance(raw_val, str) or raw_val not in _NON_FINITE_FLOATS:
@@ -1086,46 +1590,90 @@ class DefaultCodec:
         raw_fields = node.get("fields")
         if not isinstance(raw_fields, Mapping):
             raise CodecError(f"Invalid Pydantic fields payload at {path}.")
-        decoded_fields: dict[str, Any] = {
-            name: self._decode_node(val, None, f"{path}.{name}", state)
-            for name, val in raw_fields.items()
-        }
+        extra_policy = cls.model_config.get("extra", "ignore")
+        strict_mode = bool(cls.model_config.get("strict", False))
+
+        decoded_fields: dict[str, Any] = {}
+        decoded_extra: dict[str, Any] = {}
+        for name, val in raw_fields.items():
+            if not isinstance(name, str):
+                raise CodecError(f"Invalid Pydantic field name at {path}.")
+            decoded_val = self._decode_node(val, None, f"{path}.{name}", state)
+            if name in cls.model_fields:
+                decoded_fields[name] = decoded_val
+            elif extra_policy == "forbid":
+                raise CodecError(
+                    f"Extra field {name!r} is forbidden for {_type_path(cls)} at {path}."
+                )
+            elif extra_policy == "allow":
+                decoded_extra[name] = decoded_val
+
         raw_extra = node.get("extra")
         if raw_extra is not None:
             if not isinstance(raw_extra, Mapping):
                 raise CodecError(f"Invalid Pydantic extra payload at {path}.")
             for name, val in raw_extra.items():
-                decoded_fields[name] = self._decode_node(
-                    val, None, f"{path}.{name}", state
+                if not isinstance(name, str):
+                    raise CodecError(f"Invalid Pydantic extra field name at {path}.")
+                if name in cls.model_fields:
+                    raise CodecError(
+                        f"Extra field {name!r} collides with declared field on "
+                        f"{_type_path(cls)} at {path}."
+                    )
+                decoded_val = self._decode_node(val, None, f"{path}.{name}", state)
+                if extra_policy == "forbid":
+                    raise CodecError(
+                        f"Extra field {name!r} is forbidden for {_type_path(cls)} at {path}."
+                    )
+                if extra_policy == "allow":
+                    decoded_extra[name] = decoded_val
+
+        final_fields: dict[str, Any] = {}
+        for name, field_info in cls.model_fields.items():
+            if name in decoded_fields:
+                final_fields[name] = _validate_and_reconcile_field(
+                    field_info.annotation,
+                    field_info.metadata,
+                    decoded_fields[name],
+                    shared_ids=state.shared_ids,
+                    path=f"{path}.{name}",
+                    label=f"Pydantic validation failed for {_type_path(cls)}",
+                    strict_mode=strict_mode,
                 )
+            else:
+                if field_info.is_required():
+                    raise CodecError(
+                        f"Missing required field {name!r} for {_type_path(cls)} at {path}."
+                    )
+                final_fields[name] = field_info.get_default(call_default_factory=True)
+
+        if "fields_set" in node:
+            raw_fields_set = node["fields_set"]
+            if not isinstance(raw_fields_set, list) or not all(
+                type(item) is str for item in raw_fields_set
+            ):
+                raise CodecError(
+                    f"Invalid Pydantic fields_set payload for {_type_path(cls)} at {path}."
+                )
+            valid_names = set(cls.model_fields) | set(decoded_extra)
+            unknown_set = [n for n in raw_fields_set if n not in valid_names]
+            if unknown_set:
+                raise CodecError(
+                    f"Unknown field names {unknown_set} in fields_set for "
+                    f"{_type_path(cls)} at {path}."
+                )
+            restored_fields_set = set(raw_fields_set)
+        else:
+            restored_fields_set = set(decoded_fields) | set(decoded_extra)
 
         try:
-            validated = cls.model_validate(decoded_fields, by_name=True)
-        except ValidationError as exc:
+            return cls.model_construct(
+                _fields_set=restored_fields_set, **final_fields, **decoded_extra
+            )
+        except Exception as exc:
             raise CodecError(
-                f"Pydantic validation failed for {_type_path(cls)} at {path}: {exc}"
+                f"Failed to restore Pydantic model {_type_path(cls)} at {path}: {exc}"
             ) from exc
-
-        if state.shared_ids:
-            for name, expected_val in decoded_fields.items():
-                if name in cls.model_fields:
-                    actual_val = getattr(validated, name)
-                    reconciled = _reconcile_shared(
-                        expected_val, actual_val, state.shared_ids, f"{path}.{name}"
-                    )
-                    if reconciled is not actual_val:
-                        object.__setattr__(validated, name, reconciled)
-                elif (
-                    validated.model_extra is not None and name in validated.model_extra
-                ):
-                    actual_val = validated.model_extra[name]
-                    reconciled = _reconcile_shared(
-                        expected_val, actual_val, state.shared_ids, f"{path}.{name}"
-                    )
-                    if reconciled is not actual_val:
-                        validated.model_extra[name] = reconciled
-
-        return self._register_ref(node, validated, state, path)
 
     def _decode_dataclass(
         self, cls: type[Any], node: Mapping[str, Any], path: str, state: _DecodeState
@@ -1133,38 +1681,53 @@ class DefaultCodec:
         raw_fields = node.get("fields")
         if not isinstance(raw_fields, Mapping):
             raise CodecError(f"Invalid dataclass fields payload at {path}.")
-        decoded_fields: dict[str, Any] = {
-            name: self._decode_node(val, None, f"{path}.{name}", state)
-            for name, val in raw_fields.items()
-        }
         dc_fields = {f.name: f for f in dataclasses.fields(cls)}
-        init_kwargs = {
-            name: val
-            for name, val in decoded_fields.items()
-            if name in dc_fields and dc_fields[name].init
-        }
+        decoded_fields: dict[str, Any] = {}
+        for name, val in raw_fields.items():
+            if not isinstance(name, str) or name not in dc_fields:
+                raise CodecError(
+                    f"Unknown field {name!r} for dataclass {_type_path(cls)} at {path}."
+                )
+            decoded_fields[name] = self._decode_node(val, None, f"{path}.{name}", state)
+
         try:
-            instance = cls(**init_kwargs)
+            type_hints = get_type_hints(cls, include_extras=True)
+        except (NameError, TypeError, AttributeError):
+            type_hints = {}
+
+        try:
+            instance = object.__new__(cls)
         except Exception as exc:
             raise CodecError(
-                f"Failed to construct dataclass {_type_path(cls)} at {path}: {exc}"
+                f"Failed to allocate dataclass {_type_path(cls)} at {path}: {exc}"
             ) from exc
 
-        for name, val in decoded_fields.items():
-            if name in dc_fields and not dc_fields[name].init:
-                object.__setattr__(instance, name, val)
-
-        if state.shared_ids:
-            for name, expected_val in decoded_fields.items():
-                if name in dc_fields and hasattr(instance, name):
-                    actual_val = getattr(instance, name)
-                    reconciled = _reconcile_shared(
-                        expected_val, actual_val, state.shared_ids, f"{path}.{name}"
+        for f in dataclasses.fields(cls):
+            if f.name in decoded_fields:
+                expected_val = decoded_fields[f.name]
+                validated_val = (
+                    _validate_and_reconcile_field(
+                        type_hints[f.name],
+                        (),
+                        expected_val,
+                        shared_ids=state.shared_ids,
+                        path=f"{path}.{f.name}",
+                        label=f"Dataclass validation failed for {_type_path(cls)}",
                     )
-                    if reconciled is not actual_val:
-                        object.__setattr__(instance, name, reconciled)
-
-        return self._register_ref(node, instance, state, path)
+                    if f.name in type_hints
+                    else expected_val
+                )
+                object.__setattr__(instance, f.name, validated_val)
+            elif f.default is not dataclasses.MISSING:
+                object.__setattr__(instance, f.name, f.default)
+            elif f.default_factory is not dataclasses.MISSING:
+                object.__setattr__(instance, f.name, f.default_factory())
+            elif f.init:
+                raise CodecError(
+                    f"Missing required field {f.name!r} for dataclass "
+                    f"{_type_path(cls)} at {path}."
+                )
+        return instance
 
     def _decode_plain_as_type(
         self, value: Any, as_type: Any, path: str, state: _DecodeState
@@ -1346,52 +1909,17 @@ class DefaultCodec:
         Raises ``CodecError`` if a cyclic reference, depth beyond ``max_json_view_depth``,
         or expanded node count beyond ``max_json_view_nodes`` is encountered.
         """
-        defs: dict[int, Mapping[str, Any]] = {}
-        self._collect_defs(value, defs)
+        defs = _index_defs(
+            value,
+            max_depth=self._max_json_view_depth,
+            max_nodes=self._max_json_view_nodes,
+        )
         state = _ViewState(
             defs=defs,
             max_depth=self._max_json_view_depth,
             budget=self._max_json_view_nodes,
         )
         return self._project_view(value, 0, state)
-
-    def _collect_defs(self, value: Any, defs: dict[int, Mapping[str, Any]]) -> None:
-        if isinstance(value, list):
-            for item in value:
-                self._collect_defs(item, defs)
-            return
-        if not isinstance(value, Mapping):
-            return
-        if _MARKER not in value:
-            for v in value.values():
-                self._collect_defs(v, defs)
-            return
-
-        tag = value[_MARKER]
-        if tag != "ref" and type(value.get("id")) is int:
-            defs[value["id"]] = value
-        if tag in ("list", "tuple", "set", "frozenset"):
-            items = value.get("items")
-            if isinstance(items, list):
-                for item in items:
-                    self._collect_defs(item, defs)
-        elif tag == "dict":
-            items = value.get("items")
-            if isinstance(items, list):
-                for pair in items:
-                    if isinstance(pair, list) and len(pair) == 2:
-                        self._collect_defs(pair[0], defs)
-                        self._collect_defs(pair[1], defs)
-        elif tag in ("pydantic", "dataclass"):
-            for section in ("fields", "extra"):
-                mapping = value.get(section)
-                if isinstance(mapping, Mapping):
-                    for v in mapping.values():
-                        self._collect_defs(v, defs)
-        elif tag == "custom":
-            self._collect_defs(value.get("data"), defs)
-        elif tag == "enum":
-            self._collect_defs(value.get("value"), defs)
 
     def _project_view(self, value: Any, depth: int, state: _ViewState) -> Any:
         if depth > state.max_depth:
@@ -1415,8 +1943,8 @@ class DefaultCodec:
             )
         if _MARKER not in value:
             return {
-                str(k): self._project_view(v, depth + 1, state)
-                for k, v in value.items()
+                _safe_view_key(k, idx): self._project_view(v, depth + 1, state)
+                for idx, (k, v) in enumerate(value.items())
             }
 
         tag = value[_MARKER]
@@ -1426,7 +1954,8 @@ class DefaultCodec:
                 raise CodecError(f"Unresolved reference id {ref_id!r} in json_view.")
             if ref_id in state.active_refs:
                 raise CodecError(f"Cyclic reference id {ref_id!r} in json_view.")
-            return self._project_view(state.defs[ref_id], depth + 1, state)
+            def_node, _ = state.defs[ref_id]
+            return self._project_view(def_node, depth + 1, state)
 
         own_ref_id = value.get("id") if type(value.get("id")) is int else None
         if own_ref_id is not None:
@@ -1493,13 +2022,15 @@ class DefaultCodec:
             if not isinstance(fields_map, Mapping):
                 raise CodecError(f"Invalid {tag} fields payload in json_view.")
             projected: dict[str, Any] = {
-                str(k): self._project_view(v, depth + 1, state)
-                for k, v in fields_map.items()
+                _safe_view_key(k, idx): self._project_view(v, depth + 1, state)
+                for idx, (k, v) in enumerate(fields_map.items())
             }
             extra_map = value.get("extra")
             if isinstance(extra_map, Mapping):
-                for k, v in extra_map.items():
-                    projected[str(k)] = self._project_view(v, depth + 1, state)
+                for idx, (k, v) in enumerate(extra_map.items()):
+                    projected[_safe_view_key(k, idx)] = self._project_view(
+                        v, depth + 1, state
+                    )
             return projected
 
         if tag == "custom":

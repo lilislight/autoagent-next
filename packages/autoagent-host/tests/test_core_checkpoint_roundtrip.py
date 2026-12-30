@@ -474,3 +474,105 @@ async def test_save_context_false_does_not_trim_checkpoint_and_opaque_fails_stri
             "cp-invalid", inv_bad.checkpoint(), codec=codec
         )
     assert await storage.get_checkpoint("cp-invalid") is None
+
+
+# ---------------------------------------------------------------------------
+# 6. P1-01 Regression: JSON key reordering (sort_keys=True) preserves shared refs
+# ---------------------------------------------------------------------------
+
+
+async def test_p1_01_core_checkpoint_shared_refs_survive_sorted_json_keys() -> None:
+    def suspend_with_shared(history: list[str]) -> Suspension:
+        return RuntimeAPI.current().suspend(request="append-item", output=history)
+
+    def append_in_continuation(history: list[str], extra: str) -> list[str]:
+        history.append(extra)
+        return list(history)
+
+    wf = Workflow(
+        id="cp-shared-sorted-keys",
+        version="1.0",
+        nodes=(
+            Node(
+                "exit",
+                Operator(
+                    "shared",
+                    suspend_with_shared,
+                    continuations={"append": append_in_continuation},
+                ),
+            ),
+        ),
+        edges=(),
+    )
+    ir = WorkflowCompiler().compile(wf)
+    storage = MemoryStorage()
+    codec = DefaultCodec()
+
+    # 1. Direct resident baseline with context keys ordered z before a.
+    res_history = ["seed"]
+    inv_resident = Invocation(
+        ir, input=res_history, context={"z": res_history, "a": res_history}
+    )
+    r_susp = await inv_resident.run()
+    assert r_susp.state.status == "suspended"
+    [r_sid] = r_susp.state.suspensions
+    r_final = await inv_resident.resume({r_sid: "from-resume"})
+    assert r_final.state.status == "completed"
+    assert dict(r_final.outputs) == {"exit": ["seed", "from-resume"]}
+    assert r_final.context["a"] is r_final.context["z"]
+    assert r_final.context["a"] == ["seed", "from-resume"]
+
+    # 2. Checkpoint -> strict encode -> json.dumps(sort_keys=True) -> MemoryStorage ->
+    # decode -> Core Invocation.from_checkpoint -> resume.
+    cp_history = ["seed"]
+    inv_cp = Invocation(
+        ir, input=cp_history, context={"z": cp_history, "a": cp_history}
+    )
+    c_susp = await inv_cp.run()
+    assert c_susp.state.status == "suspended"
+    [c_sid] = c_susp.state.suspensions
+
+    native_cp = inv_cp.checkpoint()
+    encoded = codec.encode(native_cp, strict=True)
+    # Sorting JSON keys places context["a"] (the ref) BEFORE context["z"] (the definition).
+    sorted_wire = json.loads(json.dumps(encoded, sort_keys=True, allow_nan=False))
+
+    record = CheckpointRecord(
+        checkpoint_id="cp-sorted-1",
+        invocation_id=native_cp["invocation_id"],
+        workflow_id=native_cp["workflow_id"],
+        workflow_version=native_cp["workflow_version"],
+        status=native_cp["status"],
+        checkpoint=sorted_wire,
+        created_at=2000,
+    )
+    await storage.save_checkpoint(record)
+    loaded = await storage.get_checkpoint("cp-sorted-1")
+    assert loaded is not None
+
+    decoded_cp = codec.decode(loaded.checkpoint)
+    assert decoded_cp["context"]["a"] is decoded_cp["context"]["z"]
+    assert decoded_cp["context"]["a"] is decoded_cp["waiting"][c_sid]["output"]
+
+    # Mutate one reference and verify visibility through the other before Core recovery.
+    decoded_cp["context"]["a"].append("probe")
+    assert decoded_cp["context"]["z"] == ["seed", "probe"]
+    assert decoded_cp["waiting"][c_sid]["output"] == ["seed", "probe"]
+    decoded_cp["context"]["a"].pop()
+
+    restored = Invocation.from_checkpoint(ir, decoded_cp)
+    c_final = await restored.resume({c_sid: "from-resume"})
+
+    assert c_final.state.status == "completed"
+    assert (
+        dict(c_final.outputs)
+        == dict(r_final.outputs)
+        == {"exit": ["seed", "from-resume"]}
+    )
+    assert c_final.context["a"] is c_final.context["z"]
+    assert (
+        c_final.context["a"]
+        == c_final.context["z"]
+        == r_final.context["a"]
+        == ["seed", "from-resume"]
+    )
