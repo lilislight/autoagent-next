@@ -962,3 +962,60 @@ def test_codec_cycles_and_point_in_time_isolation() -> None:
     assert d2 == {"items": [1, 2, 3], "nested": {"count": 2}}
     d1["items"].append(999)
     assert codec.decode(_json_roundtrip(snap1))["items"] == [1, 2]
+
+
+def test_codec_on_demand_trusted_import_and_custom_codec_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Create an unloaded module on disk to verify on-demand import ONLY for trusted_modules.
+    mod_name = "trusted_on_demand_test_mod"
+    mod_file = tmp_path / f"{mod_name}.py"
+    mod_file.write_text(
+        "from dataclasses import dataclass\n\n"
+        "@dataclass\n"
+        "class DynamicRecord:\n"
+        "    name: str\n"
+        "    count: int\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+    payload = {
+        "__aa__": "dataclass",
+        "type": f"{mod_name}:DynamicRecord",
+        "fields": {"name": "alpha", "count": 7},
+    }
+
+    # Untrusted codec MUST NOT import the module.
+    with pytest.raises(CodecError, match="Untrusted type"):
+        DefaultCodec().decode(payload)
+    assert mod_name not in sys.modules
+
+    # Trusted codec imports on demand and restores the dataclass cleanly.
+    trusted_codec = DefaultCodec(trusted_modules=(mod_name,))
+    try:
+        restored = trusted_codec.decode(payload)
+        assert mod_name in sys.modules
+        assert restored.name == "alpha"
+        assert restored.count == 7
+    finally:
+        sys.modules.pop(mod_name, None)
+
+    # Custom Codec implementation can replace DefaultCodec seamlessly.
+    class _PrefixCodec:
+        def encode(self, value: Any, *, strict: bool = False) -> Any:
+            return {"custom_encoded": value, "strict": strict}
+
+        def decode(self, value: Any, as_type: Any = None) -> Any:
+            return value["custom_encoded"]
+
+        def json_view(self, value: Any) -> Any:
+            return value["custom_encoded"]
+
+    custom = _PrefixCodec()
+    ev = UserEvent("inv-c", 1, 100, "ping", {"hello": "world"}, persist=True)
+    rec = UserEventRecord.from_core(ev, codec=custom)
+    assert rec.data == {"custom_encoded": {"hello": "world"}, "strict": False}
+    assert custom.decode(rec.data) == {"hello": "world"}
+    assert custom.json_view(rec.data) == {"hello": "world"}
