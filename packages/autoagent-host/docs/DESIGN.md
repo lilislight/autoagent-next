@@ -28,7 +28,7 @@ Host 在逻辑上收敛为四块高内聚组件：
 ## 3. Storage 与 Events
 
 - Storage 属于 Host Package 内部，保持可独立使用，不另建 Storage Package。
-- 默认 MemoryStorage，历史标准记录默认保留，不自动删除；这不等于保留全部终态 Invocation 对象或 Core 中间状态。
+- 沿用默认 MemoryStorage 的总体设计。显式 `storage=None` 可关闭历史存储，保留原生运行路径。已保存历史默认保留，终态 Invocation 驻留与历史保留分开管理。
 - 支持数据库持久化，技术方向为 SQLAlchemy ORM、SQLite 和 PostgreSQL。数据库模式不以完整内存历史为前提；已提交 Event 可以释放其临时内存引用，不依赖 Invocation 进入终态。
 - 运行数据与业务产品数据分离。通用范围为 Workflow 元数据、Invocation 记录、Checkpoint、Runtime Event、User Event、执行结果等。Session、Conversation、用户与 App 数据由上层定义。具体字段和接口待确认。
 - Checkpoint 用于恢复，Runtime Event 用于观测，User Event 用于业务交互；不使用事件历史重建 Core RuntimeState。两种事件保留各自 Core 契约。Checkpoint 由 Host 在稳定边界主动提取，不经过 Event Handler。
@@ -37,7 +37,13 @@ Host 在逻辑上收敛为四块高内聚组件：
 - 上述 Core 接口变更已验收，并经 main `eca12dd941381ff78f6e52a8b0f382b7534ce904` 同步至 host（merge `9e3369599d3e9180048e8e0b31f2ce52553cef8f`）。见 [Core External Interface Simplification](../../autoagent-core/docs/requirements/CORE-EXTERNAL-INTERFACE.md)（同仓 Core 文档位于 `packages/autoagent-core/docs/requirements/`）。
 - Invocation 驻留、待写入数据驻存、历史数据保留是不同问题。Storage 不自行决定何时卸载 Invocation。
 
-待讨论：Memory 事件所有权与编码、数据库 Event 写入与批次模型、缓冲上限及 Backpressure、持久化失败与 flush、实时订阅与历史查询一致性、Checkpoint/Result/Record 的提交边界、数据库连接/事务及扩展方式。未确定具体表结构、接口、默认配置或自动管理策略。
+### 3.1 历史记录与保存选项（HD-014，设计已部分确认）
+
+- MemoryStorage 与 DatabaseStorage 提供相同的数据隔离语义。已保存的内容独立于执行对象和读取方的后续修改。记录可通过明确写入更新。两种实现可采用不同的内部表示。
+- 保留五类逻辑记录。每个 Workflow 版本共享一份 Metadata。每个 Invocation 一条 InvocationRecord，合并基本信息与结果，仅保留最新状态及对应结果；列表使用轻量投影。Checkpoint、RuntimeEvent、UserEvent 各自独立。物理分表留到数据库阶段。
+- 启用 Storage 后必存 Workflow Metadata、Invocation 基本信息和 Errors。在创建 Invocation 时通过 `storage_options` 指定 `StorageOptions`，不提供 Host 级覆盖。Input、Outputs、Result Context 和两类 Event 分别可选，Context 默认关闭。
+- `runtime_event_level` 独立控制 Core 事件详细程度。保存开关只影响对应历史内容。UserEvent 还须满足 DEC-043 的 `event.persist`。禁存临时事件不影响其正常交付、编号或其他记录。
+- 详细规则、待定默认值与后续议题见 [Phase 3](requirements/PHASE3.md)。实时订阅、写入批次、背压、flush 与历史衔接留到 Phase 5。
 
 ## 4. 最新 Core 公共接口约束（2026-12-27 同步基线）
 
@@ -135,7 +141,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 2026-12-17 负责人要求直接重写未验收的 Phase 1.1（HD-009）。Registry 使用简单进程内注册映射，Metadata 优先为普通 JSON 兼容描述数据，语义只读，不建设通用不可变包装、序列化或类型处理框架。查询由一份逻辑 Metadata 派生，不为每个视图或嵌套字段创建专门公开 DTO。旧实现 API/DTO 不构成兼容要求；功能契约不变，具体简化及验收范围以更新后的 PHASE1.1 为准。
 
-2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；完整 Host 与 Storage 集成按 Phase 4.1 进行。
+2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；历史 Metadata 接入按当前路线图 Phase 3 / 4 推进。
 
 ## 8. Host 运行时托管（Phase 2 已确认契约）
 

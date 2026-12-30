@@ -148,3 +148,12 @@ Registry 以简单注册映射为基础，Metadata 优先普通 JSON 兼容结�
 - 前台调用直接遵循 Core。运行中的 respond 和 resume 不受后台槽位限制。取消后台原子恢复入口，仍通过 resume 提供原子恢复。respond 后再 submit 是两次独立操作。
 
 实施与复验以 [Phase 2](requirements/PHASE2.md) 最新条款为准。
+
+## HD-014 — 执行历史与 Invocation 级保存配置
+
+2026-12-30 · Phase 3 部分设计确认，未实施。见 [Phase 3 需求](requirements/PHASE3.md)。
+
+- 同一 Invocation 的基本信息与最新结果具有相同身份，合并为一个逻辑记录。列表按需投影，历史过程和恢复点分别由事件与 Checkpoint 表达。
+- 内存与数据库历史均需隔离后续修改。无需历史的调用方可显式关闭 Storage，继续使用原生对象。存储介质与保存范围分别选择。
+- 同一 Workflow 的调试和普通调用可能需要不同数据量。仅在创建 Invocation 时接受 StorageOptions。Context 常包含临时工作数据或已有 Session 保存的副本，默认不保存。其他可选字段默认值待确认。
+- 生成详细 Trace 与保存 Trace 是独立需求。runtime_event_level 保持独立，事件历史过滤不改变实时消费。Core DEC-043 已提供 UserEvent 逐条声明。
