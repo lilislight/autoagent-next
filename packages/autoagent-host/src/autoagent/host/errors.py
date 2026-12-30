@@ -62,3 +62,7 @@ class InvocationNotFoundError(HostError, LookupError):
     def __init__(self, invocation_id: str) -> None:
         self.invocation_id = invocation_id
         super().__init__(f"Invocation {invocation_id!r} is not hosted by this Host.")
+
+
+class CodecError(HostError, ValueError):
+    """Raised when encoding, decoding, or projecting data violates Codec contracts."""

@@ -1,7 +1,9 @@
 """Worker-local hosting infrastructure for AutoAgent Core."""
 
+from .codec import Codec, DefaultCodec, DegradedValue
 from .errors import (
     AmbiguousWorkflowVersionError,
+    CodecError,
     HostError,
     HostStateError,
     InvocationAlreadyExistsError,
@@ -19,27 +21,67 @@ from .metadata import (
     workflow_graph,
     workflow_summary,
 )
+from .records import (
+    NOT_SAVED,
+    UNSET,
+    UNSPECIFIED,
+    CheckpointRecord,
+    CheckpointSummary,
+    InvocationRecord,
+    InvocationSummary,
+    InvocationUpdate,
+    Page,
+    RuntimeEventRecord,
+    StorageOptions,
+    UserEventRecord,
+    WorkflowRecord,
+    WorkflowSummary,
+    encode_errors,
+    encode_suspensions,
+    should_persist_user_event,
+)
 from .registry import WorkflowRegistry
 
 __version__ = "0.1.0"
 
 __all__ = [
+    "NOT_SAVED",
+    "UNSET",
+    "UNSPECIFIED",
     "AmbiguousWorkflowVersionError",
+    "CheckpointRecord",
+    "CheckpointSummary",
+    "Codec",
+    "CodecError",
+    "DefaultCodec",
     "DefinitionKind",
+    "DegradedValue",
     "Host",
     "HostError",
     "HostStateError",
     "InvocationAlreadyExistsError",
     "InvocationInfo",
     "InvocationNotFoundError",
+    "InvocationRecord",
+    "InvocationSummary",
+    "InvocationUpdate",
+    "Page",
+    "RuntimeEventRecord",
+    "StorageOptions",
+    "UserEventRecord",
     "WorkflowAlreadyRegisteredError",
     "WorkflowNotFoundError",
+    "WorkflowRecord",
     "WorkflowRegistry",
+    "WorkflowSummary",
     "__version__",
+    "encode_errors",
+    "encode_suspensions",
     "extract_workflow_metadata",
     "get_definition",
     "get_entry_input",
     "get_entry_inputs",
+    "should_persist_user_event",
     "workflow_graph",
     "workflow_summary",
 ]

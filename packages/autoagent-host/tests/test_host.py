@@ -2121,7 +2121,6 @@ def test_phase2_non_scope_symbols_not_exported() -> None:
         "Storage",
         "MemoryStorage",
         "DatabaseStorage",
-        "Codec",
         "BackgroundDriveActiveError",
         "HostNotStartedError",
         "HostClosedError",
