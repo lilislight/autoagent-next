@@ -898,7 +898,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
 
     def message(ctx: UserEventContext) -> UserEventSpec:
         contexts.append(ctx)
-        return UserEventSpec("progress", ctx.value)
+        return UserEventSpec("progress", ctx.value, persist=ctx.phase == "call_output")
 
     workflow = Workflow(
         "event-progress",
@@ -927,6 +927,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
         (1, "progress"),
         (2, "progress"),
     ]
+    assert all(event.persist is False for event in first_sink.user)
     accepted = contexts[0]
     assert (accepted.phase, accepted.segment_index, accepted.handler_name) == (
         "responded",
@@ -954,6 +955,7 @@ async def test_load_changes_event_configuration_and_recovers_segment_and_sequenc
     assert final_sink.runtime[0].sequence == first_sink.runtime[-1].sequence + 1
     assert final_sink.user[0].sequence == first_sink.user[-1].sequence + 1
     [last_event] = final_sink.user
+    assert last_event.persist is True
     assert (last_event.invocation_id, last_event.type, last_event.data) == (
         inv.id,
         "progress",

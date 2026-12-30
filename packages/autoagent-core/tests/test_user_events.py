@@ -53,7 +53,7 @@ def scalar(ctx: UserEventContext) -> UserEventSpec:
 def error_message(ctx: UserEventContext) -> UserEventSpec:
     assert isinstance(ctx.value, ErrorInfo)
     assert ctx.unit_index is ctx.attempt is ctx.handler is None
-    return UserEventSpec(ctx.phase, ctx.value.phase)
+    return UserEventSpec(ctx.phase, ctx.value.phase, persist=False)
 
 
 def capture_contexts(
@@ -71,13 +71,17 @@ def test_public_user_event_fields() -> None:
     event = UserEvent(
         invocation_id="inv", sequence=1, timestamp=2, type="notice", data=None
     )
-    assert tuple(field.name for field in fields(spec)) == ("type", "data")
+    assert spec.persist is event.persist is True
+    assert UserEventSpec("notice", None) == spec
+    assert UserEvent("inv", 1, 2, "notice", None) == event
+    assert tuple(field.name for field in fields(spec)) == ("type", "data", "persist")
     assert tuple(field.name for field in fields(event)) == (
         "invocation_id",
         "sequence",
         "timestamp",
         "type",
         "data",
+        "persist",
     )
     assert not hasattr(spec, "__dict__") and not hasattr(event, "__dict__")
     for field in (
@@ -101,6 +105,8 @@ def test_public_user_event_fields() -> None:
     assert not hasattr(spec, "kind") and not hasattr(spec, "payload")
     with pytest.raises(FrozenInstanceError):
         spec.data = "overwritten"
+    with pytest.raises(FrozenInstanceError):
+        event.persist = False
 
 
 class RecordEvents:
@@ -232,13 +238,13 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
             case 2:
                 return UserEventSpec(" ", None)
             case 3:
-                return UserEventSpec("cycle", cycle)
+                return UserEventSpec("cycle", cycle, persist=False)
             case 4:
                 return UserEventSpec("number", float("nan"))
             case 5:
                 raise ValueError("mapping failed")
             case 6:
-                return UserEventSpec("nullable", None)
+                return UserEventSpec("nullable", None, persist=False)
             case _:
                 return UserEventSpec("owned", authored)
 
@@ -262,6 +268,7 @@ async def test_invalid_results_and_ordinary_sink_failures_are_independent(
         (4, "owned"),
     ]
     assert attempts[0].data is cycle
+    assert attempts[0].persist is attempts[2].persist is False
     assert attempts[2].data is None and attempts[3].data is authored
     assert type(attempts[3].data) is dict
     assert "mapping failed" in caplog.text and "delivery failed" in caplog.text
@@ -459,6 +466,78 @@ class Sum:
         return state
 
 
+async def test_transient_stream_deltas_are_delivered_before_persistent_result() -> None:
+    events: list[UserEvent] = []
+
+    def chunks() -> Iterator[int]:
+        yield 2
+        assert len(events) == 1
+        yield 3
+        assert len(events) == 2
+
+    mappers = UserEvents(
+        chunk=lambda ctx: UserEventSpec("message.delta", ctx.value, persist=False),
+        call_output=lambda ctx: UserEventSpec("message.completed", ctx.value),
+    )
+    result = await Invocation(
+        workflow(chunks, stream=Stream(Sum()), user_events=mappers),
+        user_event_handler=events.append,
+    ).run()
+    assert result.outputs == {"exit": 5}
+    assert [(e.sequence, e.type, e.data, e.persist) for e in events] == [
+        (1, "message.delta", 2, False),
+        (2, "message.delta", 3, False),
+        (3, "message.completed", 5, True),
+    ]
+    history = [event for event in events if event.persist]
+    assert [event.sequence for event in history] == [3]
+
+
+async def test_persistence_is_per_event_and_invalid_flags_do_not_advance_sequence(
+    caplog,
+) -> None:
+    class Invalid:
+        def __bool__(self) -> bool:
+            raise AssertionError("Persistence flags must not be coerced.")
+
+    flags = [True, 1, False, 0, None, "false", Invalid(), True]
+
+    def chunks() -> Iterator[int]:
+        yield from range(len(flags))
+
+    def mapper(ctx: UserEventContext) -> UserEventSpec:
+        return UserEventSpec("update", ctx.value, flags[ctx.value])
+
+    events: list[UserEvent] = []
+    result = await Invocation(
+        workflow(
+            chunks,
+            stream=Stream(Sum()),
+            user_events=UserEvents(
+                chunk=mapper,
+                node_output=lambda ctx: UserEventSpec(
+                    "update", ctx.value, persist=False
+                ),
+            ),
+        ),
+        user_event_handler=events.append,
+    ).run()
+    assert result.outputs == {"exit": sum(range(len(flags)))} and not result.errors
+    assert [(e.sequence, e.data, e.persist) for e in events] == [
+        (1, 0, True),
+        (2, 2, False),
+        (3, 7, True),
+        (4, sum(range(len(flags))), False),
+    ]
+    assert (
+        sum(
+            "User Event spec failed" in msg and "persist" in msg
+            for msg in caplog.messages
+        )
+        == 5
+    )
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("values", [[1, 3], []])
 async def test_map_stream_phases(asynchronous, values) -> None:
@@ -554,6 +633,7 @@ async def test_partial_progress_survives_final_failure(failure) -> None:
     if failure in ("aggregation", "output_binding"):
         expected.append(("call_output", 7))
     assert [(e.type, e.data) for e in sink] == [*expected, ("error", failure)]
+    assert sink[-1].persist is False
 
 
 @pytest.mark.parametrize("timeout", [False, True])
