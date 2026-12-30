@@ -48,10 +48,11 @@ Host 在逻辑上收敛为四块高内聚组件：
 
 ### 3.2 Codec 与独立存储契约（HD-015）
 
-- Record 是统一存储模型，与 ORM 和驻留对象分离。单一同步 Codec 提供 `encode(value, *, strict=False)`、`decode(value, as_type=None)`、`json_view(value)`。历史读取保留编码数据，展示无需加载业务类，按需显式解码。可信类型可自动恢复，也可指定目标类型。支持常见原生类型、Pydantic、dataclass 及自定义 to_dict/from_dict，无须逐类注册。
-- 普通历史对不支持的局部值降级。严格编码保留快照的复合键、所需类型和共享引用，无法可靠恢复则明确失败。首版无需支持循环引用。独立编码之间不共享可变快照。
+- Record 是统一存储模型，与 ORM 和驻留对象分离。单一同步 Codec 提供 `encode(value, *, strict=False)`、`decode(value, as_type=None)`、`json_view(value)`。历史读取保留编码数据，展示无需加载业务类，按需显式解码。可信类型可自动恢复，也可指定目标类型。支持常见原生类型、Pydantic、dataclass 及自定义 to_dict/from_dict，无须逐类注册。 自动恢复仅用于可信数据，默认限于内置支持类型和已加载且获准恢复的应用类型。允许显式配置可信模块范围。不得仅凭模块已加载或载荷声明的路径授权恢复。指定目标类型时直接使用该类型。展示只展开数据引用，限制过度展开，不触发业务代码。
+- 普通历史对不支持的局部值降级。严格编码保留快照的复合键、所需类型和共享引用，无法可靠恢复则明确失败。首版无需支持循环引用。独立编码之间不共享可变快照。 编码时即可确定无法定位且无可靠恢复方式的类型须在严格编码阶段失败。Pydantic 导出和重建均需验证共享关系。历史挂起请求与错误详情走普通编码。未保存、原值缺失、显式空值和实际值分别表达，部分更新省略字段保持原值。
 - Storage 提供 14 个异步业务方法，读写隔离，Invocation 部分更新。单次写入包括整批同类事件原子提交。普通摘要列表用 cursor，两类事件分别按各自 sequence 查询。首版不提供删除、跨方法事务或混合事件查询。
-- [Phase 3 需求与验收](requirements/PHASE3.md) 限于独立数据层与真实数据验证。Host 自动持久化、卸载加载及并发控制另行接入。实时订阅、异步批量写入、背压、flush 与历史衔接留到 Phase 5。
+- HD-016 确认跨记录按 ID 逻辑关联，允许独立写入。历史 Workflow 同版本结构相同则幂等，冲突不覆盖。Invocation、Checkpoint 新增及各事件通道内的重复键均报冲突，更新目标缺失单独报错。同类事件可跨 Invocation 成批追加。普通列表采用固定排序，Invocation 更新不改变游标位置，具体规则见 [Phase 3 §2](requirements/PHASE3.md)。
+- [Phase 3 需求与验收](requirements/PHASE3.md) 限于独立数据层与真实数据验证。Host 自动持久化、卸载加载及并发控制在 Phase 4.1 接入。实时订阅、异步批量写入、背压、flush 与历史衔接留到 Phase 5。
 
 ## 4. 最新 Core 公共接口约束（2026-12-27 同步基线）
 
@@ -79,7 +80,7 @@ Host 在逻辑上收敛为四块高内聚组件：
 - **不为了编码、数据库或实现便利性改变已确认的合法功能语义**；
 - **同步 / 异步边界前置对齐**：在 Phase 2 敲定 `Host` 公开 API 前，预先明确纯内存同步操作与未来可能触发异步 Storage I/O 的 `async` 操作边界，使 Phase 3（MemoryStorage）、Phase 4（DatabaseStorage）与 Phase 5（异步 Event 管线）平滑增量接入；
 - **渐进设计、先契约后实现**：每个阶段开始编码前先确认该阶段设计决策并更新本文件及 `DECISIONS.md`，随后形成阶段 `requirements` 再实施，不将讨论中的提案或路线图视为实现授权；
-- **历史映射**：Phase 1 已验收进程内 Registry。Phase 3 提供 Metadata 独立存取，Phase 4 规划数据库历史与跨重启检查。Registry 自动写入随 Host 生命周期集成安排。
+- **历史映射**：Phase 1 已验收进程内 Registry。Phase 3 提供 Metadata 独立存取，Phase 4 规划数据库历史与跨重启检查。Registry 自动写入在 Phase 4.1 接入。
 
 ## 7. Workflow Registry
 
@@ -90,7 +91,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 
 - 直接采用 Core 的 (workflow_id, version) 作为可执行定义与历史 Metadata 的逻辑身份。version 是开发者提供的非空字符串，沿用 Core 默认值；同一 ID 的不同 Version 可同时注册及执行。Host 不推断 latest、不自动生成版本、不强制 SemVer。
 - 当前范围不引入独立 Revision、Definition Hash 身份或源码指纹。V2 的自动 Revision 只能表达描述变化，不能证明 Python Callable、闭包或外部资源实现一致；不将其作为恢复兼容性保证。开发者负责在不兼容变更时使用新 Version。
 - 当前 Registry 中相同 ID + Version 重复注册直接报错，不隐式覆盖，也不提供 replace 或 unregister。Storage 中已有历史版本不等同于当前 Registry 重复注册，Host 重启后可以重新注册对应定义。
-- 历史 Metadata 不因重新注册而被覆盖；同版本明确存在定义结构冲突时应报错并要求使用新 Version。具体比较字段、Metadata 格式演进与一致性检查策略在 Phase 1.6 / 2 确认，不引入代码等价证明，也不以无法提取 Schema 为非法定义。
+- 历史 Metadata 不因重新注册而被覆盖；同版本明确存在定义结构冲突时应报错并要求使用新 Version。按静态定义结构比较，忽略写入时间等存储属性，不引入代码等价证明，也不以无法提取 Schema 为非法定义。
 - Invocation 历史与 Checkpoint 应关联对应 Workflow ID + Version；恢复依赖匹配的可执行 IR，不从 Metadata 重建代码。恢复准入与旧 Checkpoint 历史关联在后续生命周期集成时 继续细化。
 
 ### 7.2 注册及生命周期
@@ -201,5 +202,5 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 ### 8.7 本阶段明确延后的能力
 
 - RuntimeEvent / UserEvent 回调接入与进程内实时订阅延后至 Phase 5 与异步落盘管线统一设计实施；
-- Phase 3 交付数据模型、Codec、Storage 和 MemoryStorage。稳定边界 checkpoint / unload / load 的 Host 集成另行安排。
+- Phase 3 交付数据模型、Codec、Storage 和 MemoryStorage。稳定边界 checkpoint / unload / load 的 Host 集成在 Phase 4.1 实施。
 - SQLAlchemy `DatabaseStorage` 与跨进程重启恢复延后至 Phase 4。

@@ -10,8 +10,9 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - Core DEC-040（SubWorkflow Group Metadata）：经 main `6a65cb760bd8b81e1f41d2e0693cbaea4b4a0283` 同步；
 - Core DEC-041（Invocation Result Context）：经 main `f66151725903045a57da89a6b7263d09970babcb` 同步；
 - Core DEC-042（Invocation Runtime Bindings）：Core 正式验收提交 `0cdc526` 已同步至 host，见 [DESIGN §4](DESIGN.md#4-最新-core-公共接口约束2026-12-27-同步基线)。
+- Core DEC-043（UserEvent 逐条 `persist`，默认 True）：正式验收提交 `7c102f6`，经 main `ad0ffcf` 同步至 host `d83c5b1`。
 
-2026-12-27 负责人确认调整为纵向 6 阶段路线图（HD-010，替代 HD-005）；2026-12-28 负责人确认全异步公开边界与 Phase 2 运行时托管范围（HD-011），将实时事件订阅统一并入 Phase 5。2026-12-29 补充驱动与观察生命周期约定（HD-012）。2026-12-29 确认 HD-013。Phase 2 验收基线为 `30c2e5a`。2026-12-30 已确认 HD-014 的数据隔离、记录粒度与保存配置。HD-015 已确认 Phase 3 独立数据层范围。下一步为 Phase 3.1。
+2026-12-27 负责人确认调整为纵向 6 阶段路线图（HD-010，替代 HD-005）；2026-12-28 负责人确认全异步公开边界与 Phase 2 运行时托管范围（HD-011），将实时事件订阅统一并入 Phase 5。2026-12-29 补充驱动与观察生命周期约定（HD-012）。2026-12-29 确认 HD-013。Phase 2 验收基线为 `30c2e5a`。2026-12-30 已确认 HD-014 的数据隔离、记录粒度与保存配置。HD-015 已确认 Phase 3 独立数据层范围。HD-016 补充编码、存储边界与 Phase 4 分期。下一步为 Phase 3.1。
 
 ## 2. 阶段总览
 
@@ -21,7 +22,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 | 1 | Workflow Registry（进程内） | `WorkflowRegistry`、编译共享 `WorkflowIR`、单份静态 Metadata 与 Entry Schema | **已正式验收**（2026-12-18，原 Phase 1.1） |
 | 2 | 进程内 Host 运行时闭环 | `Host` 启停与优雅关闭、工作流注册集成、Invocation 驻留与前后台驱动、控制透传、`bindings` 注入、摘要/结果/Watch 观察 | **已正式验收（2026-12-29）** |
 | 3 | 统一数据模型、Codec 与 MemoryStorage | 3.1 数据契约与编码、3.2 独立存储、3.3 真实数据与契约验证 | **设计已确认，未实施** |
-| 4 | DatabaseStorage（SQLAlchemy） | SQLite / PostgreSQL ORM 表结构、索引、事务、分页查询与批量写入，打通跨进程重启恢复 | 待设计与实现 |
+| 4 | Host 存储集成与 DatabaseStorage | 4.1 内存生命周期集成、4.2 数据库后端、4.3 跨进程恢复与一致性验证 | 分期已确认，详细设计待定 |
 | 5 | Event 管线与一致性观测 | Core 双通道同步 Handler 接入、进程内实时订阅、同步边界编码隔离、异步 Buffer 与批量 Writer、Backpressure、flush、历史+实时衔接及性能验证 | 待设计与实现 |
 | 6 | 跨包集成与最终验收 | 结合真实 `autoagent-agent` 模拟 CLI / Local Server / Evaluation 消费场景、并发/故障回归、Benchmark 与发版验收 | 待实施 |
 
@@ -35,7 +36,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 - 交付范围：进程内 `WorkflowRegistry`、`(workflow_id, version)` 身份与版本共存、重复注册报错、编译共享 `WorkflowIR`、单份 JSON 兼容静态 Metadata（含 Core DEC-040 Group）及 Summary / Graph / Definition / Entry Schema 查询。
 - 历史证据：需求见 [PHASE1.1](requirements/PHASE1.1.md)，首次实现（`058944c`）及审查见 [PHASE1.1-REVIEW](reviews/PHASE1.1-REVIEW.md)，重写实现（`8403f40`）、修复（`7ae4e13`）及独立复验（`65cb6c3`）见 [PHASE1.1-REWRITE-REVIEW](reviews/PHASE1.1-REWRITE-REVIEW.md)，正式验收记录见 [PHASE1.1-ACCEPTANCE](reviews/PHASE1.1-ACCEPTANCE.md)（2026-12-18 通过）。
-- Phase 3 提供历史 Metadata 独立存取，Phase 4 规划跨重启结构冲突检查。Registry 自动写入随 Host 集成另行安排。
+- Phase 3 提供历史 Metadata 独立存取，Phase 4 规划跨重启结构冲突检查。Registry 自动写入在 Phase 4.1 接入。
 
 ## 5. Phase 2 — 进程内 Host 运行时闭环
 
@@ -50,6 +51,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 - **观察与结果**：轻量任务摘要与多任务筛选列表（不含大上下文/产出）、单任务原生 `InvocationResult`（含 DEC-041 `context`）与由 Host 管理生命周期的 `watch`。
 - **明确不包含**：本阶段不接入 Core Runtime/User Event 回调与实时事件订阅（统一归入 Phase 5），不做 Codec、Storage 与 Checkpoint/Unload/Load。
 - **阶段验收标志**：能用 `Host` 在内存中并发托管多个真实 Workflow（含暂停、挂起审批恢复、后台运行与等待取消保护、`bindings` 注入、多版本隔离与 Host 优雅关闭收尾）。
+- 后续维护见 [Watch 跨 Loop 审查](reviews/PHASE2-WATCH-LOOP.md)。不改变既有验收结论，不并入 Phase 3。
 
 ## 6. Phase 3 — 统一数据模型、Codec 与 MemoryStorage
 
@@ -61,16 +63,19 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 | 3.2 | 14 个异步 Storage 方法及 MemoryStorage | 部分更新、隔离、单次写入原子性、Cursor 与 Sequence 分页 |
 | 3.3 | 可复用契约与真实数据验证 | Core 快照往返后继续执行、共享引用、真实 Agent 模型、Phase 2 回归 |
 
-验收以数据层可独立使用为准。后续单独安排 Registry 与 Host 自动持久化、卸载与加载、并发控制和存储失败通知，再验证数据库重启恢复。终态先保留驻留，不预设自动释放。删除、跨方法事务、历史 Fork/Rerun 及大对象策略不在本阶段。
+验收以数据层可独立使用为准。Phase 4.1 接入 Registry 与 Host 自动持久化、卸载与加载、并发控制和存储失败通知，再验证数据库重启恢复。终态先保留驻留，不预设自动释放。删除、跨方法事务、历史 Fork/Rerun 及大对象策略不在本阶段。
 
-## 7. Phase 4 — DatabaseStorage（SQLAlchemy）
+## 7. Phase 4 — Host 存储集成与 DatabaseStorage
 
-目标：落地面向生产可用的关系型数据库存储，使 Host 具备真正的跨进程持久化与恢复能力。
+HD-016 确认交付次序。以下为阶段目标，具体接口和并发规则在各子阶段实施前确认。
 
-- **SQLAlchemy ORM 实现**：支持 SQLite（开发/本地嵌入式）与 PostgreSQL（服务化/多 Worker 单实例存储），落地 5 类标准记录的表结构、索引、连接生命周期、事务边界与批量写入接口。
-- **契约一致性**：通过与 Phase 3 `MemoryStorage` 共用的完整 `Storage` 契约测试套件；补齐跨重启重新注册 Workflow 的结构冲突检查；明确上层业务产品扩展自有数据库表与共享事务的方式。
-- **内存约束**：数据库模式不维护完整内存历史副本；本阶段提供异步 Storage API 与批量写入能力，暂不实现后台异步缓冲 Writer（留至 Phase 5）。
-- **阶段验收标志**：进程重启后可从 SQLite / PostgreSQL 查询全部历史 Metadata、Invocation、Result 与 Event，并基于数据库中的 Checkpoint 注入新 `bindings` 恢复挂起中的 Workflow。
+| 子阶段 | 范围 | 验收重点 |
+| --- | --- | --- |
+| 4.1 Host 生命周期集成 | 基于 MemoryStorage，接入 Registry 历史、Invocation 稳定边界写入、保存失败通知、checkpoint / unload / load 及并发协调 | 手动保存与卸载前保存、失败保留驻留对象、重新绑定 bindings 后继续执行。关闭存储保留原生运行路径 |
+| 4.2 DatabaseStorage | SQLAlchemy ORM、SQLite 与 PostgreSQL，五类记录、索引、连接生命周期、单次事务和批量写入 | 复用 Phase 3 契约测试，验证独立写入、冲突与分页一致性，不维护完整内存历史副本 |
+| 4.3 恢复与验证 | 跨进程重新注册与结构冲突检查、数据库一致性及性能验证 | 重启后查询已保存的五类历史，从数据库快照注入新 bindings 并继续执行，核对业务结果与 Context |
+
+Phase 4 可以通过 Storage API 直接写入事件验证后端。Core 双通道采集与后台 Writer 仍在 Phase 5 接入。
 
 ## 8. Phase 5 — Event 管线与一致性观测
 
