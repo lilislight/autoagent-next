@@ -38,8 +38,8 @@ from autoagent.host import (
     InvocationInfo,
     InvocationNotFoundError,
     WorkflowAlreadyRegisteredError,
+    WorkflowInfo,
     WorkflowNotFoundError,
-    WorkflowRegistry,
 )
 
 TEST_TIMEOUT = 5.0
@@ -288,6 +288,10 @@ async def test_lifecycle_states_and_guards() -> None:
     with pytest.raises(HostStateError):
         await host.register(_zero_arg())
     with pytest.raises(HostStateError):
+        await host.list_workflows()
+    with pytest.raises(HostStateError):
+        await host.get_workflow_metadata("calc")
+    with pytest.raises(HostStateError):
         await host.create_invocation("calc", input=1)
     with pytest.raises(HostStateError):
         await host.list_invocations()
@@ -311,13 +315,16 @@ async def test_lifecycle_states_and_guards() -> None:
         await host.wait("x")
     with pytest.raises(HostStateError):
         host.watch("x")
-    assert len(host.registry) == 0
+    assert not hasattr(host, "registry")
 
     await host.start()
     assert host.started
     assert host.running
     assert not host.closed
-    assert len(host.registry) == 1
+    assert [
+        (item.workflow_id, item.version, item.runnable)
+        for item in (await host.list_workflows()).items
+    ] == [("calc", "1", True)]
 
     # Duplicate start is rejected.
     with pytest.raises(HostStateError):
@@ -335,6 +342,10 @@ async def test_lifecycle_states_and_guards() -> None:
         await host.start()
     with pytest.raises(HostStateError):
         await host.register(_zero_arg())
+    with pytest.raises(HostStateError):
+        await host.list_workflows()
+    with pytest.raises(HostStateError):
+        await host.get_workflow_metadata("calc")
     with pytest.raises(HostStateError):
         await host.create_invocation("calc", input=1)
     with pytest.raises(HostStateError):
@@ -398,6 +409,12 @@ async def test_async_context_manager_and_concurrent_close() -> None:
         assert not close_b.done()
 
         # New business ops are rejected immediately while closing.
+        with pytest.raises(HostStateError):
+            await host.register(_zero_arg())
+        with pytest.raises(HostStateError):
+            await host.list_workflows()
+        with pytest.raises(HostStateError):
+            await host.get_workflow_metadata("calc")
         with pytest.raises(HostStateError):
             await host.create_invocation("calc", input=1)
         with pytest.raises(HostStateError):
@@ -699,13 +716,17 @@ async def test_cross_loop_operations_raise_host_state_error_without_side_effects
             with pytest.raises(HostStateError):
                 await anext(watcher)
             with pytest.raises(HostStateError):
+                await host.list_workflows()
+            with pytest.raises(HostStateError):
+                await host.get_workflow_metadata("calc")
+            with pytest.raises(HostStateError):
                 await host.close()
 
         await _run_in_other_loop(probe_from_other_loop)
 
         # Zero side effects on owning loop: Host still running, registry & drive intact.
         assert host.running
-        assert len(host.registry) == 2
+        assert len((await host.list_workflows()).items) == 2
         info = await host.get_invocation(inv_id)
         assert info.status == "running"
         assert info.has_active_drive is True
@@ -740,11 +761,13 @@ async def test_registration_and_version_resolution() -> None:
         assert dict(res_auto.outputs) == {"finish": 9}
         assert (await host.get_invocation(inv_auto)).workflow_version == "1"
 
-        # Runtime dynamic register accepts Workflow or WorkflowIR.
-        returned_v2 = await host.register(wf_v2)
-        assert returned_v2 is host.registry.get_ir("pipe", "2")
-        returned_ir = await host.register(ir_single)
-        assert returned_ir is ir_single
+        # Runtime dynamic register accepts Workflow or WorkflowIR and returns None.
+        assert await host.register(wf_v2) is None
+        assert (await host.get_workflow_metadata("pipe", "2"))["version"] == "2"
+        assert await host.register(ir_single) is None
+        assert (await host.get_workflow_metadata("single", "1.0"))[
+            "workflow_id"
+        ] == "single"
 
         # Duplicate registration fails.
         with pytest.raises(WorkflowAlreadyRegisteredError):
@@ -774,16 +797,13 @@ async def test_registration_and_version_resolution() -> None:
         assert missing_ver.value.version == "999"
 
 
-async def test_registry_property_allows_direct_sync_access() -> None:
-    external = WorkflowRegistry([_linear("ext", version="1")])
-    host = Host(registry=external)
-    assert host.registry is external
-    # Direct sync calls on host.registry bypass Host lifecycle checks.
-    assert host.registry.get_ir("ext", "1").workflow_id == "ext"
-    await host.start()
-    await host.close()
-    assert len(host.registry) == 1
-    assert host.registry.get_ir("ext", "1").workflow_id == "ext"
+def test_host_hides_internal_components_and_rejects_registry_kwarg() -> None:
+    with pytest.raises(TypeError):
+        Host(registry=object())  # type: ignore[call-arg]
+    host = Host([_linear("ext", version="1")])
+    for hidden in ("registry", "storage", "codec", "history"):
+        assert not hasattr(host, hidden)
+    assert WorkflowInfo is not None
 
 
 # ---------------------------------------------------------------------------
@@ -2050,14 +2070,12 @@ async def test_watch_aclose_consumer_isolation_and_external_caller_cancellation(
 
 
 # ---------------------------------------------------------------------------
-# 8. Initial batch rollback on external Registry
+# 8. Initial batch local failure atomicity
 # ---------------------------------------------------------------------------
 
 
-async def test_initial_batch_failure_rolls_back_external_registry() -> None:
-    wf_a = _linear("A", version="1")
+async def test_initial_batch_local_failure_does_not_start_or_publish() -> None:
     wf_b = _linear("B", version="1")
-    wf_a_dup = _linear("A", version="1", first_op=_inc)
     wf_broken = Workflow(
         id="broken",
         nodes=(
@@ -2068,42 +2086,21 @@ async def test_initial_batch_failure_rolls_back_external_registry() -> None:
         version="1",
     )
 
-    # Duplicate collision after registering B
-    registry_dup = WorkflowRegistry([wf_a])
-    orig_ir_a = registry_dup.get_ir("A", "1")
-    host_dup = Host([wf_b, wf_a_dup], registry=registry_dup)
-    with pytest.raises(WorkflowAlreadyRegisteredError):
-        await host_dup.start()
-    assert not host_dup.started
-    assert not host_dup.running
-    assert host_dup.registry is registry_dup
-    assert len(registry_dup) == 1
-    assert registry_dup.get_ir("A", "1") is orig_ir_a
-    with pytest.raises(WorkflowNotFoundError):
-        registry_dup.get_ir("B", "1")
-
-    # Compile failure after registering B
-    registry_err = WorkflowRegistry([wf_a])
-    orig_ir_a2 = registry_err.get_ir("A", "1")
-    host_err = Host([wf_b, wf_broken], registry=registry_err)
+    # Compile failure after preparing B
+    host_err = Host([wf_b, wf_broken])
     with pytest.raises(WorkflowCompileError):
         await host_err.start()
     assert not host_err.started
     assert not host_err.running
-    assert host_err.registry is registry_err
-    assert len(registry_err) == 1
-    assert registry_err.get_ir("A", "1") is orig_ir_a2
-    with pytest.raises(WorkflowNotFoundError):
-        registry_err.get_ir("B", "1")
+    assert host_err._registry.keys_snapshot() == set()
 
     # Duplicate within the initial batch itself
-    registry_self_dup = WorkflowRegistry([wf_a])
-    host_self_dup = Host([wf_b, _linear("B", version="1")], registry=registry_self_dup)
+    host_self_dup = Host([wf_b, _linear("B", version="1")])
     with pytest.raises(WorkflowAlreadyRegisteredError):
         await host_self_dup.start()
     assert not host_self_dup.started
-    assert len(registry_self_dup) == 1
-    assert registry_self_dup.get_ir("A", "1") is registry_self_dup.get_ir("A", "1")
+    assert not host_self_dup.running
+    assert host_self_dup._registry.keys_snapshot() == set()
 
 
 # ---------------------------------------------------------------------------
@@ -2116,6 +2113,7 @@ def test_phase2_non_scope_symbols_not_exported() -> None:
 
     assert not hasattr(Host, "launch")
     for forbidden in (
+        "WorkflowRegistry",
         "EventSubscription",
         "HostInvocation",
         "DatabaseStorage",

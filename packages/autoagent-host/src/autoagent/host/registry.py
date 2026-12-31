@@ -1,9 +1,10 @@
-"""In-process Workflow Registry."""
+"""Internal in-process Workflow Registry backing Host."""
 
 from __future__ import annotations
 
-import copy
-from collections.abc import Iterable
+import bisect
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from autoagent.core import Workflow, WorkflowCompiler, WorkflowIR
@@ -13,47 +14,99 @@ from .errors import (
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
 )
-from .metadata import (
-    DefinitionKind,
-    extract_workflow_metadata,
-    get_definition,
-    get_entry_input,
-    get_entry_inputs,
-    workflow_graph,
-    workflow_summary,
-)
+from .metadata import extract_workflow_metadata, workflow_summary
+from .records import WorkflowSummary
+from .storage import _clone_data
 
 
-class WorkflowRegistry:
-    """In-memory registry of executable WorkflowIRs and static Metadata keyed by (id, version)."""
+@dataclass(frozen=True, slots=True)
+class WorkflowInfo:
+    """Lightweight summary of a Workflow visible through Host."""
 
-    def __init__(self, workflows: Iterable[Workflow | WorkflowIR] = ()) -> None:
+    workflow_id: str
+    version: str
+    failure_policy: str
+    entry_node_ids: tuple[str, ...]
+    exit_node_ids: tuple[str, ...]
+    node_count: int
+    edge_count: int
+    loop_count: int
+    group_count: int
+    runnable: bool
+
+
+def _metadata_to_workflow_info(
+    metadata: dict[str, Any], *, runnable: bool
+) -> WorkflowInfo:
+    projected = workflow_summary(metadata, runnable=runnable)
+    return WorkflowInfo(
+        workflow_id=projected["workflow_id"],
+        version=projected["version"],
+        failure_policy=projected["failure_policy"],
+        entry_node_ids=tuple(projected["entry_node_ids"]),
+        exit_node_ids=tuple(projected["exit_node_ids"]),
+        node_count=projected["node_count"],
+        edge_count=projected["edge_count"],
+        loop_count=projected["loop_count"],
+        group_count=projected["group_count"],
+        runnable=projected["runnable"],
+    )
+
+
+def _summary_to_workflow_info(
+    summary: WorkflowSummary, *, runnable: bool = False
+) -> WorkflowInfo:
+    return WorkflowInfo(
+        workflow_id=summary.workflow_id,
+        version=summary.version,
+        failure_policy=summary.failure_policy,
+        entry_node_ids=tuple(summary.entry_node_ids),
+        exit_node_ids=tuple(summary.exit_node_ids),
+        node_count=summary.node_count,
+        edge_count=summary.edge_count,
+        loop_count=summary.loop_count,
+        group_count=summary.group_count,
+        runnable=runnable,
+    )
+
+
+def _key_str(value: str) -> str:
+    return value if type(value) is str else str.__str__(value)
+
+
+class _WorkflowRegistry:
+    """Internal in-memory registry of executable WorkflowIRs and static Metadata."""
+
+    def __init__(self) -> None:
         self._compiler = WorkflowCompiler()
-        self._entries: dict[tuple[str, str], tuple[WorkflowIR, dict[str, Any]]] = {}
-        for item in workflows:
-            self.register(item)
+        self._entries: dict[
+            tuple[str, str], tuple[WorkflowIR, dict[str, Any], WorkflowInfo]
+        ] = {}
+        self._sorted_keys: list[tuple[str, str]] = []
+        self._pending: set[tuple[str, str]] = set()
 
-    def __len__(self) -> int:
-        return len(self._entries)
+    def _is_taken(
+        self,
+        key: tuple[str, str],
+        staged: set[tuple[str, str]] | None,
+    ) -> bool:
+        return (
+            key in self._entries
+            or key in self._pending
+            or (staged is not None and key in staged)
+        )
 
-    def register(self, workflow: Workflow | WorkflowIR) -> WorkflowIR:
-        """Compile (if Workflow), extract Metadata, and publish the shared WorkflowIR."""
-        key, ir, metadata = self._prepare_registration(workflow)
-        self._entries[key] = (ir, metadata)
-        return ir
-
-    def _prepare_registration(
+    def prepare(
         self,
         workflow: Workflow | WorkflowIR,
         *,
-        staged: dict[tuple[str, str], tuple[WorkflowIR, dict[str, Any]]] | None = None,
+        staged: set[tuple[str, str]] | None = None,
     ) -> tuple[tuple[str, str], WorkflowIR, dict[str, Any]]:
+        """Compile (if Workflow) and extract static Metadata once without publishing."""
         if isinstance(workflow, Workflow):
             if isinstance(workflow.id, str) and type(workflow.version) is str:
                 pre_key = (_key_str(workflow.id), workflow.version)
-                if pre_key in self._entries or (
-                    staged is not None and pre_key in staged
-                ):
+                if self._is_taken(pre_key, staged):
                     raise WorkflowAlreadyRegisteredError(pre_key[0], pre_key[1])
             ir = self._compiler.compile(workflow)
         elif isinstance(workflow, WorkflowIR):
@@ -65,7 +118,7 @@ class WorkflowRegistry:
             if type(workflow.version) is not str or not workflow.version.strip():
                 raise ValueError("Workflow version must be a non-empty string.")
             key = (_key_str(workflow.workflow_id), workflow.version)
-            if key in self._entries or (staged is not None and key in staged):
+            if self._is_taken(key, staged):
                 raise WorkflowAlreadyRegisteredError(key[0], key[1])
             ir = workflow
         else:
@@ -73,96 +126,104 @@ class WorkflowRegistry:
 
         metadata = extract_workflow_metadata(ir)
         key = (metadata["workflow_id"], metadata["version"])
-        if key in self._entries or (staged is not None and key in staged):
+        if self._is_taken(key, staged):
             raise WorkflowAlreadyRegisteredError(key[0], key[1])
         return key, ir, metadata
 
-    def _register_batch(self, workflows: Iterable[Workflow | WorkflowIR]) -> None:
-        staged: dict[tuple[str, str], tuple[WorkflowIR, dict[str, Any]]] = {}
-        for workflow in workflows:
-            key, ir, metadata = self._prepare_registration(workflow, staged=staged)
-            staged[key] = (ir, metadata)
-        self._entries.update(staged)
+    def reserve_pending(self, key: tuple[str, str]) -> None:
+        if key in self._entries or key in self._pending:
+            raise WorkflowAlreadyRegisteredError(key[0], key[1])
+        self._pending.add(key)
 
-    def _resolve_ir(
+    def discard_pending(self, key: tuple[str, str]) -> None:
+        self._pending.discard(key)
+
+    def publish(
+        self, key: tuple[str, str], ir: WorkflowIR, metadata: dict[str, Any]
+    ) -> None:
+        if key in self._entries:
+            raise WorkflowAlreadyRegisteredError(key[0], key[1])
+        info = _metadata_to_workflow_info(metadata, runnable=True)
+        self._entries[key] = (ir, metadata, info)
+        bisect.insort(self._sorted_keys, key)
+
+    def publish_batch(
+        self,
+        prepared: Sequence[tuple[tuple[str, str], WorkflowIR, dict[str, Any]]],
+    ) -> None:
+        for key, _, _ in prepared:
+            if key in self._entries:
+                raise WorkflowAlreadyRegisteredError(key[0], key[1])
+        for key, ir, metadata in prepared:
+            info = _metadata_to_workflow_info(metadata, runnable=True)
+            self._entries[key] = (ir, metadata, info)
+            bisect.insort(self._sorted_keys, key)
+
+    def keys_snapshot(self) -> set[tuple[str, str]]:
+        return set(self._entries)
+
+    def list_infos(
+        self,
+        *,
+        workflow_id: str | None = None,
+        after_key: tuple[str, str] | None = None,
+    ) -> list[tuple[tuple[str, str], WorkflowInfo]]:
+        start = (
+            0
+            if after_key is None
+            else bisect.bisect_right(self._sorted_keys, after_key)
+        )
+        out: list[tuple[tuple[str, str], WorkflowInfo]] = []
+        for idx in range(start, len(self._sorted_keys)):
+            key = self._sorted_keys[idx]
+            if workflow_id is not None and key[0] != workflow_id:
+                if key[0] > workflow_id:
+                    break
+                continue
+            out.append((key, self._entries[key][2]))
+        return out
+
+    def versions_for(self, workflow_id: str) -> list[str]:
+        start = bisect.bisect_left(self._sorted_keys, (workflow_id, ""))
+        versions: list[str] = []
+        for idx in range(start, len(self._sorted_keys)):
+            wf_id, ver = self._sorted_keys[idx]
+            if wf_id != workflow_id:
+                break
+            versions.append(ver)
+        return versions
+
+    def get_metadata_or_none(
+        self, workflow_id: str, version: str
+    ) -> dict[str, Any] | None:
+        entry = self._entries.get((workflow_id, version))
+        if entry is None:
+            return None
+        return _clone_data(entry[1])
+
+    def resolve_ir(
         self, workflow_id: str, version: str | None
     ) -> tuple[WorkflowIR, str]:
-        if version is not None:
-            ir = self.get_ir(workflow_id, version)
-            return ir, ir.version
         if not isinstance(workflow_id, str):
             raise TypeError("workflow_id must be a string.")
         wf_id = _key_str(workflow_id)
-        matches = [
-            (entry_version, ir)
-            for (entry_wf_id, entry_version), (ir, _) in self._entries.items()
-            if entry_wf_id == wf_id
-        ]
-        if not matches:
+        if version is not None:
+            if type(version) is not str:
+                raise TypeError("version must be a string.")
+            entry = self._entries.get((wf_id, version))
+            if entry is None:
+                raise WorkflowNotFoundError(wf_id, version)
+            return entry[0], entry[0].version
+
+        versions = self.versions_for(wf_id)
+        if not versions:
             raise WorkflowNotFoundError(wf_id)
-        if len(matches) > 1:
-            raise AmbiguousWorkflowVersionError(
-                wf_id, tuple(entry_version for entry_version, _ in matches)
-            )
-        resolved_version, ir = matches[0]
-        return ir, resolved_version
+        if len(versions) > 1:
+            raise AmbiguousWorkflowVersionError(wf_id, tuple(versions))
+        only_version = versions[0]
+        return self._entries[(wf_id, only_version)][0], only_version
 
-    def get_ir(self, workflow_id: str, version: str) -> WorkflowIR:
-        """Return the shared executable WorkflowIR for (workflow_id, version)."""
-        return self._require(workflow_id, version)[0]
-
-    def list_registered(self) -> list[dict[str, Any]]:
-        """Return summaries of all currently registered workflows in registration order."""
-        return [
-            workflow_summary(meta, runnable=True) for _, meta in self._entries.values()
-        ]
-
-    def get_metadata(self, workflow_id: str, version: str) -> dict[str, Any]:
-        """Return detached static Workflow Metadata for (workflow_id, version)."""
-        return copy.deepcopy(self._require(workflow_id, version)[1])
-
-    def get_summary(self, workflow_id: str, version: str) -> dict[str, Any]:
-        """Return Workflow summary for (workflow_id, version)."""
-        return workflow_summary(self._require(workflow_id, version)[1], runnable=True)
-
-    def get_graph(self, workflow_id: str, version: str) -> dict[str, Any]:
-        """Return lightweight Graph projection for (workflow_id, version)."""
-        return workflow_graph(self._require(workflow_id, version)[1], runnable=True)
-
-    def get_definition(
-        self,
-        workflow_id: str,
-        version: str,
-        kind: DefinitionKind,
-        item_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Return workflow, node, edge, or group definition from the single Metadata source."""
-        return get_definition(self._require(workflow_id, version)[1], kind, item_id)
-
-    def get_entry_input(
-        self,
-        workflow_id: str,
-        version: str,
-        entry_node_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Return Entry Input Schema for a selected or unique structural entry node."""
-        return get_entry_input(self._require(workflow_id, version)[1], entry_node_id)
-
-    def get_entry_inputs(self, workflow_id: str, version: str) -> list[dict[str, Any]]:
-        """Return Entry Input Schema for all structural entry nodes."""
-        return get_entry_inputs(self._require(workflow_id, version)[1])
-
-    def _require(
-        self, workflow_id: str, version: str
-    ) -> tuple[WorkflowIR, dict[str, Any]]:
-        if not isinstance(workflow_id, str) or type(version) is not str:
-            raise TypeError("workflow_id and version must be strings.")
-        key = (_key_str(workflow_id), version)
-        entry = self._entries.get(key)
-        if entry is None:
-            raise WorkflowNotFoundError(key[0], key[1])
-        return entry
-
-
-def _key_str(value: str) -> str:
-    return value if type(value) is str else str.__str__(value)
+    def clear(self) -> None:
+        self._entries.clear()
+        self._sorted_keys.clear()
+        self._pending.clear()

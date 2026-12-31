@@ -26,12 +26,30 @@ from autoagent.core import (
     WorkflowIR,
 )
 
+from .codec import Codec, DefaultCodec
 from .errors import (
+    AmbiguousWorkflowVersionError,
     HostStateError,
+    InvalidCursorError,
     InvocationAlreadyExistsError,
     InvocationNotFoundError,
+    WorkflowNotFoundError,
 )
-from .registry import WorkflowRegistry
+from .records import Page, WorkflowRecord, WorkflowSummary
+from .registry import (
+    WorkflowInfo,
+    _key_str,
+    _summary_to_workflow_info,
+    _WorkflowRegistry,
+)
+from .storage import (
+    Storage,
+    _clone_data,
+    _decode_cursor,
+    _encode_cursor,
+    _require_int,
+    _require_non_empty_str,
+)
 
 _UNSET = object()
 
@@ -240,23 +258,25 @@ class Host:
         self,
         workflows: Iterable[Workflow | WorkflowIR] = (),
         *,
-        registry: WorkflowRegistry | None = None,
         bindings: Mapping[str, Any] | None = None,
+        storage: Storage | None = None,
+        codec: Codec | None = None,
     ) -> None:
         self._initial_workflows: tuple[Workflow | WorkflowIR, ...] = tuple(workflows)
-        self._registry = WorkflowRegistry() if registry is None else registry
+        self._prepared_initial: tuple[
+            tuple[tuple[str, str], WorkflowIR, dict[str, Any]], ...
+        ] = ()
+        self._registry = _WorkflowRegistry()
         self._default_bindings: dict[str, Any] = _copy_bindings(bindings)
+        self._storage: Storage | None = storage
+        self._codec: Codec = DefaultCodec() if codec is None else codec
         self._invocations: dict[str, _InvocationEntry] = {}
         self._watches: weakref.WeakSet[_HostWatch] = weakref.WeakSet()
         self._state = _HostLifecycle.CREATED
+        self._starting = False
         self._started = False
         self._loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._close_task: asyncio.Task[None] | None = None
-
-    @property
-    def registry(self) -> WorkflowRegistry:
-        """The WorkflowRegistry backing this Host (direct synchronous access)."""
-        return self._registry
 
     @property
     def started(self) -> bool:
@@ -274,19 +294,58 @@ class Host:
         return self._state is _HostLifecycle.CLOSED
 
     async def start(self) -> None:
-        """Bind to the current event loop and atomically register initial workflows."""
-        if self._state is _HostLifecycle.RUNNING:
+        """Bind to the current event loop, persist initial workflows if configured, and publish."""
+        if self._state is _HostLifecycle.RUNNING or self._starting:
             raise HostStateError("Host has already been started.")
         if self._state is not _HostLifecycle.CREATED:
             raise HostStateError("Cannot start a closing or closed Host.")
 
         loop = asyncio.get_running_loop()
-        if self._initial_workflows:
-            self._registry._register_batch(self._initial_workflows)
+        self._starting = True
         self._loop_ref = weakref.ref(loop)
-        self._state = _HostLifecycle.RUNNING
-        self._started = True
-        self._initial_workflows = ()
+        try:
+            if self._initial_workflows and not self._prepared_initial:
+                staged_keys: set[tuple[str, str]] = set()
+                prepared_list: list[
+                    tuple[tuple[str, str], WorkflowIR, dict[str, Any]]
+                ] = []
+                for wf in self._initial_workflows:
+                    key, ir, metadata = self._registry.prepare(wf, staged=staged_keys)
+                    staged_keys.add(key)
+                    prepared_list.append((key, ir, metadata))
+                self._prepared_initial = tuple(prepared_list)
+                self._initial_workflows = ()
+
+            if self._prepared_initial:
+                if self._storage is not None:
+                    for (wf_id, ver), _, metadata in self._prepared_initial:
+                        if self._state is not _HostLifecycle.CREATED:
+                            raise HostStateError(
+                                "Cannot start a closing or closed Host."
+                            )
+                        await self._storage.save_workflow(
+                            WorkflowRecord(
+                                workflow_id=wf_id,
+                                version=ver,
+                                metadata=metadata,
+                            )
+                        )
+
+                if self._state is not _HostLifecycle.CREATED:
+                    raise HostStateError("Cannot start a closing or closed Host.")
+                self._registry.publish_batch(self._prepared_initial)
+                self._prepared_initial = ()
+
+            if self._state is not _HostLifecycle.CREATED:
+                raise HostStateError("Cannot start a closing or closed Host.")
+            self._state = _HostLifecycle.RUNNING
+            self._started = True
+        except BaseException:
+            if self._state is _HostLifecycle.CREATED:
+                self._loop_ref = None
+            raise
+        finally:
+            self._starting = False
 
     async def close(self) -> None:
         """Gracefully close the Host, cancelling active drives and ending watches."""
@@ -381,8 +440,10 @@ class Host:
             entry.last_drive_error = entry.last_drive_traceback = None
         self._invocations.clear()
         self._watches.clear()
+        self._registry.clear()
         self._default_bindings.clear()
         self._initial_workflows = ()
+        self._prepared_initial = ()
         self._close_task = None
         self._state = _HostLifecycle.CLOSED
 
@@ -393,10 +454,212 @@ class Host:
     async def __aexit__(self, *exc_info: object) -> None:
         await self.close()
 
-    async def register(self, workflow: Workflow | WorkflowIR) -> WorkflowIR:
-        """Register a Workflow or WorkflowIR into this Host's registry."""
+    async def register(self, workflow: Workflow | WorkflowIR) -> None:
+        """Register a Workflow or WorkflowIR, persisting Metadata if Storage is configured."""
         self._require_running("register")
-        return self._registry.register(workflow)
+        key, ir, metadata = self._registry.prepare(workflow)
+        if self._storage is None:
+            self._registry.publish(key, ir, metadata)
+            return
+
+        self._registry.reserve_pending(key)
+        try:
+            await self._storage.save_workflow(
+                WorkflowRecord(
+                    workflow_id=key[0],
+                    version=key[1],
+                    metadata=metadata,
+                )
+            )
+            self._require_running("register")
+            self._registry.publish(key, ir, metadata)
+        finally:
+            self._registry.discard_pending(key)
+
+    async def list_workflows(
+        self,
+        *,
+        workflow_id: str | None = None,
+        runnable: bool | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Page[WorkflowInfo]:
+        """List merged local and historical workflow summaries in ascending key order."""
+        self._require_running("list_workflows")
+        _require_int(limit, "limit", min_value=1)
+        wf_filter = (
+            None
+            if workflow_id is None
+            else _require_non_empty_str(
+                _key_str(workflow_id) if isinstance(workflow_id, str) else workflow_id,
+                "workflow_id",
+            )
+        )
+        if runnable is not None and type(runnable) is not bool:
+            raise TypeError("runnable must be a bool or None.")
+
+        cursor_key: tuple[str, str] | None = None
+        resume_sc: str | None = None
+        if cursor is not None:
+            values = _decode_cursor(cursor, "host_wf")
+            if (
+                len(values) != 5
+                or type(values[0]) is not str
+                or not values[0].strip()
+                or type(values[1]) is not str
+                or not values[1].strip()
+                or (values[2] is not None and type(values[2]) is not str)
+                or (values[3] is not None and type(values[3]) is not bool)
+                or (values[4] is not None and type(values[4]) is not str)
+            ):
+                raise InvalidCursorError("Invalid Host workflow pagination cursor.")
+            if values[2] != wf_filter or values[3] != runnable:
+                raise InvalidCursorError(
+                    "Pagination cursor does not match current list_workflows filters."
+                )
+            cursor_key = (values[0], values[1])
+            resume_sc = values[4]
+
+        local_keys = self._registry.keys_snapshot()
+        local_items = (
+            []
+            if runnable is False
+            else self._registry.list_infos(workflow_id=wf_filter, after_key=cursor_key)
+        )
+        l_idx = 0
+
+        storage = self._storage if runnable is not True else None
+        s_buf: list[tuple[tuple[str, str], WorkflowSummary]] = []
+        s_idx = 0
+        next_sc: str | None = resume_sc
+        s_exhausted = storage is None
+        sc_checkpoints: list[tuple[tuple[str, str], str]] = []
+
+        async def peek_storage() -> tuple[tuple[str, str], WorkflowSummary] | None:
+            nonlocal s_buf, s_idx, next_sc, s_exhausted
+            assert storage is not None or s_exhausted
+            while True:
+                while s_idx < len(s_buf):
+                    s_key, s_sum = s_buf[s_idx]
+                    if (cursor_key is not None and s_key <= cursor_key) or (
+                        s_key in local_keys
+                    ):
+                        s_idx += 1
+                        continue
+                    return s_key, s_sum
+                if s_exhausted:
+                    return None
+                req_cursor = next_sc
+                assert storage is not None
+                page = await storage.list_workflows(
+                    workflow_id=wf_filter,
+                    limit=limit,
+                    cursor=req_cursor,
+                )
+                s_buf = [
+                    ((item.workflow_id, item.version), item) for item in page.items
+                ]
+                s_idx = 0
+                next_sc = page.next_cursor
+                if page.items and next_sc is not None:
+                    end_item = page.items[-1]
+                    sc_checkpoints.append(
+                        ((end_item.workflow_id, end_item.version), next_sc)
+                    )
+                if next_sc is None or not page.items:
+                    s_exhausted = True
+
+        items: list[WorkflowInfo] = []
+        has_more = False
+        while True:
+            if len(items) == limit:
+                if l_idx < len(local_items) or (await peek_storage()) is not None:
+                    has_more = True
+                break
+
+            s_head = await peek_storage()
+            if l_idx < len(local_items) and (
+                s_head is None or local_items[l_idx][0] < s_head[0]
+            ):
+                items.append(local_items[l_idx][1])
+                l_idx += 1
+            elif s_head is not None:
+                items.append(_summary_to_workflow_info(s_head[1]))
+                s_idx += 1
+            else:
+                break
+
+        if not has_more:
+            return Page(items=items, next_cursor=None)
+
+        last_key = (items[-1].workflow_id, items[-1].version)
+        saved_sc = resume_sc
+        for end_key, sc_token in sc_checkpoints:
+            if end_key <= last_key:
+                saved_sc = sc_token
+            else:
+                break
+
+        next_cursor = _encode_cursor(
+            "host_wf",
+            [items[-1].workflow_id, items[-1].version, wf_filter, runnable, saved_sc],
+        )
+        return Page(items=items, next_cursor=next_cursor)
+
+    async def get_workflow_metadata(
+        self, workflow_id: str, version: str | None = None
+    ) -> dict[str, Any]:
+        """Return detached static Metadata for a Workflow, preferring local over history."""
+        self._require_running("get_workflow_metadata")
+        if not isinstance(workflow_id, str):
+            raise TypeError("workflow_id must be a string.")
+        wf_id = _key_str(workflow_id)
+        if not wf_id.strip():
+            if version is not None and type(version) is not str:
+                raise TypeError("version must be a string.")
+            raise WorkflowNotFoundError(wf_id, version)
+
+        if version is not None:
+            if type(version) is not str:
+                raise TypeError("version must be a string.")
+            if not version.strip():
+                raise WorkflowNotFoundError(wf_id, version)
+            local_meta = self._registry.get_metadata_or_none(wf_id, version)
+            if local_meta is not None:
+                return local_meta
+            if self._storage is not None:
+                record = await self._storage.get_workflow(wf_id, version)
+                if record is not None:
+                    return _clone_data(record.metadata)
+            raise WorkflowNotFoundError(wf_id, version)
+
+        candidates: set[str] = set(self._registry.versions_for(wf_id))
+        if self._storage is not None:
+            sc: str | None = None
+            while True:
+                page = await self._storage.list_workflows(
+                    workflow_id=wf_id, limit=50, cursor=sc
+                )
+                for summary in page.items:
+                    candidates.add(summary.version)
+                if page.next_cursor is None or not page.items:
+                    break
+                sc = page.next_cursor
+
+        if not candidates:
+            raise WorkflowNotFoundError(wf_id)
+        if len(candidates) > 1:
+            raise AmbiguousWorkflowVersionError(wf_id, tuple(sorted(candidates)))
+
+        [only_version] = candidates
+        local_meta = self._registry.get_metadata_or_none(wf_id, only_version)
+        if local_meta is not None:
+            return local_meta
+        assert self._storage is not None
+        record = await self._storage.get_workflow(wf_id, only_version)
+        if record is None:
+            raise WorkflowNotFoundError(wf_id, only_version)
+        return _clone_data(record.metadata)
 
     async def create_invocation(
         self,
@@ -414,7 +677,7 @@ class Host:
         if isinstance(invocation_id, str) and invocation_id in self._invocations:
             raise InvocationAlreadyExistsError(invocation_id)
 
-        ir, resolved_version = self._registry._resolve_ir(workflow_id, version)
+        ir, resolved_version = self._registry.resolve_ir(workflow_id, version)
 
         if self._default_bindings:
             merged_bindings: Mapping[str, Any] | None = (

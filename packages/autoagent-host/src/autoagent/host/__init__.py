@@ -15,7 +15,7 @@ from .errors import (
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
 )
-from .host import Host, InvocationInfo
+from .host import Host, InvocationInfo, WorkflowInfo
 from .metadata import (
     DefinitionKind,
     extract_workflow_metadata,
@@ -44,7 +44,6 @@ from .records import (
     encode_suspensions,
     should_persist_user_event,
 )
-from .registry import WorkflowRegistry
 from .storage import MemoryStorage, Storage
 
 __version__ = "0.1.0"
@@ -81,9 +80,9 @@ __all__ = [
     "StorageOptions",
     "UserEventRecord",
     "WorkflowAlreadyRegisteredError",
+    "WorkflowInfo",
     "WorkflowNotFoundError",
     "WorkflowRecord",
-    "WorkflowRegistry",
     "WorkflowSummary",
     "__version__",
     "encode_errors",

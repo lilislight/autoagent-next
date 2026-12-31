@@ -14,7 +14,6 @@ from autoagent.core import (
     ContextPatch,
     Edge,
     InputMappingContext,
-    Invocation,
     Map,
     Node,
     Operator,
@@ -33,8 +32,10 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 from autoagent.host import (
-    WorkflowRegistry,
+    Host,
     extract_workflow_metadata,
+    get_definition,
+    get_entry_input,
 )
 
 
@@ -191,7 +192,7 @@ def _assert_pure_json_primitives(value: Any) -> None:
     raise AssertionError(f"Non-JSON primitive found in metadata: {type(value)!r}")
 
 
-def test_complete_metadata_extraction_and_zero_business_execution() -> None:
+async def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     service = _Service()
     trap_callable = _TrapCallable()
     trap_reducer = _TrapReducer()
@@ -267,17 +268,16 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
         ),
     )
 
-    registry = WorkflowRegistry()
-    ir = registry.register(workflow)
-
+    ir = WorkflowCompiler().compile(workflow)
     # Armed __getattr__ traps confirm Host never probes instance attributes during extraction.
     trap_callable.armed = True
     trap_reducer.armed = True
-    assert extract_workflow_metadata(ir) == registry.get_metadata(
-        "full-featured", "2026.12"
-    )
 
-    meta = registry.get_metadata("full-featured", "2026.12")
+    async with Host() as host:
+        await host.register(ir)
+        meta = await host.get_workflow_metadata("full-featured", "2026.12")
+        assert extract_workflow_metadata(ir) == meta
+
     _assert_pure_json_primitives(meta)
     assert json.loads(json.dumps(meta, allow_nan=False)) == meta
 
@@ -290,7 +290,7 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     assert meta["groups"] == []
 
     # 1. Interactive async node with continuation, retry, timeout, output_binding, user_events.
-    ask = registry.get_definition("full-featured", "2026.12", "node", "ask")
+    ask = get_definition(meta, "node", "ask")
     assert ask["operator_id"] == "interactive-op"
     assert ask["entry"] == {
         "name": "_Service.fetch",
@@ -330,15 +330,13 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     }
 
     # 2. Zero-arg target node, control edge, and empty UserEvents omitted.
-    gate = registry.get_definition("full-featured", "2026.12", "node", "gate")
+    gate = get_definition(meta, "node", "gate")
     assert gate["contract"]["accepts_input"] is False
     assert gate["contract"]["input"] is None
     assert gate["contract"]["output"] == {"type": "None", "schema": {"type": "null"}}
     assert "user_events" not in gate
 
-    e_ask_gate = registry.get_definition(
-        "full-featured", "2026.12", "edge", "e_ask_gate"
-    )
+    e_ask_gate = get_definition(meta, "edge", "e_ask_gate")
     assert e_ask_gate == {
         "id": "e_ask_gate",
         "source": "ask",
@@ -346,9 +344,7 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
         "condition": "_edge_guard",
         "is_control_edge": True,
     }
-    e_gate_stream = registry.get_definition(
-        "full-featured", "2026.12", "edge", "e_gate_stream"
-    )
+    e_gate_stream = get_definition(meta, "edge", "e_gate_stream")
     assert e_gate_stream == {
         "id": "e_gate_stream",
         "source": "gate",
@@ -357,9 +353,7 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     }
 
     # 3. Streaming + Map + Aggregation preserves distinct contract/unit/node outputs.
-    stream_node = registry.get_definition(
-        "full-featured", "2026.12", "node", "stream_workers"
-    )
+    stream_node = get_definition(meta, "node", "stream_workers")
     assert stream_node["entry"] == {
         "name": "_sync_stream",
         "is_async": False,
@@ -382,24 +376,16 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
     assert stream_node["user_events"] == {"chunk": "_on_chunk_event"}
 
     # 4. Same-type aggregation avoids duplicate output_type.
-    same_map = registry.get_definition(
-        "full-featured", "2026.12", "node", "same_type_map"
-    )
+    same_map = get_definition(meta, "node", "same_type_map")
     assert "unit_output_type" not in same_map
     assert "output_type" not in same_map
 
     # 5. Partial and callable instance names.
     assert (
-        registry.get_definition("full-featured", "2026.12", "node", "format_item")[
-            "entry"
-        ]["name"]
-        == "_partial_base"
+        get_definition(meta, "node", "format_item")["entry"]["name"] == "_partial_base"
     )
     assert (
-        registry.get_definition("full-featured", "2026.12", "node", "trap_finish")[
-            "entry"
-        ]["name"]
-        == "_TrapCallable"
+        get_definition(meta, "node", "trap_finish")["entry"]["name"] == "_TrapCallable"
     )
 
     # 6. No deprecated V2 keys anywhere.
@@ -415,7 +401,7 @@ def test_complete_metadata_extraction_and_zero_business_execution() -> None:
         assert forbidden not in text
 
 
-def test_streaming_continuation_and_map_without_aggregate() -> None:
+async def test_streaming_continuation_and_map_without_aggregate() -> None:
     service = _Service()
 
     def _suspend_entry(seed: int) -> Suspension:
@@ -447,8 +433,9 @@ def test_streaming_continuation_and_map_without_aggregate() -> None:
         edges=(Edge("e1", "cont_stream", "map_list"),),
     )
 
-    registry = WorkflowRegistry([wf])
-    cont_node = registry.get_definition("stream-and-map", "1", "node", "cont_stream")
+    async with Host([wf]) as host:
+        meta = await host.get_workflow_metadata("stream-and-map", "1")
+    cont_node = get_definition(meta, "node", "cont_stream")
     assert cont_node["continuations"] == [
         {
             "name": "stream",
@@ -463,13 +450,13 @@ def test_streaming_continuation_and_map_without_aggregate() -> None:
     }
     assert cont_node["unit_output_type"]["type"] == "ChunkBatch"
 
-    map_node = registry.get_definition("stream-and-map", "1", "node", "map_list")
+    map_node = get_definition(meta, "node", "map_list")
     assert "unit_output_type" not in map_node
     assert map_node["output_type"]["type"] == "list"
     assert map_node["output_type"]["schema"]["type"] == "array"
 
 
-def test_nested_loops_metadata_extraction() -> None:
+async def test_nested_loops_metadata_extraction() -> None:
     step = Operator("step", lambda x: x, contract=OperatorContract(int, int))
     wf = Workflow(
         id="nested-loops",
@@ -492,7 +479,8 @@ def test_nested_loops_metadata_extraction() -> None:
         ),
     )
 
-    meta = WorkflowRegistry([wf]).get_metadata("nested-loops", "1")
+    async with Host([wf]) as host:
+        meta = await host.get_workflow_metadata("nested-loops", "1")
     by_header = {loop["header_node_id"]: loop for loop in meta["loop_regions"]}
     assert set(by_header) == {"outer_head", "inner_head"}
 
@@ -511,7 +499,7 @@ def test_nested_loops_metadata_extraction() -> None:
     assert inner["node_ids"] == ["inner_head", "inner_body"]
 
 
-def test_subworkflow_groups_nested_pruned_deep_and_descriptive_identity() -> None:
+async def test_subworkflow_groups_nested_pruned_deep_and_descriptive_identity() -> None:
     op = Operator("echo", lambda x: x, contract=OperatorContract(int, int))
 
     # 1. Anti-guessing pruning case: "a/b/x" belongs to sibling placement "a/b", not pruned ("a", "b").
@@ -529,96 +517,96 @@ def test_subworkflow_groups_nested_pruned_deep_and_descriptive_identity() -> Non
         (Edge("link", "a", "a/b"),),
     )
 
-    registry = WorkflowRegistry()
-    ir = WorkflowCompiler().compile(root_anti_guess)
-    registry.register(ir)
-    meta = registry.get_metadata("anti-guess", "1")
+    async with Host() as host:
+        ir = WorkflowCompiler().compile(root_anti_guess)
+        await host.register(ir)
+        meta = await host.get_workflow_metadata("anti-guess", "1")
 
-    assert len(meta["groups"]) == 2
-    g_a, g_ab = meta["groups"]
-    assert (
-        g_a["label"],
-        g_a["parent_group_id"],
-        g_a["workflow_id"],
-        g_a["workflow_version"],
-        g_a["node_ids"],
-    ) == (
-        "a",
-        None,
-        "branch-a",
-        "3",
-        ["a/keep"],
-    )
-    assert (
-        g_ab["label"],
-        g_ab["parent_group_id"],
-        g_ab["workflow_id"],
-        g_ab["workflow_version"],
-        g_ab["node_ids"],
-    ) == (
-        "a/b",
-        None,
-        "slash-ab",
-        "9",
-        ["a/b/x"],
-    )
-    assert g_a["id"] != g_ab["id"]
-    assert registry.get_definition("anti-guess", "1", "group", g_ab["id"]) == g_ab
-
-    # 2. Ancestor group without direct nodes + multiple placements + descriptive None/0/broken-repr values.
-    broken_obj = _BrokenAnnotation()
-    child_none_zero = Workflow(None, (Node("work", op),), (), version=0)  # type: ignore[arg-type]
-    child_broken_desc = Workflow(
-        broken_obj, (Node("work", op),), (), version=broken_obj
-    )  # type: ignore[arg-type]
-    wrapper = Workflow(
-        "wrapper", (SubWorkflow("inner", child_none_zero),), (), version="2"
-    )
-    multi_nested = Workflow(
-        "multi-nested",
-        (
-            SubWorkflow("first", wrapper),
-            SubWorkflow("second", wrapper),
-            SubWorkflow("third", child_broken_desc),
-        ),
-        (Edge("e1", "first", "second"), Edge("e2", "second", "third")),
-    )
-    registry.register(multi_nested)
-    nested_meta = registry.get_metadata("multi-nested", "1")
-    _assert_pure_json_primitives(nested_meta)
-    json.dumps(nested_meta, allow_nan=False)
-
-    groups = nested_meta["groups"]
-    assert [
-        (
-            g["label"],
-            g["parent_group_id"] is not None,
-            g["workflow_id"],
-            g["workflow_version"],
-            g["node_ids"],
+        assert len(meta["groups"]) == 2
+        g_a, g_ab = meta["groups"]
+        assert (
+            g_a["label"],
+            g_a["parent_group_id"],
+            g_a["workflow_id"],
+            g_a["workflow_version"],
+            g_a["node_ids"],
+        ) == (
+            "a",
+            None,
+            "branch-a",
+            "3",
+            ["a/keep"],
         )
-        for g in groups
-    ] == [
-        ("first", False, "wrapper", "2", []),
-        ("inner", True, None, 0, ["first/inner/work"]),
-        ("second", False, "wrapper", "2", []),
-        ("inner", True, None, 0, ["second/inner/work"]),
-        ("third", False, "_BrokenAnnotation", "_BrokenAnnotation", ["third/work"]),
-    ]
-    assert len({g["id"] for g in groups}) == 5
-    assert groups[1]["parent_group_id"] == groups[0]["id"]
-    assert groups[3]["parent_group_id"] == groups[2]["id"]
+        assert (
+            g_ab["label"],
+            g_ab["parent_group_id"],
+            g_ab["workflow_id"],
+            g_ab["workflow_version"],
+            g_ab["node_ids"],
+        ) == (
+            "a/b",
+            None,
+            "slash-ab",
+            "9",
+            ["a/b/x"],
+        )
+        assert g_a["id"] != g_ab["id"]
+        assert get_definition(meta, "group", g_ab["id"]) == g_ab
 
-    # 3. Deep nesting (>1000 levels) succeeds iteratively.
-    current = Workflow("leaf", (Node("leaf", op),), ())
-    depth = 1050
-    for idx in range(depth):
-        current = Workflow(f"wrap-{idx}", (SubWorkflow(f"g{idx}", current),), ())
-    registry.register(current)
-    deep_meta = registry.get_metadata(f"wrap-{depth - 1}", "1")
-    assert len(deep_meta["groups"]) == depth
-    assert deep_meta["groups"][0]["node_ids"] == []
-    assert len(deep_meta["groups"][-1]["node_ids"]) == 1
+        # 2. Ancestor group without direct nodes + multiple placements + descriptive None/0/broken-repr values.
+        broken_obj = _BrokenAnnotation()
+        child_none_zero = Workflow(None, (Node("work", op),), (), version=0)  # type: ignore[arg-type]
+        child_broken_desc = Workflow(
+            broken_obj, (Node("work", op),), (), version=broken_obj
+        )  # type: ignore[arg-type]
+        wrapper = Workflow(
+            "wrapper", (SubWorkflow("inner", child_none_zero),), (), version="2"
+        )
+        multi_nested = Workflow(
+            "multi-nested",
+            (
+                SubWorkflow("first", wrapper),
+                SubWorkflow("second", wrapper),
+                SubWorkflow("third", child_broken_desc),
+            ),
+            (Edge("e1", "first", "second"), Edge("e2", "second", "third")),
+        )
+        await host.register(multi_nested)
+        nested_meta = await host.get_workflow_metadata("multi-nested", "1")
+        _assert_pure_json_primitives(nested_meta)
+        json.dumps(nested_meta, allow_nan=False)
+
+        groups = nested_meta["groups"]
+        assert [
+            (
+                g["label"],
+                g["parent_group_id"] is not None,
+                g["workflow_id"],
+                g["workflow_version"],
+                g["node_ids"],
+            )
+            for g in groups
+        ] == [
+            ("first", False, "wrapper", "2", []),
+            ("inner", True, None, 0, ["first/inner/work"]),
+            ("second", False, "wrapper", "2", []),
+            ("inner", True, None, 0, ["second/inner/work"]),
+            ("third", False, "_BrokenAnnotation", "_BrokenAnnotation", ["third/work"]),
+        ]
+        assert len({g["id"] for g in groups}) == 5
+        assert groups[1]["parent_group_id"] == groups[0]["id"]
+        assert groups[3]["parent_group_id"] == groups[2]["id"]
+
+        # 3. Deep nesting (>1000 levels) succeeds iteratively.
+        current = Workflow("leaf", (Node("leaf", op),), ())
+        depth = 1050
+        for idx in range(depth):
+            current = Workflow(f"wrap-{idx}", (SubWorkflow(f"g{idx}", current),), ())
+        await host.register(current)
+        deep_meta = await host.get_workflow_metadata(f"wrap-{depth - 1}", "1")
+        assert len(deep_meta["groups"]) == depth
+        assert deep_meta["groups"][0]["node_ids"] == []
+        assert len(deep_meta["groups"][-1]["node_ids"]) == 1
 
 
 async def test_broken_repr_and_eq_native_annotation_never_blocks_registration_or_run() -> (
@@ -650,28 +638,36 @@ async def test_broken_repr_and_eq_native_annotation_never_blocks_registration_or
     wf = Workflow("broken-annot-wf", (Node("n", op),), ())
     wf_dict = Workflow("broken-dict-wf", (Node("n", broken_dict_op),), ())
 
-    registry = WorkflowRegistry([wf, wf_dict])
-    assert registry.get_entry_input("broken-dict-wf", "1")["schema"] is None
-    meta = registry.get_metadata("broken-annot-wf", "1")
-    _assert_pure_json_primitives(meta)
-    json.dumps(meta, allow_nan=False)
+    async with Host([wf, wf_dict]) as host:
+        dict_meta = await host.get_workflow_metadata("broken-dict-wf", "1")
+        assert get_entry_input(dict_meta)["schema"] is None
+        meta = await host.get_workflow_metadata("broken-annot-wf", "1")
+        _assert_pure_json_primitives(meta)
+        json.dumps(meta, allow_nan=False)
 
-    node = registry.get_definition("broken-annot-wf", "1", "node", "n")
-    assert node["contract"]["input"] == {"type": "_BrokenAnnotation", "schema": None}
-    assert node["contract"]["output"] == {"type": "_BrokenAnnotation", "schema": None}
-    assert "unit_output_type" not in node
-    assert "output_type" not in node
-    assert node["continuations"][0]["inputs"] == [
-        "_BrokenAnnotation",
-        "_BrokenAnnotation",
-    ]
+        node = get_definition(meta, "node", "n")
+        assert node["contract"]["input"] == {
+            "type": "_BrokenAnnotation",
+            "schema": None,
+        }
+        assert node["contract"]["output"] == {
+            "type": "_BrokenAnnotation",
+            "schema": None,
+        }
+        assert "unit_output_type" not in node
+        assert "output_type" not in node
+        assert node["continuations"][0]["inputs"] == [
+            "_BrokenAnnotation",
+            "_BrokenAnnotation",
+        ]
 
-    # Native Core execution still runs normally with arbitrary objects.
-    sentinel = object()
-    result = await Invocation(
-        registry.get_ir("broken-annot-wf", "1"), input=sentinel
-    ).run()
-    assert result.outputs["n"] is sentinel
+        # Native Core execution still runs normally with arbitrary objects.
+        sentinel = object()
+        inv_id = await host.create_invocation(
+            "broken-annot-wf", version="1", input=sentinel
+        )
+        result = await host.run(inv_id)
+        assert result.outputs["n"] is sentinel
 
 
 async def test_p2_numeric_subclass_group_metadata_never_calls_user_conversion() -> None:
@@ -706,37 +702,38 @@ async def test_p2_numeric_subclass_group_metadata_never_calls_user_conversion() 
         )
     )
 
-    registry = WorkflowRegistry()
-    registry.register(parent_wf)
-    registry.register(parent_ir)
+    async with Host() as host:
+        await host.register(parent_wf)
+        await host.register(parent_ir)
 
-    for wid in ("p2-wf", "p2-ir"):
-        meta = registry.get_metadata(wid, "1")
-        _assert_pure_json_primitives(meta)
-        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
-        assert [
-            (g["label"], g["workflow_id"], g["workflow_version"], g["node_ids"])
-            for g in meta["groups"]
-        ] == [
-            ("int_sub", "_BadInt", "_BadInt", ["int_sub/a"]),
-            ("float_sub", "_BadFloat", "_BadFloat", ["float_sub/b"]),
-        ]
-        result = await Invocation(registry.get_ir(wid, "1"), input=42).run()
-        assert result.outputs == {"float_sub/b": 42}
+        for wid in ("p2-wf", "p2-ir"):
+            meta = await host.get_workflow_metadata(wid, "1")
+            _assert_pure_json_primitives(meta)
+            assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+            assert [
+                (g["label"], g["workflow_id"], g["workflow_version"], g["node_ids"])
+                for g in meta["groups"]
+            ] == [
+                ("int_sub", "_BadInt", "_BadInt", ["int_sub/a"]),
+                ("float_sub", "_BadFloat", "_BadFloat", ["float_sub/b"]),
+            ]
+            result = await host.run(
+                await host.create_invocation(wid, version="1", input=42)
+            )
+            assert result.outputs == {"float_sub/b": 42}
 
 
-def test_returned_metadata_views_are_detached_copies() -> None:
+async def test_returned_metadata_views_are_detached_copies() -> None:
     wf = Workflow(
         "detached",
         (Node("n", Operator("op", lambda x: x, OperatorContract(int, int))),),
         (),
     )
-    registry = WorkflowRegistry([wf])
+    async with Host([wf]) as host:
+        meta = await host.get_workflow_metadata("detached", "1")
+        meta["nodes"][0]["contract"]["input"]["schema"]["type"] = "mutated"
+        meta["nodes"].clear()
 
-    meta = registry.get_metadata("detached", "1")
-    meta["nodes"][0]["contract"]["input"]["schema"]["type"] = "mutated"
-    meta["nodes"].clear()
-
-    fresh = registry.get_metadata("detached", "1")
-    assert len(fresh["nodes"]) == 1
-    assert fresh["nodes"][0]["contract"]["input"]["schema"]["type"] == "integer"
+        fresh = await host.get_workflow_metadata("detached", "1")
+        assert len(fresh["nodes"]) == 1
+        assert fresh["nodes"][0]["contract"]["input"]["schema"]["type"] == "integer"

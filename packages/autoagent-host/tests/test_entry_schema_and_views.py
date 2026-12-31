@@ -13,7 +13,6 @@ from pydantic import BaseModel, Field
 from autoagent.core import (
     Edge,
     InputMappingContext,
-    Invocation,
     Map,
     Node,
     Operator,
@@ -23,7 +22,7 @@ from autoagent.core import (
     WorkflowCompiler,
 )
 from autoagent.host import (
-    WorkflowRegistry,
+    Host,
     get_definition,
     get_entry_input,
     get_entry_inputs,
@@ -113,7 +112,7 @@ def _assert_all_refs_resolvable(schema: dict[str, Any] | None) -> None:
             stack.extend(node)
 
 
-def test_entry_input_distinguishes_zero_arg_from_explicit_null() -> None:
+async def test_entry_input_distinguishes_zero_arg_from_explicit_null() -> None:
     zero_wf = Workflow("zero-entry", (Node("start", Operator("z", lambda: "ok")),), ())
     null_wf = Workflow(
         "null-entry",
@@ -126,15 +125,18 @@ def test_entry_input_distinguishes_zero_arg_from_explicit_null() -> None:
         (),
     )
 
-    registry = WorkflowRegistry([zero_wf, null_wf])
-    assert registry.get_entry_input("zero-entry", "1") == {
+    async with Host([zero_wf, null_wf]) as host:
+        zero_meta = await host.get_workflow_metadata("zero-entry", "1")
+        null_meta = await host.get_workflow_metadata("null-entry", "1")
+
+    assert get_entry_input(zero_meta) == {
         "entry_node_id": "start",
         "accepts_input": False,
         "mode": "none",
         "type": None,
         "schema": None,
     }
-    assert registry.get_entry_input("null-entry", "1") == {
+    assert get_entry_input(null_meta) == {
         "entry_node_id": "start",
         "accepts_input": True,
         "mode": "contract",
@@ -143,7 +145,7 @@ def test_entry_input_distinguishes_zero_arg_from_explicit_null() -> None:
     }
 
 
-def test_entry_input_contract_and_map_schemas_preserve_valid_refs() -> None:
+async def test_entry_input_contract_and_map_schemas_preserve_valid_refs() -> None:
     def _order_op(order: OrderInput) -> str:
         return order.order_id
 
@@ -156,7 +158,7 @@ def test_entry_input_contract_and_map_schemas_preserve_valid_refs() -> None:
     def _uid_op(uid: UserId) -> int:
         return int(uid)
 
-    registry = WorkflowRegistry(
+    async with Host(
         [
             Workflow("order-single", (Node("in", Operator("o", _order_op)),), ()),
             Workflow(
@@ -168,50 +170,49 @@ def test_entry_input_contract_and_map_schemas_preserve_valid_refs() -> None:
             Workflow("typed-dict", (Node("in", Operator("q", _query_op)),), ()),
             Workflow("newtype-uid", (Node("in", Operator("u", _uid_op)),), ()),
         ]
-    )
+    ) as host:
+        # Ordinary single entry reuses contract input without storing duplicate entry schema in metadata.
+        single_meta = await host.get_workflow_metadata("order-single", "1")
+        assert "entry_input" not in single_meta["nodes"][0]
+        single = get_entry_input(single_meta)
+        assert single["mode"] == "contract"
+        assert single["accepts_input"] is True
+        assert single["type"] == "OrderInput"
+        assert single["schema"]["type"] == "object"
+        assert "Address" in single["schema"]["$defs"]
+        _assert_all_refs_resolvable(single["schema"])
 
-    # Ordinary single entry reuses contract input without storing duplicate entry schema in metadata.
-    single_meta = registry.get_metadata("order-single", "1")
-    assert "entry_input" not in single_meta["nodes"][0]
-    single = registry.get_entry_input("order-single", "1")
-    assert single["mode"] == "contract"
-    assert single["accepts_input"] is True
-    assert single["type"] == "OrderInput"
-    assert single["schema"]["type"] == "object"
-    assert "Address" in single["schema"]["$defs"]
-    _assert_all_refs_resolvable(single["schema"])
+        # Map entries generate complete list[T] schema via TypeAdapter with intact $defs/$ref.
+        mapped = get_entry_input(await host.get_workflow_metadata("order-map", "1"))
+        assert mapped["mode"] == "map"
+        assert mapped["accepts_input"] is True
+        assert mapped["type"] == "list[OrderInput]"
+        assert mapped["schema"]["type"] == "array"
+        assert "Address" in mapped["schema"]["$defs"]
+        assert "OrderInput" in mapped["schema"]["$defs"]
+        _assert_all_refs_resolvable(mapped["schema"])
 
-    # Map entries generate complete list[T] schema via TypeAdapter with intact $defs/$ref.
-    mapped = registry.get_entry_input("order-map", "1")
-    assert mapped["mode"] == "map"
-    assert mapped["accepts_input"] is True
-    assert mapped["type"] == "list[OrderInput]"
-    assert mapped["schema"]["type"] == "array"
-    assert "Address" in mapped["schema"]["$defs"]
-    assert "OrderInput" in mapped["schema"]["$defs"]
-    _assert_all_refs_resolvable(mapped["schema"])
+        tree_mapped = get_entry_input(await host.get_workflow_metadata("tree-map", "1"))
+        assert tree_mapped["mode"] == "map"
+        assert tree_mapped["type"] == "list[RecursiveTree]"
+        assert tree_mapped["schema"]["type"] == "array"
+        assert "RecursiveTree" in tree_mapped["schema"]["$defs"]
+        _assert_all_refs_resolvable(tree_mapped["schema"])
 
-    tree_mapped = registry.get_entry_input("tree-map", "1")
-    assert tree_mapped["mode"] == "map"
-    assert tree_mapped["type"] == "list[RecursiveTree]"
-    assert tree_mapped["schema"]["type"] == "array"
-    assert "RecursiveTree" in tree_mapped["schema"]["$defs"]
-    _assert_all_refs_resolvable(tree_mapped["schema"])
+        td = get_entry_input(await host.get_workflow_metadata("typed-dict", "1"))
+        assert td["type"] == "FilterQuery"
+        assert td["schema"]["properties"]["mode"]["enum"] == ["all", "any"]
 
-    td = registry.get_entry_input("typed-dict", "1")
-    assert td["type"] == "FilterQuery"
-    assert td["schema"]["properties"]["mode"]["enum"] == ["all", "any"]
-
-    uid = registry.get_entry_input("newtype-uid", "1")
-    assert uid["type"] == "UserId"
-    assert uid["schema"] == {"type": "integer"}
+        uid = get_entry_input(await host.get_workflow_metadata("newtype-uid", "1"))
+        assert uid["type"] == "UserId"
+        assert uid["schema"] == {"type": "integer"}
 
 
-def test_entry_input_mapping_always_unconstrained_even_with_map() -> None:
+async def test_entry_input_mapping_always_unconstrained_even_with_map() -> None:
     def _take_int(v: int) -> int:
         return v
 
-    registry = WorkflowRegistry(
+    async with Host(
         [
             Workflow(
                 "plain-mapping",
@@ -231,16 +232,16 @@ def test_entry_input_mapping_always_unconstrained_even_with_map() -> None:
                 (),
             ),
         ]
-    )
-
-    for wid in ("plain-mapping", "map-plus-mapping"):
-        assert registry.get_entry_input(wid, "1") == {
-            "entry_node_id": "e",
-            "accepts_input": True,
-            "mode": "unconstrained",
-            "type": None,
-            "schema": None,
-        }
+    ) as host:
+        for wid in ("plain-mapping", "map-plus-mapping"):
+            meta = await host.get_workflow_metadata(wid, "1")
+            assert get_entry_input(meta) == {
+                "entry_node_id": "e",
+                "accepts_input": True,
+                "mode": "unconstrained",
+                "type": None,
+                "schema": None,
+            }
 
 
 async def test_r1_r3_unknown_aliases_recursive_opaque_and_native_execution() -> None:
@@ -276,7 +277,7 @@ async def test_r1_r3_unknown_aliases_recursive_opaque_and_native_execution() -> 
     def _nan_default_op(payload: NanDefaultInput) -> float:
         return payload.score
 
-    registry = WorkflowRegistry(
+    async with Host(
         [
             Workflow("any-entry", (Node("e", Operator("a", _any_op)),), ()),
             Workflow("any-map", (Node("e", Operator("a", _any_op), map=Map(2)),), ()),
@@ -328,80 +329,94 @@ async def test_r1_r3_unknown_aliases_recursive_opaque_and_native_execution() -> 
                 (),
             ),
         ]
-    )
+    ) as host:
 
-    # Verify every registered workflow produces valid JSON and zero dangling $refs.
-    for summary in registry.list_registered():
-        wid, ver = summary["workflow_id"], summary["version"]
-        meta = registry.get_metadata(wid, ver)
-        json.dumps(meta, allow_nan=False)
-        entry = registry.get_entry_input(wid, ver)
-        _assert_all_refs_resolvable(entry["schema"])
+        async def _entry(wid: str) -> dict[str, Any]:
+            return get_entry_input(await host.get_workflow_metadata(wid, "1"))
 
-    assert registry.get_entry_input("any-entry", "1")["schema"] is None
-    assert registry.get_entry_input("any-map", "1")["schema"] == {"type": "array"}
-    assert registry.get_entry_input("opaque-entry", "1")["schema"] is None
-    assert registry.get_entry_input("opaque-map", "1")["schema"] == {"type": "array"}
-    assert registry.get_entry_input("fwd-entry", "1")["schema"] is None
-    assert registry.get_entry_input("fwd-map", "1")["schema"] == {"type": "array"}
-    assert registry.get_entry_input("cb-entry", "1")["schema"] is None
+        # Verify every registered workflow produces valid JSON and zero dangling $refs.
+        for info in (await host.list_workflows()).items:
+            meta = await host.get_workflow_metadata(info.workflow_id, info.version)
+            json.dumps(meta, allow_nan=False)
+            entry = get_entry_input(meta)
+            _assert_all_refs_resolvable(entry["schema"])
 
-    # R1 assertions
-    assert registry.get_entry_input("deferred-entry", "1") == {
-        "entry_node_id": "e",
-        "accepts_input": True,
-        "mode": "contract",
-        "type": "DeferredAlias",
-        "schema": None,
-    }
-    assert registry.get_entry_input("deferred-map", "1") == {
-        "entry_node_id": "e",
-        "accepts_input": True,
-        "mode": "map",
-        "type": "list[DeferredAlias]",
-        "schema": {"type": "array"},
-    }
-    assert registry.get_entry_input("rec-alias-entry", "1") == {
-        "entry_node_id": "e",
-        "accepts_input": True,
-        "mode": "contract",
-        "type": "RecursiveOpaqueTuple",
-        "schema": None,
-    }
-    assert registry.get_entry_input("rec-alias-map", "1") == {
-        "entry_node_id": "e",
-        "accepts_input": True,
-        "mode": "map",
-        "type": "list[RecursiveOpaqueTuple]",
-        "schema": {"type": "array"},
-    }
+        assert (await _entry("any-entry"))["schema"] is None
+        assert (await _entry("any-map"))["schema"] == {"type": "array"}
+        assert (await _entry("opaque-entry"))["schema"] is None
+        assert (await _entry("opaque-map"))["schema"] == {"type": "array"}
+        assert (await _entry("fwd-entry"))["schema"] is None
+        assert (await _entry("fwd-map"))["schema"] == {"type": "array"}
+        assert (await _entry("cb-entry"))["schema"] is None
 
-    # R3 assertions: ordinary entry omits schema, Map entry keeps basic array shape, zero dangling $ref
-    assert registry.get_entry_input("rec-tuple-entry", "1")["schema"] is None
-    assert registry.get_entry_input("rec-tuple-map", "1")["schema"] == {"type": "array"}
+        # R1 assertions
+        assert await _entry("deferred-entry") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "contract",
+            "type": "DeferredAlias",
+            "schema": None,
+        }
+        assert await _entry("deferred-map") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "map",
+            "type": "list[DeferredAlias]",
+            "schema": {"type": "array"},
+        }
+        assert await _entry("rec-alias-entry") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "contract",
+            "type": "RecursiveOpaqueTuple",
+            "schema": None,
+        }
+        assert await _entry("rec-alias-map") == {
+            "entry_node_id": "e",
+            "accepts_input": True,
+            "mode": "map",
+            "type": "list[RecursiveOpaqueTuple]",
+            "schema": {"type": "array"},
+        }
 
-    # Unschemable generic containers omit schema on ordinary entry rather than parsing type args
-    assert registry.get_entry_input("opaque-list", "1")["schema"] is None
-    assert registry.get_entry_input("opaque-dict", "1")["schema"] is None
+        # R3 assertions: ordinary entry omits schema, Map entry keeps basic array shape, zero dangling $ref
+        assert (await _entry("rec-tuple-entry"))["schema"] is None
+        assert (await _entry("rec-tuple-map"))["schema"] == {"type": "array"}
 
-    # Non-finite float default omits schema rather than crashing or emitting NaN
-    assert registry.get_entry_input("nan-default", "1")["schema"] is None
+        # Unschemable generic containers omit schema on ordinary entry rather than parsing type args
+        assert (await _entry("opaque-list"))["schema"] is None
+        assert (await _entry("opaque-dict"))["schema"] is None
 
-    # End-to-end native execution succeeds for R1/R3/opaque/unvalidated workflows!
-    handle = CustomOpaque()
-    pair = (RecursiveTree("root", []), handle)
-    assert (
-        await Invocation(registry.get_ir("deferred-entry", "1"), input=handle).run()
-    ).outputs["e"] is handle
-    assert (
-        await Invocation(registry.get_ir("rec-alias-entry", "1"), input=pair).run()
-    ).outputs["e"] == pair
-    assert (
-        await Invocation(registry.get_ir("rec-tuple-map", "1"), input=[pair]).run()
-    ).outputs["e"] == [pair]
-    assert (
-        await Invocation(registry.get_ir("int-native", "1"), input="native-str").run()
-    ).outputs == {"e": "native-str"}
+        # Non-finite float default omits schema rather than crashing or emitting NaN
+        assert (await _entry("nan-default"))["schema"] is None
+
+        # End-to-end native execution succeeds for R1/R3/opaque/unvalidated workflows!
+        handle = CustomOpaque()
+        pair = (RecursiveTree("root", []), handle)
+        assert (
+            await host.run(
+                await host.create_invocation(
+                    "deferred-entry", version="1", input=handle
+                )
+            )
+        ).outputs["e"] is handle
+        assert (
+            await host.run(
+                await host.create_invocation("rec-alias-entry", version="1", input=pair)
+            )
+        ).outputs["e"] == pair
+        assert (
+            await host.run(
+                await host.create_invocation("rec-tuple-map", version="1", input=[pair])
+            )
+        ).outputs["e"] == [pair]
+        assert (
+            await host.run(
+                await host.create_invocation(
+                    "int-native", version="1", input="native-str"
+                )
+            )
+        ).outputs == {"e": "native-str"}
 
 
 async def test_p1_broken_class_attr_annotation_workflow_ir_ordinary_and_map() -> None:
@@ -428,42 +443,46 @@ async def test_p1_broken_class_attr_annotation_workflow_ir_ordinary_and_map() ->
         Workflow("p1-map-ir", (Node("e", map_op, map=Map(max_concurrency=2)),), ())
     )
 
-    registry = WorkflowRegistry()
-    registry.register(ordinary_wf)
-    registry.register(ordinary_ir)
-    registry.register(map_wf)
-    registry.register(map_ir)
+    async with Host() as host:
+        await host.register(ordinary_wf)
+        await host.register(ordinary_ir)
+        await host.register(map_wf)
+        await host.register(map_ir)
 
-    for wid in ("p1-ordinary-wf", "p1-ordinary-ir"):
-        meta = registry.get_metadata(wid, "1")
-        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
-        assert registry.get_entry_input(wid, "1") == {
-            "entry_node_id": "e",
-            "accepts_input": True,
-            "mode": "contract",
-            "type": "BrokenClassAttr",
-            "schema": None,
-        }
-        sentinel = object()
-        res = await Invocation(registry.get_ir(wid, "1"), input=sentinel).run()
-        assert res.outputs["e"] is sentinel
+        for wid in ("p1-ordinary-wf", "p1-ordinary-ir"):
+            meta = await host.get_workflow_metadata(wid, "1")
+            assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+            assert get_entry_input(meta) == {
+                "entry_node_id": "e",
+                "accepts_input": True,
+                "mode": "contract",
+                "type": "BrokenClassAttr",
+                "schema": None,
+            }
+            sentinel = object()
+            res = await host.run(
+                await host.create_invocation(wid, version="1", input=sentinel)
+            )
+            assert res.outputs["e"] is sentinel
 
-    for wid in ("p1-map-wf", "p1-map-ir"):
-        meta = registry.get_metadata(wid, "1")
-        assert json.loads(json.dumps(meta, allow_nan=False)) == meta
-        assert registry.get_entry_input(wid, "1") == {
-            "entry_node_id": "e",
-            "accepts_input": True,
-            "mode": "map",
-            "type": "list[BrokenClassAttr]",
-            "schema": {"type": "array"},
-        }
-        items = [object(), object()]
-        res = await Invocation(registry.get_ir(wid, "1"), input=items).run()
-        assert res.outputs["e"] == items
+        for wid in ("p1-map-wf", "p1-map-ir"):
+            meta = await host.get_workflow_metadata(wid, "1")
+            assert json.loads(json.dumps(meta, allow_nan=False)) == meta
+            assert get_entry_input(meta) == {
+                "entry_node_id": "e",
+                "accepts_input": True,
+                "mode": "map",
+                "type": "list[BrokenClassAttr]",
+                "schema": {"type": "array"},
+            }
+            items = [object(), object()]
+            res = await host.run(
+                await host.create_invocation(wid, version="1", input=items)
+            )
+            assert res.outputs["e"] == items
 
 
-def test_single_source_queries_graph_definitions_and_multi_entry(
+async def test_single_source_queries_graph_definitions_and_multi_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import autoagent.host.metadata as metadata_mod
@@ -499,19 +518,42 @@ def test_single_source_queries_graph_definitions_and_multi_entry(
         ),
     )
 
-    registry = WorkflowRegistry([wf])
+    async with Host([wf]) as host:
+        # Subsequent list/metadata/entry/graph/definition queries must NOT re-invoke Pydantic TypeAdapter!
+        def _forbid_schema(_annotation: Any) -> None:
+            raise AssertionError("Schema generator must not run during queries")
 
-    # Subsequent entry/graph/definition queries must NOT re-invoke Pydantic TypeAdapter!
-    def _forbid_schema(_annotation: Any) -> None:
-        raise AssertionError("Schema generator must not run during queries")
+        monkeypatch.setattr(metadata_mod, "_pydantic_schema", _forbid_schema)
 
-    monkeypatch.setattr(metadata_mod, "_pydantic_schema", _forbid_schema)
+        meta = await host.get_workflow_metadata("multi-view", "1.2")
+        [info] = (await host.list_workflows()).items
 
-    meta = registry.get_metadata("multi-view", "1.2")
-    summary = registry.get_summary("multi-view", "1.2")
-    graph = registry.get_graph("multi-view", "1.2")
+    summary = workflow_summary(meta, runnable=True)
+    graph = workflow_graph(meta, runnable=True)
 
-    assert summary == workflow_summary(meta, runnable=True)
+    assert (
+        info.workflow_id,
+        info.version,
+        info.failure_policy,
+        list(info.entry_node_ids),
+        list(info.exit_node_ids),
+        info.node_count,
+        info.edge_count,
+        info.loop_count,
+        info.group_count,
+        info.runnable,
+    ) == (
+        summary["workflow_id"],
+        summary["version"],
+        summary["failure_policy"],
+        summary["entry_node_ids"],
+        summary["exit_node_ids"],
+        summary["node_count"],
+        summary["edge_count"],
+        summary["loop_count"],
+        summary["group_count"],
+        summary["runnable"],
+    )
     assert workflow_summary(meta)["runnable"] is False
     assert summary == {
         "workflow_id": "multi-view",
@@ -526,7 +568,6 @@ def test_single_source_queries_graph_definitions_and_multi_entry(
         "runnable": True,
     }
 
-    assert graph == workflow_graph(meta, runnable=True)
     assert workflow_graph(meta)["runnable"] is False
     assert graph["nodes"] == [
         {"id": "entry_zero", "operator_id": "z", "mapped": False},
@@ -565,33 +606,26 @@ def test_single_source_queries_graph_definitions_and_multi_entry(
     for gedge in graph["edges"]:
         assert "condition" not in gedge
 
-    # Definition queries agree with single Metadata source (including standalone projection).
-    assert registry.get_definition("multi-view", "1.2", "workflow") == meta
-    assert get_definition(meta, "node", "sink") == registry.get_definition(
-        "multi-view", "1.2", "node", "sink"
-    )
-    assert get_definition(meta, "edge", "e2") == registry.get_definition(
-        "multi-view", "1.2", "edge", "e2"
-    )
+    # Definition queries agree with single Metadata source.
+    assert get_definition(meta, "workflow") == meta
+    assert get_definition(meta, "node", "sink")["id"] == "sink"
+    assert get_definition(meta, "edge", "e2")["id"] == "e2"
     group_id = meta["groups"][0]["id"]
-    assert get_definition(meta, "group", group_id) == registry.get_definition(
-        "multi-view", "1.2", "group", group_id
-    )
+    assert get_definition(meta, "group", group_id)["id"] == group_id
 
     with pytest.raises(ValueError, match="workflow"):
-        registry.get_definition("multi-view", "1.2", "workflow", "extra")
+        get_definition(meta, "workflow", "extra")
     with pytest.raises(ValueError, match="Unknown definition kind"):
-        registry.get_definition("multi-view", "1.2", "bad", "id")  # type: ignore[arg-type]
+        get_definition(meta, "bad", "id")  # type: ignore[arg-type]
     with pytest.raises(KeyError):
-        registry.get_definition("multi-view", "1.2", "node", "missing")
+        get_definition(meta, "node", "missing")
     with pytest.raises(KeyError):
-        registry.get_definition("multi-view", "1.2", "edge", "missing")
+        get_definition(meta, "edge", "missing")
     with pytest.raises(KeyError):
-        registry.get_definition("multi-view", "1.2", "group", "missing")
+        get_definition(meta, "group", "missing")
 
     # Multi-entry selection rules.
-    entries = registry.get_entry_inputs("multi-view", "1.2")
-    assert entries == get_entry_inputs(meta)
+    entries = get_entry_inputs(meta)
     assert entries == [
         {
             "entry_node_id": "entry_zero",
@@ -608,10 +642,10 @@ def test_single_source_queries_graph_definitions_and_multi_entry(
             "schema": {"items": {"type": "string"}, "type": "array"},
         },
     ]
-    assert registry.get_entry_input("multi-view", "1.2", "entry_batch") == entries[1]
+    assert get_entry_input(meta, "entry_batch") == entries[1]
     assert get_entry_input(meta, "entry_zero") == entries[0]
 
     with pytest.raises(ValueError, match="multiple entries"):
-        registry.get_entry_input("multi-view", "1.2")
+        get_entry_input(meta)
     with pytest.raises(ValueError, match="not a structural entry"):
-        registry.get_entry_input("multi-view", "1.2", "sink")
+        get_entry_input(meta, "sink")
