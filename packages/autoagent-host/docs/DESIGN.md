@@ -23,12 +23,12 @@ Host 在逻辑上收敛为四块高内聚组件：
 | Event Pipeline | 对接 Core 独立同步 Runtime/User Event Handler；进程内实时订阅；数据库模式下的同步编码隔离、异步缓冲、批量写入、Backpressure 与关闭 flush | 兼顾低延迟实时推流与非阻塞审计落盘，支持历史回放与实时订阅无缝衔接 |
 | Codec & Storage | 默认通用 `Codec` 与可独立使用的 `Storage`（`MemoryStorage` + 基于 SQLAlchemy 的 `DatabaseStorage`） | 负责 5 类标准事实的持久化与查询：Workflow Metadata、Invocation & Result/Context、Checkpoint、RuntimeEvent、UserEvent |
 
-查询边界分开。Host 只提供驻留状态、原生结果及观察，Storage 只提供已保存的历史。由上层 Server 按需组合，Host 不自动回查 Storage。Lifecycle 负责各组件启停与关闭协调。
+Host 是应用操作的统一入口。Registry、Storage、Codec 和事件管线由内部协作。查询按使用目的组织，Host 负责合并可展示的当前与历史数据，执行与控制仅使用当前可执行定义和驻留实例。调用方无须自行合并两套查询。分步实施见 [Phase 4.1.1](requirements/PHASE4.1.1.md) 和路线图。
 
 ## 3. Storage 与 Events
 
 - Storage 属于 Host Package 内部，保持可独立使用，不另建 Storage Package。
-- 沿用默认 MemoryStorage 的总体设计。显式 `storage=None` 可关闭历史存储，保留原生运行路径。已保存历史默认保留，终态 Invocation 驻留与历史保留分开管理。
+- 默认 `storage=None`，仅驻留运行，不写历史、不自动调用 Codec。显式配置 `MemoryStorage` 可在该存储实例内保留历史，数据库后端在 Phase 4.2 提供。Codec 独立可配置，也可由展示层自行使用。终态 Invocation 暂留内存。
 - 支持数据库持久化，技术方向为 SQLAlchemy ORM、SQLite 和 PostgreSQL。数据库模式不以完整内存历史为前提；已提交 Event 可以释放其临时内存引用，不依赖 Invocation 进入终态。
 - 运行数据与业务产品数据分离。通用范围为 Workflow 元数据、Invocation 记录、Checkpoint、Runtime Event、User Event、执行结果等。Session、Conversation、用户与 App 数据由上层定义。
 - Checkpoint 用于恢复，Runtime Event 用于观测，User Event 用于业务交互；不使用事件历史重建 Core RuntimeState。两种事件保留各自 Core 契约。Checkpoint 由 Host 在稳定边界主动提取，不经过 Event Handler。
@@ -44,7 +44,7 @@ Host 在逻辑上收敛为四块高内聚组件：
 - 启用 Storage 后必存 Workflow Metadata、Invocation 基本信息和 Errors。在创建 Invocation 时通过 `storage_options` 指定 `StorageOptions`，不提供 Host 级覆盖。Input、Outputs、Result Context 和两类 Event 分别可选，仅 Context 默认关闭，其余四项默认开启。
 - `runtime_event_level` 独立控制 Core 事件详细程度。保存开关只影响对应历史内容。UserEvent 还须满足 DEC-043 的 `event.persist`。禁存临时事件不影响其正常交付、编号或其他记录。
 - 历史记录在 created、paused、suspended、completed、failed、cancelled 稳定边界更新，包含公开挂起信息。实时状态以 Core 为准。挂起和暂停不自动创建快照。手动保存及卸载前保存的 Checkpoint 各有独立 ID，允许多份共存。关闭历史 Context 不裁剪快照。
-- 后续集成时，注册或创建的必要写入失败应报告操作失败。执行结果和事件保存失败独立报告，不改变业务执行结论。手动保存失败报错，卸载前必须成功保存，否则保留驻留实例。
+- 后续集成时，注册或创建的必要写入失败应报告操作失败。执行结果和事件保存失败独立报告，不改变业务执行结论。手动保存失败报错。卸载与保存是否联动留到 Phase 4.1.3 确认。
 
 ### 3.2 Codec 与独立存储契约（HD-015）
 
@@ -70,7 +70,7 @@ Host 在逻辑上收敛为四块高内聚组件：
 
 ## 5. 上层边界
 
-本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host 或 Storage，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可同时组合 `autoagent-host` 与 `autoagent-agent`：由 `agent` 提供 `agent_workflow`、工具与状态模型，由上层应用管理 Session ↔ Invocation 映射、将运行期依赖（如 `AgentDeps`）通过 `bindings` 注入并交由 `host` 托管执行、流式订阅与挂起恢复。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
+本地 Server 将 Host API 服务化；Workflow UI 提供通用开发调试视图。CLI 可直接使用 Host，也可通过 Server 控制其他进程。Evaluation 可消费标准执行记录。Coding Agent、Agent App 可同时组合 `autoagent-host` 与 `autoagent-agent`：由 `agent` 提供 `agent_workflow`、工具与状态模型，由上层应用管理 Session ↔ Invocation 映射、将运行期依赖（如 `AgentDeps`）通过 `bindings` 注入并交由 `host` 托管执行、流式订阅与挂起恢复。未来中心化平台在 Worker 内使用 Host，自行负责 Worker 分配、所有权、路由、租约与故障协调；不在 Host 内提前实现这些能力。上述均为上层独立功能，不属于当前 Host 实现范围。
 
 ## 6. 纵向递进设计与实现策略（HD-010）
 
@@ -100,7 +100,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 
 - 调用方提供已经构建的 Workflow 或已经编译的 WorkflowIR。传入 Workflow 时由 Core WorkflowCompiler 编译一次，传入 IR 时直接复用，不重复实现 Compiler 或执行图。
 - Registry 保存可执行 IR，供多个 Invocation 共享。注册时提取并保存对应 Metadata；注册成功后才可被查询和用于新执行，编译/必要存储失败不得留下半注册的可执行条目。具体同步/异步 API、并发准入与提交机制在 Lifecycle / Storage 设计中确定。
 - 支持启动配置中的注册及 Host 运行期间新增注册；例如 Agent 生成代码、外部加载为 Workflow 后调用注册。两条路径遵守同一注册语义。Host 不负责读取 Python 文件、执行源码、代码部署、更新项目 manifest 或自动扫描。
-- Host 自建的 Registry 随 Host 释放，外部传入的 Registry 由调用方持有，关闭 Host 不清空外部注册项或删除历史记录。SubWorkflow 是静态展开的 placement，不自动作为独立可执行 Workflow 注册。
+- Registry 仅由 Host 内部持有。注册完成后保留共享 IR 和静态 Metadata，释放初始配置中对原始 Workflow 的额外引用。关闭不删除历史。SubWorkflow 是静态展开的 placement，不自动作为独立可执行 Workflow 注册。
 - 可执行定义仅驻留内存，不把 Workflow/IR 中的 Callable、Reducer 等代码对象持久化。历史 Metadata 可独立保存、查询，即使当前 Host 未注册对应版本。
 
 ### 7.3 Workflow Metadata
@@ -120,7 +120,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 
 
 类型信息服务于 Inspector、输入示例及外部 UI；相同语义不重复定义 Schema，保留 Operator、Unit 和 Node 最终输出之间的真实差异（例如 Stream reducer / Map aggregation）。保存可读描述而非 Callable、源代码、私有索引或固定 Hook 协议的重复 Schema。允许缺少无法提取的描述，不以 Metadata 生成能力限制 Core 合法类型。完整原始 Workflow 图不是必需内容。
 
-不继承 V2 的 Capability/SystemCommand、Signal、Resource、Recovery Mode、Session、Hook Version、旧 Edge on=complete/error 或源码部署数据。Workflow/Node/Edge 的详细配置可以按需查询，不必随 Graph 一次返回全部数据。具体 DTO、格式版本、注册时间、扩展描述字段、查询分页、字段去重与物理存储留给 Phase 1.6 / 2。
+不继承 V2 的 Capability/SystemCommand、Signal、Resource、Recovery Mode、Session、Hook Version、旧 Edge on=complete/error 或源码部署数据。Workflow/Node/Edge 的详细配置可以按需查询，不必随 Graph 一次返回全部数据。
 
 ### 7.4 SubWorkflow Group
 
@@ -145,7 +145,11 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 ### 7.6 查询功能
 
-提供注册、按 ID + Version 获取可执行 IR、列出当前注册项、读取及列出历史 Metadata、轻量 Graph、按需 Definition 与入口描述。历史可由 Storage 独立查询，不需要加载 IR 或初始化 Invocation；当前可执行性由 Host 提供。具体 API 命名及查询契约在统一数据模型和实现阶段确定。
+应用通过三个异步方法管理 Workflow。注册时由外部提供定义，修改后以新版本重新注册。Host 不返回原始 Workflow 或 IR。
+
+- `register(workflow)` 成功返回 `None`。启用存储时复用静态 Metadata，直接调用 `save_workflow` 做原子冲突判断，成功后才发布。启动批次统一发布，已成功的单条历史写入可保留。
+- `list_workflows` 合并当前与历史摘要，按 ID 和版本去重，`runnable` 仅表示本 Host 已注册。筛选后按键升序分页。
+- `get_workflow_metadata` 返回独立的静态描述，优先当前定义，缺失时读取历史。省略版本时合并范围须唯一。创建 Invocation 仅看当前注册版本，历史不能提供可执行代码。
 
 2026-12-17 负责人允许先行开发 Registry 中不依赖 Storage 的部分，见 [PHASE1.1](requirements/PHASE1.1.md)。历史持久化、跨重启一致性与完整生命周期留待后续阶段，不新增临时 Storage 抽象。
 
@@ -153,20 +157,20 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；历史 Metadata 接入按当前路线图 Phase 3 / 4 推进。
 
-## 8. Host 运行时托管（Phase 2 已确认契约）
+## 8. Host 运行时托管（Phase 2 基线及 Phase 4.1.1 修订）
 
-本节记录 2026-12-28 负责人确认的 Phase 2 进程内 Host 运行时托管契约（依据 HD-010 / HD-011，实施细则见 [PHASE2](requirements/PHASE2.md)）。本阶段聚焦基于 Core 的纯内存多任务托管，不包含事件推流/落盘、Codec、Storage 与 Checkpoint/Unload/Load。
+本节记录 2026-12-28 负责人确认的 Phase 2 进程内 Host 运行时托管契约（依据 HD-010 / HD-011，实施细则见 [PHASE2](requirements/PHASE2.md)）。本阶段聚焦基于 Core 的纯内存多任务托管，不包含事件推流/落盘、Codec、Storage 与 Checkpoint/Unload/Load。 Workflow 公开边界按 HD-018 至 HD-020 修订，实施状态见 ROADMAP。
 
 ### 8.1 全异步边界与演进前提
 
 - 后续 Phase 3/4 的 `Storage` 协议统一全 `async`，不维护同步与异步双套存储契约。
 - `Host` 对外凡涉及生命周期协调、工作流注册、任务创建与控制、以及未来会触及 Storage I/O 的读写与查询接口一律采用 `async def`（含 `register` 与 `respond`）。
-- 仅 `Host(...)` 构造、纯内存只读属性（如 `registry` 及状态属性）与 `watch(...)`（与 Core `Invocation.watch()` 对齐，直接返回 `AsyncIterator`）保持同步形态。
+- 仅 `Host(...)` 构造、纯内存只读属性（如状态属性）与 `watch(...)`（与 Core `Invocation.watch()` 对齐，直接返回 `AsyncIterator`）保持同步形态。
 - Phase 1 已验收的独立 `WorkflowRegistry` 维持纯同步进程内能力不变；`Host` 组合持有它作为进程内编译与静态描述底座。
 
 ### 8.2 Host 生命周期与优雅关闭
 
-- `async with host:` 管理启停。启动时按顺序验证并一次发布初始注册批次，失败不进入运行态且保留外部 Registry 原状。成功启动后绑定当前 Event Loop，禁止重复启动及关闭后重启。
+- `async with host:` 管理启停。启动时按顺序验证并一次发布初始注册批次，失败不进入运行态且不发布该批次。成功启动后绑定当前 Event Loop，禁止重复启动及关闭后重启。
 - Host 自行检查生命周期和 Loop 归属，覆盖注册、查询、控制、观察及关闭。Core 继续负责 Invocation 控制准入。Host 进入关闭流程即拒绝新业务操作，并发关闭者等待同一次清理。
 - 结束存量观察。关闭时阻止尚未开始的后台提交在关闭后启动。对于已运行的前台或后台驱动，沿用 Core cancel 并等待收尾，已在取消的只等待。不得取消调用方的业务 Task。无驱动的 created、paused、suspended 不强制取消。清理后释放 Host 持有的运行引用。
 
@@ -174,7 +178,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 - 支持在构造 Host 时传入初始工作流列表（于 `start()` 自动注册），也支持运行期间调用异步注册接口动态新增 `Workflow` 或已编译 `WorkflowIR`。
 - 注册规则完全沿用 §7 与 Phase 1 验收契约：以 `(workflow_id, version)` 为唯一键，多版本共存，同键重复注册报错，编译失败不留半注册条目，不提供覆盖替换或注销。
-- 静态查询复用 `host.registry`。该属性返回原 Registry，直接访问沿用独立同步语义，绕过 Host 生命周期检查。受托管的动态注册使用 `await host.register(...)`。
+- 静态查询统一经 §7.6 的异步接口，遵守 Host 生命周期与事件循环检查。移除公开 Registry 属性、构造注入和包顶层导出。
 
 ### 8.4 Invocation 创建、驻留与 Runtime Bindings
 
@@ -199,6 +203,8 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 - **结果**：get_result 与空闲时正常返回的 wait 读取 Core 当前结果，非终态为 Live View。等待驱动返回的是该次边界结果，保留 DEC-041 原生引用语义。
 - **观察**：watch 沿用 Core 的最新状态观察与终态交付语义。单个订阅取消不影响执行或其他订阅。Host 关闭时结束存量订阅并唤醒阻塞取值，无需改变 Invocation 状态或等待消费者退出。
 - **终态驻留策略**：进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
+
+后续方向（4.1.2 待设计）：`list_invocations` 合并轻量摘要，驻留优先，再按状态、驻留标记筛选分页。`get_invocation` 拟以 `include_data=False` 控制展示数据，缺失字段和无存储时的展示规则待定。`get_result` 和 `watch` 保持驻留语义。4.1.1 不改变 Invocation 接口。
 
 ### 8.7 本阶段明确延后的能力
 
