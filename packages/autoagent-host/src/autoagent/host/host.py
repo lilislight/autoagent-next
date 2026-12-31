@@ -3,25 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import inspect
+import logging
 import weakref
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator, Mapping
 from contextlib import aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
 from time import time_ns
 from types import TracebackType
-from typing import Any, Self
+from typing import Any, Literal, Self
 from uuid import uuid4
 
 from autoagent.core import (
     ContractError,
+    ErrorInfo,
     Invocation,
     InvocationControlError,
     InvocationResult,
     InvocationStatus,
     SuspensionID,
+    SuspensionInfo,
     Workflow,
     WorkflowIR,
 )
@@ -35,7 +39,18 @@ from .errors import (
     InvocationNotFoundError,
     WorkflowNotFoundError,
 )
-from .records import Page, WorkflowRecord, WorkflowSummary
+from .records import (
+    NOT_SAVED,
+    UNSET,
+    InvocationRecord,
+    InvocationSummary,
+    InvocationUpdate,
+    Page,
+    StorageOptions,
+    WorkflowRecord,
+    WorkflowSummary,
+    encode_suspensions,
+)
 from .registry import (
     WorkflowInfo,
     _key_str,
@@ -52,6 +67,35 @@ from .storage import (
 )
 
 _UNSET = object()
+_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_logger = logging.getLogger(__name__)
+
+type FieldValueState = Literal["not_saved", "unset", "null", "value"]
+type SaveOperation = Literal["boundary", "respond"]
+
+
+def _safe_error_message(exc: BaseException, *, max_len: int = 240) -> str:
+    """Extract a single-line, bounded, payload-safe diagnostic summary."""
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 - user __str__ must never break save reporting.
+        return f"<{type(exc).__qualname__}>"
+    text = " ".join(text.split())
+    if not text:
+        return type(exc).__qualname__
+    if len(text) > max_len:
+        return f"{text[: max_len - 3]}..."
+    return text
+
+
+def _project_saved_field(raw: Any, codec: Codec) -> tuple[Any, FieldValueState]:
+    if raw is NOT_SAVED:
+        return None, "not_saved"
+    if raw is UNSET:
+        return None, "unset"
+    if raw is None:
+        return None, "null"
+    return _clone_data(codec.json_view(raw)), "value"
 
 
 def _now_us() -> int:
@@ -88,8 +132,36 @@ class _HostLifecycle(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class InvocationSaveError:
+    """Resident-only summary of the most recent post-execution persistence failure."""
+
+    operation: SaveOperation
+    timestamp: int
+    error_type: str
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationDataView:
+    """Detached JSON-compatible projection of a persisted InvocationRecord."""
+
+    status: InvocationStatus
+    updated_at: int
+    entry: str | None
+    storage_options: StorageOptions
+    input: Any
+    input_state: FieldValueState
+    outputs: Any
+    outputs_state: FieldValueState
+    context: Any
+    context_state: FieldValueState
+    suspensions: tuple[SuspensionInfo, ...]
+    errors: tuple[ErrorInfo, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class InvocationInfo:
-    """Lightweight metadata summary for a hosted invocation."""
+    """Lightweight metadata summary for a hosted or historical invocation."""
 
     invocation_id: str
     workflow_id: str
@@ -97,8 +169,33 @@ class InvocationInfo:
     status: InvocationStatus
     has_active_drive: bool
     suspension_count: int
+    error_count: int
     created_at: int
     updated_at: int
+    resident: bool
+
+
+@dataclass(frozen=True, slots=True)
+class InvocationDetail(InvocationInfo):
+    """Unified invocation detail combining current summary, save error, and saved data."""
+
+    last_save_error: InvocationSaveError | None = None
+    data: InvocationDataView | None = None
+
+
+def _summary_to_invocation_info(summary: InvocationSummary) -> InvocationInfo:
+    return InvocationInfo(
+        invocation_id=summary.invocation_id,
+        workflow_id=summary.workflow_id,
+        workflow_version=summary.workflow_version,
+        status=summary.status,
+        has_active_drive=False,
+        suspension_count=summary.suspension_count,
+        error_count=summary.error_count,
+        created_at=summary.created_at,
+        updated_at=summary.updated_at,
+        resident=False,
+    )
 
 
 @dataclass(slots=True)
@@ -108,12 +205,22 @@ class _InvocationEntry:
     workflow_version: str
     created_at: int
     updated_at: int
+    storage_options: StorageOptions = field(default_factory=StorageOptions)
     drive_task: asyncio.Task[InvocationResult] | None = None
     last_drive_error: BaseException | None = None
     last_drive_traceback: TracebackType | None = None
+    last_boundary_result: InvocationResult | None = None
+    last_boundary_save: asyncio.Task[None] | None = None
+    last_drive_save: asyncio.Task[None] | None = None
+    drive_saves: dict[asyncio.Task[InvocationResult], asyncio.Task[None]] = field(
+        default_factory=dict
+    )
+    save_tail: asyncio.Task[None] | None = None
+    last_save_error: InvocationSaveError | None = None
 
     def to_info(self) -> InvocationInfo:
-        state = self.invocation.result.state
+        res = self.invocation.result
+        state = res.state
         return InvocationInfo(
             invocation_id=self.invocation.id,
             workflow_id=self.workflow_id,
@@ -121,8 +228,28 @@ class _InvocationEntry:
             status=state.status,
             has_active_drive=self.drive_task is not None and not self.drive_task.done(),
             suspension_count=len(state.suspensions),
+            error_count=len(res.errors),
             created_at=self.created_at,
             updated_at=self.updated_at,
+            resident=True,
+        )
+
+    def to_detail(self, data: InvocationDataView | None = None) -> InvocationDetail:
+        res = self.invocation.result
+        state = res.state
+        return InvocationDetail(
+            invocation_id=self.invocation.id,
+            workflow_id=self.workflow_id,
+            workflow_version=self.workflow_version,
+            status=state.status,
+            has_active_drive=self.drive_task is not None and not self.drive_task.done(),
+            suspension_count=len(state.suspensions),
+            error_count=len(res.errors),
+            created_at=self.created_at,
+            updated_at=self.updated_at,
+            resident=True,
+            last_save_error=self.last_save_error,
+            data=data,
         )
 
 
@@ -271,6 +398,8 @@ class Host:
         self._storage: Storage | None = storage
         self._codec: Codec = DefaultCodec() if codec is None else codec
         self._invocations: dict[str, _InvocationEntry] = {}
+        self._invocation_order: list[tuple[int, str]] = []
+        self._pending_invocations: set[str] = set()
         self._watches: weakref.WeakSet[_HostWatch] = weakref.WeakSet()
         self._state = _HostLifecycle.CREATED
         self._starting = False
@@ -431,6 +560,20 @@ class Host:
 
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+
+            if self._storage is not None:
+                for entry in entries:
+                    self._settle_done_drive(entry)
+                    res = entry.invocation.result
+                    if res.state.status in _TERMINAL_STATUSES:
+                        self._capture_boundary(loop, entry, res)
+                save_pending = [
+                    entry.save_tail
+                    for entry in entries
+                    if entry.save_tail is not None and not entry.save_tail.done()
+                ]
+                if save_pending:
+                    await asyncio.gather(*save_pending, return_exceptions=True)
         finally:
             self._release_resources()
 
@@ -438,7 +581,15 @@ class Host:
         for entry in self._invocations.values():
             entry.drive_task = None
             entry.last_drive_error = entry.last_drive_traceback = None
+            entry.last_boundary_result = None
+            entry.last_boundary_save = None
+            entry.last_drive_save = None
+            entry.drive_saves.clear()
+            entry.save_tail = None
+            entry.last_save_error = None
         self._invocations.clear()
+        self._invocation_order.clear()
+        self._pending_invocations.clear()
         self._watches.clear()
         self._registry.clear()
         self._default_bindings.clear()
@@ -663,11 +814,18 @@ class Host:
         context: Mapping[str, Any] | None = None,
         entry: str | None = None,
         bindings: Mapping[str, Any] | None = None,
+        storage_options: StorageOptions | None = None,
     ) -> str:
-        """Create and register a new Invocation, returning its invocation_id."""
+        """Create, optionally persist, and register a new Invocation, returning its ID."""
         self._require_running("create_invocation")
-        if isinstance(invocation_id, str) and invocation_id in self._invocations:
-            raise InvocationAlreadyExistsError(invocation_id)
+        if storage_options is not None and not isinstance(
+            storage_options, StorageOptions
+        ):
+            raise TypeError("storage_options must be a StorageOptions or None.")
+        if isinstance(invocation_id, str):
+            norm_id = _key_str(invocation_id)
+            if norm_id in self._invocations or norm_id in self._pending_invocations:
+                raise InvocationAlreadyExistsError(norm_id)
 
         ir, resolved_version = self._registry.resolve_ir(workflow_id, version)
 
@@ -683,7 +841,10 @@ class Host:
         resolved_id = invocation_id
         if resolved_id is None:
             resolved_id = uuid4().hex
-            while resolved_id in self._invocations:
+            while (
+                resolved_id in self._invocations
+                or resolved_id in self._pending_invocations
+            ):
                 resolved_id = uuid4().hex
 
         options: dict[str, Any] = {
@@ -696,15 +857,61 @@ class Host:
             options["input"] = input
 
         invocation = Invocation(ir, **options)
-        now = _now_us()
-        self._invocations[invocation.id] = _InvocationEntry(
-            invocation=invocation,
-            workflow_id=ir.workflow_id,
-            workflow_version=resolved_version,
-            created_at=now,
-            updated_at=now,
+        inv_id = invocation.id
+        if inv_id in self._invocations or inv_id in self._pending_invocations:
+            raise InvocationAlreadyExistsError(inv_id)
+
+        resolved_storage_opts = (
+            StorageOptions() if storage_options is None else storage_options
         )
-        return invocation.id
+        now = _now_us()
+
+        if self._storage is not None:
+            self._pending_invocations.add(inv_id)
+            try:
+                record = InvocationRecord.from_result(
+                    invocation.result,
+                    workflow_id=ir.workflow_id,
+                    workflow_version=resolved_version,
+                    created_at=now,
+                    updated_at=now,
+                    entry=entry,
+                    input=UNSET if input is _UNSET else input,
+                    storage_options=resolved_storage_opts,
+                    codec=self._codec,
+                )
+                await self._storage.create_invocation(record)
+                self._require_running("create_invocation")
+                self._publish_invocation(
+                    _InvocationEntry(
+                        invocation=invocation,
+                        workflow_id=ir.workflow_id,
+                        workflow_version=resolved_version,
+                        created_at=now,
+                        updated_at=now,
+                        storage_options=resolved_storage_opts,
+                    )
+                )
+            finally:
+                self._pending_invocations.discard(inv_id)
+            return inv_id
+
+        self._publish_invocation(
+            _InvocationEntry(
+                invocation=invocation,
+                workflow_id=ir.workflow_id,
+                workflow_version=resolved_version,
+                created_at=now,
+                updated_at=now,
+                storage_options=resolved_storage_opts,
+            )
+        )
+        return inv_id
+
+    def _publish_invocation(self, entry: _InvocationEntry) -> None:
+        inv_id = entry.invocation.id
+        self._invocations[inv_id] = entry
+        bisect.insort(self._invocation_order, (entry.created_at, inv_id))
 
     async def submit(self, invocation_id: str) -> None:
         """Schedule invocation.run() in the background, reusing an unfinished Task."""
@@ -712,7 +919,11 @@ class Host:
         if entry.drive_task is not None:
             return
 
-        coro = entry.invocation.run()
+        coro = (
+            entry.invocation.run()
+            if self._storage is None
+            else self._drive_with_persistence(entry)
+        )
         try:
             task = loop.create_task(
                 coro,
@@ -723,6 +934,7 @@ class Host:
             raise
 
         entry.last_drive_error = entry.last_drive_traceback = None
+        entry.last_drive_save = None
         entry.drive_task = task
         entry.updated_at = _now_us()
         if task.done():
@@ -730,11 +942,42 @@ class Host:
         else:
             task.add_done_callback(partial(self._on_drive_done, entry))
 
+    async def _drive_with_persistence(
+        self, entry: _InvocationEntry
+    ) -> InvocationResult:
+        loop = asyncio.get_running_loop()
+        current_drive = asyncio.current_task()
+        try:
+            result = await entry.invocation.run()
+        except BaseException:
+            save_task = self._capture_exception_boundary(loop, entry)
+            self._attach_drive_save(entry, current_drive, save_task)
+            raise
+        save_task = self._capture_boundary(loop, entry, result)
+        self._attach_drive_save(entry, current_drive, save_task)
+        return result
+
+    @staticmethod
+    def _attach_drive_save(
+        entry: _InvocationEntry,
+        drive_task: asyncio.Task[Any] | None,
+        save_task: asyncio.Task[None] | None,
+    ) -> None:
+        entry.last_drive_save = save_task
+        if drive_task is not None and save_task is not None and not save_task.done():
+            entry.drive_saves[drive_task] = save_task
+            save_task.add_done_callback(
+                lambda _: entry.drive_saves.pop(drive_task, None)
+            )
+
     async def wait(self, invocation_id: str) -> InvocationResult:
-        """Wait for the current background Task, or propagate its error / read result."""
+        """Wait for the current background Task (and its boundary save), or read result."""
         _, entry = self._resolve_entry("wait", invocation_id, settle=True)
         task = entry.drive_task
         if task is None:
+            pending_save = entry.last_drive_save
+            if pending_save is not None and not pending_save.done():
+                await asyncio.shield(pending_save)
             if entry.last_drive_error is not None:
                 raise entry.last_drive_error.with_traceback(entry.last_drive_traceback)
             return entry.invocation.result
@@ -746,6 +989,9 @@ class Host:
             if current is not None and current.cancelling() > 0:
                 raise
             self._settle_done_drive(entry)
+            drive_save = entry.drive_saves.get(task)
+            if drive_save is not None and not drive_save.done():
+                await asyncio.shield(drive_save)
             if isinstance(entry.last_drive_error, asyncio.CancelledError):
                 raise entry.last_drive_error.with_traceback(
                     entry.last_drive_traceback
@@ -753,20 +999,23 @@ class Host:
             raise
         except BaseException as exc:
             self._settle_done_drive(entry)
+            drive_save = entry.drive_saves.get(task)
+            if drive_save is not None and not drive_save.done():
+                await asyncio.shield(drive_save)
             if entry.last_drive_error is exc:
                 raise exc.with_traceback(entry.last_drive_traceback)
             raise
+
         self._settle_done_drive(entry)
+        drive_save = entry.drive_saves.get(task)
+        if drive_save is not None and not drive_save.done():
+            await asyncio.shield(drive_save)
         return result
 
     async def run(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.run() directly to Core."""
-        _, entry = self._resolve_entry("run", invocation_id)
-        entry.updated_at = _now_us()
-        try:
-            return await entry.invocation.run()
-        finally:
-            entry.updated_at = _now_us()
+        loop, entry = self._resolve_entry("run", invocation_id)
+        return await self._execute_boundary_op(loop, entry, entry.invocation.run())
 
     async def resume(
         self,
@@ -774,12 +1023,10 @@ class Host:
         responses: Mapping[SuspensionID, Any],
     ) -> InvocationResult:
         """Delegate atomic invocation.resume(responses) directly to Core."""
-        _, entry = self._resolve_entry("resume", invocation_id)
-        entry.updated_at = _now_us()
-        try:
-            return await entry.invocation.resume(responses)
-        finally:
-            entry.updated_at = _now_us()
+        loop, entry = self._resolve_entry("resume", invocation_id)
+        return await self._execute_boundary_op(
+            loop, entry, entry.invocation.resume(responses)
+        )
 
     async def respond(
         self,
@@ -787,51 +1034,435 @@ class Host:
         responses: Mapping[SuspensionID, Any],
     ) -> None:
         """Delegate synchronous invocation.respond(responses) directly to Core."""
-        _, entry = self._resolve_entry("respond", invocation_id)
+        loop, entry = self._resolve_entry("respond", invocation_id)
         entry.invocation.respond(responses)
-        entry.updated_at = _now_us()
+        ts = _now_us()
+        entry.updated_at = ts
+        if self._storage is None:
+            return
+        res = entry.invocation.result
+        if res.state.status not in ("paused", "suspended"):
+            return
+
+        update: InvocationUpdate | None = None
+        encode_error: Exception | None = None
+        try:
+            update = InvocationUpdate(
+                updated_at=ts,
+                suspensions=encode_suspensions(res.state.suspensions, self._codec),
+            )
+        except Exception as exc:  # noqa: BLE001 - accepted response must not be masked.
+            encode_error = exc
+
+        save_task = self._enqueue_ordered_save(
+            loop,
+            entry,
+            operation="respond",
+            update=update,
+            encode_error=encode_error,
+        )
+        if not save_task.done():
+            await asyncio.shield(save_task)
 
     async def pause(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.pause() directly to Core."""
-        _, entry = self._resolve_entry("pause", invocation_id)
-        entry.updated_at = _now_us()
-        try:
-            return await entry.invocation.pause()
-        finally:
-            entry.updated_at = _now_us()
+        loop, entry = self._resolve_entry("pause", invocation_id)
+        return await self._execute_boundary_op(loop, entry, entry.invocation.pause())
 
     async def cancel(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.cancel() directly to Core."""
-        _, entry = self._resolve_entry("cancel", invocation_id)
+        loop, entry = self._resolve_entry("cancel", invocation_id)
+        return await self._execute_boundary_op(loop, entry, entry.invocation.cancel())
+
+    async def _execute_boundary_op(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+        coro: Awaitable[InvocationResult],
+    ) -> InvocationResult:
         entry.updated_at = _now_us()
         try:
-            return await entry.invocation.cancel()
-        finally:
-            entry.updated_at = _now_us()
+            result = await coro
+        except BaseException:
+            save_task = self._capture_exception_boundary(loop, entry)
+            if save_task is not None and not save_task.done():
+                await asyncio.shield(save_task)
+            raise
+        save_task = self._capture_boundary(loop, entry, result)
+        if save_task is not None and not save_task.done():
+            await asyncio.shield(save_task)
+        return result
 
-    async def get_invocation(self, invocation_id: str) -> InvocationInfo:
-        """Return lightweight metadata for one hosted invocation."""
-        _, entry = self._resolve_entry("get_invocation", invocation_id, settle=True)
-        return entry.to_info()
+    def _capture_boundary(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+        result: InvocationResult,
+    ) -> asyncio.Task[None] | None:
+        if self._storage is None:
+            entry.updated_at = _now_us()
+            return None
+        if result is entry.last_boundary_result:
+            return entry.last_boundary_save
+
+        ts = _now_us()
+        entry.updated_at = ts
+        update: InvocationUpdate | None = None
+        encode_error: Exception | None = None
+        try:
+            update = InvocationUpdate.from_result(
+                result,
+                updated_at=ts,
+                storage_options=entry.storage_options,
+                codec=self._codec,
+            )
+        except Exception as exc:  # noqa: BLE001 - business boundary must not be masked.
+            encode_error = exc
+
+        save_task = self._enqueue_ordered_save(
+            loop,
+            entry,
+            operation="boundary",
+            update=update,
+            encode_error=encode_error,
+        )
+        entry.last_boundary_result = result
+        entry.last_boundary_save = save_task
+        return save_task
+
+    def _capture_exception_boundary(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+    ) -> asyncio.Task[None] | None:
+        res = entry.invocation.result
+        if self._storage is not None and res.state.status in _TERMINAL_STATUSES:
+            return self._capture_boundary(loop, entry, res)
+        entry.updated_at = _now_us()
+        return None
+
+    def _enqueue_ordered_save(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+        *,
+        operation: SaveOperation,
+        update: InvocationUpdate | None,
+        encode_error: Exception | None,
+    ) -> asyncio.Task[None]:
+        prev_tail = entry.save_tail
+
+        async def _run_ordered_save() -> None:
+            if prev_tail is not None and not prev_tail.done():
+                await prev_tail
+            if encode_error is not None:
+                self._record_save_error(entry, operation, encode_error)
+                return
+            assert update is not None and self._storage is not None
+            try:
+                await self._storage.update_invocation(entry.invocation.id, update)
+            except Exception as exc:  # noqa: BLE001 - save failure reported, not raised.
+                self._record_save_error(entry, operation, exc)
+            else:
+                if operation == "boundary":
+                    entry.last_save_error = None
+
+        task = loop.create_task(
+            _run_ordered_save(),
+            name=f"autoagent-host:save:{entry.invocation.id}",
+        )
+        entry.save_tail = task
+        task.add_done_callback(
+            lambda done: (
+                setattr(entry, "save_tail", None) if entry.save_tail is done else None
+            )
+        )
+        return task
+
+    @staticmethod
+    def _record_save_error(
+        entry: _InvocationEntry,
+        operation: SaveOperation,
+        exc: BaseException,
+    ) -> None:
+        error_type = type(exc).__qualname__
+        message = _safe_error_message(exc)
+        entry.last_save_error = InvocationSaveError(
+            operation=operation,
+            timestamp=_now_us(),
+            error_type=error_type,
+            message=message,
+        )
+        _logger.warning(
+            "Failed to persist invocation %s during %s (%s): %s",
+            entry.invocation.id,
+            operation,
+            error_type,
+            message,
+            extra={
+                "invocation_id": entry.invocation.id,
+                "workflow_id": entry.workflow_id,
+                "workflow_version": entry.workflow_version,
+                "save_operation": operation,
+                "error_type": error_type,
+            },
+        )
+
+    def _project_invocation_data(self, record: InvocationRecord) -> InvocationDataView:
+        input_val, input_state = _project_saved_field(record.input, self._codec)
+        outputs_val, outputs_state = _project_saved_field(record.outputs, self._codec)
+        context_val, context_state = _project_saved_field(record.context, self._codec)
+        suspensions = tuple(
+            SuspensionInfo(
+                id=item.id,
+                request=_clone_data(self._codec.json_view(item.request)),
+            )
+            for item in record.suspensions
+        )
+        return InvocationDataView(
+            status=record.status,
+            updated_at=record.updated_at,
+            entry=record.entry,
+            storage_options=record.storage_options,
+            input=input_val,
+            input_state=input_state,
+            outputs=outputs_val,
+            outputs_state=outputs_state,
+            context=context_val,
+            context_state=context_state,
+            suspensions=suspensions,
+            errors=tuple(record.errors),
+        )
+
+    async def get_invocation(
+        self,
+        invocation_id: str,
+        *,
+        include_data: bool = False,
+    ) -> InvocationDetail:
+        """Return unified current/historical detail for one invocation."""
+        self._require_running("get_invocation")
+        if type(include_data) is not bool:
+            raise TypeError("include_data must be a bool.")
+
+        entry = self._invocations.get(invocation_id)
+        if entry is not None:
+            self._settle_done_drive(entry)
+            if not include_data or self._storage is None:
+                return entry.to_detail(data=None)
+            record = await self._storage.get_invocation(entry.invocation.id)
+            data_view = (
+                None if record is None else self._project_invocation_data(record)
+            )
+            return entry.to_detail(data=data_view)
+
+        if (
+            self._storage is None
+            or not isinstance(invocation_id, str)
+            or not invocation_id.strip()
+        ):
+            raise InvocationNotFoundError(invocation_id)
+        inv_id = _key_str(invocation_id)
+        record = await self._storage.get_invocation(inv_id)
+        if record is None:
+            raise InvocationNotFoundError(inv_id)
+        summary = record.to_summary()
+        data_view = self._project_invocation_data(record) if include_data else None
+        return InvocationDetail(
+            invocation_id=summary.invocation_id,
+            workflow_id=summary.workflow_id,
+            workflow_version=summary.workflow_version,
+            status=summary.status,
+            has_active_drive=False,
+            suspension_count=summary.suspension_count,
+            error_count=summary.error_count,
+            created_at=summary.created_at,
+            updated_at=summary.updated_at,
+            resident=False,
+            last_save_error=None,
+            data=data_view,
+        )
+
+    def _iter_resident_infos(
+        self,
+        *,
+        workflow_id: str | None,
+        before_key: tuple[int, str] | None,
+    ) -> Iterator[tuple[tuple[int, str], InvocationInfo]]:
+        end_idx = (
+            len(self._invocation_order)
+            if before_key is None
+            else bisect.bisect_left(self._invocation_order, before_key)
+        )
+        for idx in range(end_idx - 1, -1, -1):
+            key = self._invocation_order[idx]
+            entry = self._invocations[key[1]]
+            if workflow_id is not None and entry.workflow_id != workflow_id:
+                continue
+            self._settle_done_drive(entry)
+            yield key, entry.to_info()
 
     async def list_invocations(
         self,
         *,
         workflow_id: str | None = None,
         status: InvocationStatus | None = None,
-    ) -> list[InvocationInfo]:
-        """Return lightweight summaries in creation order, optionally filtered."""
+        resident: bool | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Page[InvocationInfo]:
+        """List merged resident and historical invocation summaries in descending creation order."""
         self._require_running("list_invocations")
+        _require_int(limit, "limit", min_value=1)
+        wf_filter = (
+            None
+            if workflow_id is None
+            else _require_non_empty_str(
+                _key_str(workflow_id) if isinstance(workflow_id, str) else workflow_id,
+                "workflow_id",
+            )
+        )
+        if status is not None and type(status) is not str:
+            raise ValueError("status must be a string or None.")
+        if resident is not None and type(resident) is not bool:
+            raise TypeError("resident must be a bool or None.")
+
+        cursor_key: tuple[int, str] | None = None
+        resume_sc: str | None = None
+        if cursor is not None:
+            values = _decode_cursor(cursor, "host_inv")
+            if (
+                len(values) != 6
+                or type(values[0]) is not int
+                or type(values[1]) is not str
+                or not values[1].strip()
+                or (values[2] is not None and type(values[2]) is not str)
+                or (values[3] is not None and type(values[3]) is not str)
+                or (values[4] is not None and type(values[4]) is not bool)
+                or (values[5] is not None and type(values[5]) is not str)
+            ):
+                raise InvalidCursorError("Invalid Host invocation pagination cursor.")
+            if values[2] != wf_filter or values[3] != status or values[4] != resident:
+                raise InvalidCursorError(
+                    "Pagination cursor does not match current list_invocations filters."
+                )
+            cursor_key = (values[0], values[1])
+            resume_sc = values[5]
+
+        res_iter = (
+            iter(())
+            if resident is False
+            else self._iter_resident_infos(
+                workflow_id=wf_filter,
+                before_key=cursor_key,
+            )
+        )
+        r_head = next(res_iter, None)
+
+        storage = self._storage if resident is not True else None
+        exclude_resident = resident is False
+        s_buf: list[tuple[tuple[int, str], InvocationSummary]] = []
+        s_idx = 0
+        s_page_req_cursor: str | None = resume_sc
+        next_sc: str | None = resume_sc
+        s_exhausted = storage is None
+
+        async def peek_storage() -> tuple[tuple[int, str], InvocationSummary] | None:
+            nonlocal s_buf, s_idx, s_page_req_cursor, next_sc, s_exhausted
+            assert storage is not None or s_exhausted
+            while True:
+                while s_idx < len(s_buf):
+                    s_key, s_sum = s_buf[s_idx]
+                    if (cursor_key is not None and s_key >= cursor_key) or (
+                        exclude_resident and s_sum.invocation_id in self._invocations
+                    ):
+                        s_idx += 1
+                        continue
+                    return s_key, s_sum
+                if s_exhausted:
+                    return None
+                req_cursor = next_sc
+                assert storage is not None
+                page = await storage.list_invocations(
+                    workflow_id=wf_filter,
+                    status=status,
+                    limit=limit,
+                    cursor=req_cursor,
+                )
+                s_page_req_cursor = req_cursor
+                s_buf = [
+                    ((item.created_at, item.invocation_id), item) for item in page.items
+                ]
+                s_idx = 0
+                next_sc = page.next_cursor
+                if next_sc is None or not page.items:
+                    s_exhausted = True
+
+        async def pull_next_matching() -> InvocationInfo | None:
+            nonlocal r_head, s_idx
+            while True:
+                if status is None and storage is None:
+                    if r_head is None:
+                        return None
+                    info = r_head[1]
+                    r_head = next(res_iter, None)
+                    return info
+
+                s_head = await peek_storage()
+                if r_head is not None and (s_head is None or r_head[0] > s_head[0]):
+                    candidate = r_head[1]
+                    r_head = next(res_iter, None)
+                elif (
+                    r_head is not None and s_head is not None and r_head[0] == s_head[0]
+                ):
+                    candidate = r_head[1]
+                    r_head = next(res_iter, None)
+                    s_idx += 1
+                elif s_head is not None:
+                    s_idx += 1
+                    if s_head[1].invocation_id in self._invocations:
+                        continue
+                    candidate = _summary_to_invocation_info(s_head[1])
+                else:
+                    return None
+
+                if status is None or candidate.status == status:
+                    return candidate
+
         items: list[InvocationInfo] = []
-        for entry in self._invocations.values():
-            if workflow_id is not None and entry.workflow_id != workflow_id:
-                continue
-            self._settle_done_drive(entry)
-            info = entry.to_info()
-            if status is not None and info.status != status:
-                continue
-            items.append(info)
-        return items
+        saved_sc: str | None = resume_sc
+        has_more = False
+        while len(items) < limit:
+            matched = await pull_next_matching()
+            if matched is None:
+                break
+            items.append(matched)
+            if len(items) == limit:
+                saved_sc = s_page_req_cursor if s_idx < len(s_buf) else next_sc
+                if (
+                    status is None
+                    and r_head is not None
+                    or (await pull_next_matching()) is not None
+                ):
+                    has_more = True
+                break
+
+        if not has_more:
+            return Page(items=items, next_cursor=None)
+
+        last = items[-1]
+        next_cursor = _encode_cursor(
+            "host_inv",
+            [
+                last.created_at,
+                last.invocation_id,
+                wf_filter,
+                status,
+                resident,
+                saved_sc,
+            ],
+        )
+        return Page(items=items, next_cursor=next_cursor)
 
     async def get_result(self, invocation_id: str) -> InvocationResult:
         """Return Core's native InvocationResult for one hosted invocation."""
@@ -868,7 +1499,8 @@ class Host:
         if exc is not None:
             entry.last_drive_error = exc
             entry.last_drive_traceback = exc.__traceback__
-        entry.updated_at = _now_us()
+        if self._storage is None or entry.last_drive_save is None:
+            entry.updated_at = _now_us()
 
     def _is_closing_or_closed(self) -> bool:
         return self._state in (_HostLifecycle.CLOSING, _HostLifecycle.CLOSED)

@@ -548,8 +548,12 @@ async def test_shared_memory_storage_across_hosts_idempotency_and_conflict() -> 
         inv_a = await host_a.create_invocation("shared", version="1", input=5)
         res_a = await host_a.run(inv_a)
         assert dict(res_a.outputs) == {"finish": 11}
-        # Phase 4.1.1 does NOT persist invocations or events yet.
-        assert (await mem.list_invocations()).items == []
+        # Phase 4.1.2 persists Invocation records; Phase 5 events remain empty.
+        assert [s.invocation_id for s in (await mem.list_invocations()).items] == [
+            inv_a
+        ]
+        assert await mem.list_runtime_events(inv_a) == []
+        assert await mem.list_user_events(inv_a) == []
 
     saved_v1_before = await mem.get_workflow("shared", "1")
     assert saved_v1_before is not None

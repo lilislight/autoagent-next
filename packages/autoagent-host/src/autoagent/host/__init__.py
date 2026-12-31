@@ -15,7 +15,15 @@ from .errors import (
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
 )
-from .host import Host, InvocationInfo, WorkflowInfo
+from .host import (
+    FieldValueState,
+    Host,
+    InvocationDataView,
+    InvocationDetail,
+    InvocationInfo,
+    InvocationSaveError,
+    WorkflowInfo,
+)
 from .metadata import (
     DefinitionKind,
     extract_workflow_metadata,
@@ -60,14 +68,18 @@ __all__ = [
     "DefaultCodec",
     "DefinitionKind",
     "DegradedValue",
+    "FieldValueState",
     "Host",
     "HostError",
     "HostStateError",
     "InvalidCursorError",
     "InvocationAlreadyExistsError",
+    "InvocationDataView",
+    "InvocationDetail",
     "InvocationInfo",
     "InvocationNotFoundError",
     "InvocationRecord",
+    "InvocationSaveError",
     "InvocationSummary",
     "InvocationUpdate",
     "MemoryStorage",

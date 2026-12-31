@@ -35,6 +35,7 @@ from autoagent.host import (
     HostError,
     HostStateError,
     InvocationAlreadyExistsError,
+    InvocationDetail,
     InvocationInfo,
     InvocationNotFoundError,
     WorkflowAlreadyRegisteredError,
@@ -870,7 +871,7 @@ async def test_creation_ids_bindings_merge_unset_and_rollback() -> None:
         assert dict((await host.run(inv_none)).outputs) == {"exit": "got-none"}
 
         # Construction failures roll back atomically (no partial residency entries).
-        before_count = len(await host.list_invocations())
+        before_count = len((await host.list_invocations()).items)
         with pytest.raises(ValueError):
             await host.create_invocation("calc", invocation_id="bad-entry", entry="no")
         with pytest.raises(ContractError):
@@ -883,7 +884,7 @@ async def test_creation_ids_bindings_merge_unset_and_rollback() -> None:
         with pytest.raises(ValueError):
             await host.create_invocation("calc", invocation_id="   ", input=1)
 
-        assert len(await host.list_invocations()) == before_count
+        assert len((await host.list_invocations()).items) == before_count
         with pytest.raises(InvocationNotFoundError):
             await host.get_invocation("bad-entry")
         with pytest.raises(InvocationNotFoundError):
@@ -1129,12 +1130,13 @@ async def test_query_lightweight_summary_and_result_context_semantics() -> None:
     release = asyncio.Event()
 
     async with Host([_gated_workflow(entered, release), _linear()]) as host:
-        id1 = await host.create_invocation("gated", input=10)
-        id2 = await host.create_invocation("calc", input=2)
+        id1 = await host.create_invocation("gated", invocation_id="inv-1", input=10)
+        id2 = await host.create_invocation("calc", invocation_id="inv-2", input=2)
         await host.run(id2)
 
-        # InvocationInfo has strictly the 8 lightweight metadata fields.
+        # InvocationInfo has strictly the 10 lightweight summary fields; InvocationDetail adds 2.
         info = await host.get_invocation(id2)
+        assert isinstance(info, InvocationDetail)
         assert isinstance(info, InvocationInfo)
         assert tuple(f.name for f in fields(InvocationInfo)) == (
             "invocation_id",
@@ -1143,25 +1145,36 @@ async def test_query_lightweight_summary_and_result_context_semantics() -> None:
             "status",
             "has_active_drive",
             "suspension_count",
+            "error_count",
             "created_at",
             "updated_at",
+            "resident",
         )
         assert info.status == "completed"
         assert info.has_active_drive is False
         assert info.suspension_count == 0
+        assert info.error_count == 0
+        assert info.resident is True
+        assert info.last_save_error is None
+        assert info.data is None
         assert info.updated_at >= info.created_at
 
-        # Filtering & creation order.
-        all_infos = await host.list_invocations()
-        assert [item.invocation_id for item in all_infos] == [id1, id2]
+        # Filtering & (created_at DESC, invocation_id DESC) Page order.
+        all_page = await host.list_invocations()
+        assert all_page.next_cursor is None
+        assert [item.invocation_id for item in all_page.items] == [id2, id1]
+        assert all(type(item) is InvocationInfo for item in all_page.items)
         assert [
             item.invocation_id
-            for item in await host.list_invocations(workflow_id="calc")
+            for item in (await host.list_invocations(workflow_id="calc")).items
         ] == [id2]
         assert [
-            item.invocation_id for item in await host.list_invocations(status="created")
+            item.invocation_id
+            for item in (await host.list_invocations(status="created")).items
         ] == [id1]
-        assert await host.list_invocations(workflow_id="calc", status="created") == []
+        assert (
+            await host.list_invocations(workflow_id="calc", status="created")
+        ).items == []
 
         # Non-terminal get_result and idle wait return Live View; drive wait returns boundary.
         live_before = await host.get_result(id1)
