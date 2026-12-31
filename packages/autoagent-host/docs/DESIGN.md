@@ -43,7 +43,7 @@ Host 是应用操作的统一入口。Registry、Storage、Codec 和事件管线
 - 保留五类逻辑记录。每个 Workflow 版本共享一份 Metadata。每个 Invocation 一条 InvocationRecord，合并基本信息与结果，仅保留最新状态及对应结果；列表使用轻量投影。Checkpoint、RuntimeEvent、UserEvent 各自独立。物理分表留到数据库阶段。
 - 启用 Storage 后必存 Workflow Metadata、Invocation 基本信息和 Errors。在创建 Invocation 时通过 `storage_options` 指定 `StorageOptions`，不提供 Host 级覆盖。Input、Outputs、Result Context 和两类 Event 分别可选，仅 Context 默认关闭，其余四项默认开启。
 - `runtime_event_level` 独立控制 Core 事件详细程度。保存开关只影响对应历史内容。UserEvent 还须满足 DEC-043 的 `event.persist`。禁存临时事件不影响其正常交付、编号或其他记录。
-- 历史记录在 created、paused、suspended、completed、failed、cancelled 稳定边界更新，包含公开挂起信息。实时状态以 Core 为准。挂起和暂停不自动创建快照。手动保存及卸载前保存的 Checkpoint 各有独立 ID，允许多份共存。关闭历史 Context 不裁剪快照。
+- 历史记录在 created、paused、suspended、completed、failed、cancelled 稳定边界更新，包含公开挂起信息。实时状态以 Core 为准。挂起和暂停不自动创建快照。每份已保存的 Checkpoint 有独立 ID，允许多份共存。关闭历史 Context 不裁剪快照。
 - 后续集成时，注册或创建的必要写入失败应报告操作失败。执行结果和事件保存失败独立报告，不改变业务执行结论。手动保存失败报错。卸载与保存是否联动留到 Phase 4.1.3 确认。
 
 ### 3.2 Codec 与独立存储契约（HD-015）
@@ -157,7 +157,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；历史 Metadata 接入按当前路线图 Phase 3 / 4 推进。
 
-## 8. Host 运行时托管（Phase 2 基线及 Phase 4.1.1 修订）
+## 8. Host 运行时托管（Phase 2 基线及 Phase 4.1.1–4.1.2 修订）
 
 本节记录 2026-12-28 负责人确认的 Phase 2 进程内 Host 运行时托管契约（依据 HD-010 / HD-011，实施细则见 [PHASE2](requirements/PHASE2.md)）。本阶段聚焦基于 Core 的纯内存多任务托管，不包含事件推流/落盘、Codec、Storage 与 Checkpoint/Unload/Load。 Workflow 公开边界按 HD-018 至 HD-020 修订，实施状态见 ROADMAP。
 
@@ -204,9 +204,15 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 - **观察**：watch 沿用 Core 的最新状态观察与终态交付语义。单个订阅取消不影响执行或其他订阅。Host 关闭时结束存量订阅并唤醒阻塞取值，无需改变 Invocation 状态或等待消费者退出。
 - **终态驻留策略**：进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
 
-后续方向（4.1.2 待设计）：`list_invocations` 合并轻量摘要，驻留优先，再按状态、驻留标记筛选分页。`get_invocation` 拟以 `include_data=False` 控制展示数据，缺失字段和无存储时的展示规则待定。`get_result` 和 `watch` 保持驻留语义。4.1.1 不改变 Invocation 接口。
+### 8.7 Invocation 持久化与查询（HD-021、HD-022）
 
-### 8.7 本阶段明确延后的能力
+详见 [Phase 4.1.2](requirements/PHASE4.1.2.md)。以本节修订 Phase 2 的列表、详情和存储边界。
+
+- create_invocation 接受可选 storage_options。无 Storage 时忽略保存配置且不调用 Codec。有存储时创建记录成功后才发布驻留项。Input 只在创建时保存。
+- Host 同步编码稳定边界，按 ID 有序调用 Storage，方法成功返回即视为保存成功。物理写入策略由后端负责。同一边界的驱动和控制等待方共享一次保存。稳定态 respond 仅更新挂起信息与时间。业务已生效后的存储失败独立记录，驻留详情显示最近错误。
+- list_invocations 返回轻量 Page，按 ID 去重，驻留优先，再筛选和分页。get_invocation 默认只读基本详情。include_data=True 时 data 仅展示已保存的历史字段及其状态、时间，无记录则为空。实时业务数据继续通过驻留 get_result 和 watch 获取。
+
+### 8.8 本阶段明确延后的能力
 
 - RuntimeEvent / UserEvent 回调接入与进程内实时订阅延后至 Phase 5 与异步落盘管线统一设计实施；
 - Phase 3 交付数据模型、Codec、Storage 和 MemoryStorage。稳定边界 checkpoint / unload / load 的 Host 集成在 Phase 4.1 实施。
