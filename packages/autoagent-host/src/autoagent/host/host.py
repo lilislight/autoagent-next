@@ -520,29 +520,29 @@ class Host:
             cursor_key = (values[0], values[1])
             resume_sc = values[4]
 
-        local_keys = self._registry.keys_snapshot()
-        local_items = (
-            []
+        local_iter = (
+            iter(())
             if runnable is False
-            else self._registry.list_infos(workflow_id=wf_filter, after_key=cursor_key)
+            else self._registry.iter_infos(workflow_id=wf_filter, after_key=cursor_key)
         )
-        l_idx = 0
+        l_head = next(local_iter, None)
 
         storage = self._storage if runnable is not True else None
+        exclude_local = runnable is False
         s_buf: list[tuple[tuple[str, str], WorkflowSummary]] = []
         s_idx = 0
+        s_page_req_cursor: str | None = resume_sc
         next_sc: str | None = resume_sc
         s_exhausted = storage is None
-        sc_checkpoints: list[tuple[tuple[str, str], str]] = []
 
         async def peek_storage() -> tuple[tuple[str, str], WorkflowSummary] | None:
-            nonlocal s_buf, s_idx, next_sc, s_exhausted
+            nonlocal s_buf, s_idx, s_page_req_cursor, next_sc, s_exhausted
             assert storage is not None or s_exhausted
             while True:
                 while s_idx < len(s_buf):
                     s_key, s_sum = s_buf[s_idx]
                     if (cursor_key is not None and s_key <= cursor_key) or (
-                        s_key in local_keys
+                        exclude_local and self._registry.has_key(s_key)
                     ):
                         s_idx += 1
                         continue
@@ -556,49 +556,41 @@ class Host:
                     limit=limit,
                     cursor=req_cursor,
                 )
+                s_page_req_cursor = req_cursor
                 s_buf = [
                     ((item.workflow_id, item.version), item) for item in page.items
                 ]
                 s_idx = 0
                 next_sc = page.next_cursor
-                if page.items and next_sc is not None:
-                    end_item = page.items[-1]
-                    sc_checkpoints.append(
-                        ((end_item.workflow_id, end_item.version), next_sc)
-                    )
                 if next_sc is None or not page.items:
                     s_exhausted = True
 
         items: list[WorkflowInfo] = []
+        saved_sc: str | None = resume_sc
         has_more = False
         while True:
-            if len(items) == limit:
-                if l_idx < len(local_items) or (await peek_storage()) is not None:
-                    has_more = True
-                break
-
             s_head = await peek_storage()
-            if l_idx < len(local_items) and (
-                s_head is None or local_items[l_idx][0] < s_head[0]
-            ):
-                items.append(local_items[l_idx][1])
-                l_idx += 1
+            if l_head is not None and (s_head is None or l_head[0] < s_head[0]):
+                items.append(l_head[1])
+                l_head = next(local_iter, None)
+            elif l_head is not None and s_head is not None and l_head[0] == s_head[0]:
+                items.append(l_head[1])
+                l_head = next(local_iter, None)
+                s_idx += 1
             elif s_head is not None:
                 items.append(_summary_to_workflow_info(s_head[1]))
                 s_idx += 1
             else:
                 break
 
+            if len(items) == limit:
+                saved_sc = s_page_req_cursor if s_idx < len(s_buf) else next_sc
+                if l_head is not None or (await peek_storage()) is not None:
+                    has_more = True
+                break
+
         if not has_more:
             return Page(items=items, next_cursor=None)
-
-        last_key = (items[-1].workflow_id, items[-1].version)
-        saved_sc = resume_sc
-        for end_key, sc_token in sc_checkpoints:
-            if end_key <= last_key:
-                saved_sc = sc_token
-            else:
-                break
 
         next_cursor = _encode_cursor(
             "host_wf",

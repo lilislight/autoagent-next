@@ -1120,3 +1120,79 @@ async def test_list_workflows_forward_insertion_stability_and_lazy_paging() -> N
             ("e", True),
             ("f", False),
         ]
+
+
+async def test_r1_overlapping_local_and_storage_pagination_is_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 regression (PHASE4.1.1-REVIEW.md): overlapping merge must not re-scan Storage."""
+    from autoagent.host.registry import _WorkflowRegistry
+
+    def _forbid_keys_snapshot(_self: _WorkflowRegistry) -> set[tuple[str, str]]:
+        raise AssertionError("list_workflows must not copy all local keys")
+
+    monkeypatch.setattr(_WorkflowRegistry, "keys_snapshot", _forbid_keys_snapshot)
+
+    # 1. Exact R1 reproduction: w000..w099 registered on Host with Storage enabled (100% overlap).
+    ctrl = _ControllableStorage()
+    initial = [_make_workflow(f"w{idx:03d}", "1") for idx in range(100)]
+    async with Host(initial, storage=ctrl) as host:
+        ctrl.calls.clear()
+
+        first_page = await host.list_workflows(limit=5)
+        assert [(w.workflow_id, w.runnable) for w in first_page.items] == [
+            (f"w{idx:03d}", True) for idx in range(5)
+        ]
+        assert first_page.next_cursor is not None
+        first_page_calls = len(ctrl.calls)
+        assert 1 <= first_page_calls <= 2
+
+        all_items = list(first_page.items)
+        cur: str | None = first_page.next_cursor
+        pages = 1
+        while cur is not None:
+            page = await host.list_workflows(limit=5, cursor=cur)
+            all_items.extend(page.items)
+            cur = page.next_cursor
+            pages += 1
+
+        assert pages == 20
+        assert [(w.workflow_id, w.runnable) for w in all_items] == [
+            (f"w{idx:03d}", True) for idx in range(100)
+        ]
+        # Linear O(pages) Storage reads (20..21 calls, down from quadratic 210 calls).
+        assert len(ctrl.calls) <= pages + 1
+        assert all(name == "list_workflows" for name, _ in ctrl.calls)
+
+    # 2. Long overlapping prefix (w000..w049), followed by history-only items (w050..w056),
+    #    followed by overlapping tail (w057..w064) and local-only tail (w065..w069).
+    mem_mixed = MemoryStorage()
+    async with Host(
+        [_make_workflow(f"w{idx:03d}", "1") for idx in range(65)],
+        storage=mem_mixed,
+    ):
+        pass
+
+    ctrl_mixed = _ControllableStorage(mem_mixed)
+    local_mixed = [
+        _make_workflow(f"w{idx:03d}", "1") for idx in [*range(50), *range(57, 70)]
+    ]
+    async with Host(local_mixed, storage=ctrl_mixed) as host_mixed:
+        ctrl_mixed.calls.clear()
+
+        p1 = await host_mixed.list_workflows(limit=5)
+        assert len(ctrl_mixed.calls) <= 2
+
+        merged: list[tuple[str, bool]] = [(w.workflow_id, w.runnable) for w in p1.items]
+        cur = p1.next_cursor
+        page_count = 1
+        while cur is not None:
+            nxt = await host_mixed.list_workflows(limit=5, cursor=cur)
+            merged.extend((w.workflow_id, w.runnable) for w in nxt.items)
+            cur = nxt.next_cursor
+            page_count += 1
+
+        expected = [(f"w{idx:03d}", idx < 50 or idx >= 57) for idx in range(70)]
+        assert page_count == 14
+        assert merged == expected
+        assert len(ctrl_mixed.calls) <= page_count + 1
