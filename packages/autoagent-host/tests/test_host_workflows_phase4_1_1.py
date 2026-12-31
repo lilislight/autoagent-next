@@ -1200,3 +1200,77 @@ async def test_r1_overlapping_local_and_storage_pagination_is_linear(
         assert page_count == 14
         assert merged == expected
         assert len(ctrl_mixed.calls) <= page_count + 1
+
+
+async def test_r2_concurrent_register_and_close_during_list_workflows() -> None:
+    """R2 regression (PHASE4.1.2-REVIEW.md): no index shift, duplication, or IndexError across await."""
+    gate_in = asyncio.Event()
+    gate_out = asyncio.Event()
+    block_enabled = True
+
+    class _GatedWorkflowStorage(MemoryStorage):
+        async def list_workflows(
+            self,
+            *,
+            workflow_id: str | None = None,
+            limit: int = 50,
+            cursor: str | None = None,
+        ) -> Page[WorkflowSummary]:
+            if block_enabled and not gate_out.is_set():
+                gate_in.set()
+                await gate_out.wait()
+            return await super().list_workflows(
+                workflow_id=workflow_id, limit=limit, cursor=cursor
+            )
+
+    # 1. Concurrent register("a") while first storage.list_workflows is suspended.
+    mem1 = _GatedWorkflowStorage()
+    async with Host(
+        [_make_workflow("b", "1"), _make_workflow("c", "1")],
+        storage=mem1,
+    ) as host1:
+        list_task = asyncio.create_task(host1.list_workflows())
+        await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+        await host1.register(_make_workflow("a", "1"))
+        gate_out.set()
+        page = await asyncio.wait_for(list_task, TEST_TIMEOUT)
+        assert [(w.workflow_id, w.runnable) for w in page.items] == [
+            ("a", True),
+            ("b", True),
+            ("c", True),
+        ]
+
+        # 2. Concurrent register("a0") before cursor while page 2 is suspended.
+        block_enabled = False
+        p1 = await host1.list_workflows(limit=2)
+        assert [(w.workflow_id, w.runnable) for w in p1.items] == [
+            ("a", True),
+            ("b", True),
+        ]
+        assert p1.next_cursor is not None
+        gate_in.clear()
+        gate_out.clear()
+        block_enabled = True
+        p2_task = asyncio.create_task(
+            host1.list_workflows(limit=2, cursor=p1.next_cursor)
+        )
+        await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+        await host1.register(_make_workflow("a0", "1"))
+        gate_out.set()
+        p2 = await asyncio.wait_for(p2_task, TEST_TIMEOUT)
+        assert [(w.workflow_id, w.runnable) for w in p2.items] == [("c", True)]
+        assert p2.next_cursor is None
+
+    # 3. Concurrent close() while storage.list_workflows is suspended raises HostStateError.
+    gate_in.clear()
+    gate_out.clear()
+    block_enabled = True
+    mem2 = _GatedWorkflowStorage()
+    host2 = Host([_make_workflow("b", "1"), _make_workflow("c", "1")], storage=mem2)
+    await host2.start()
+    close_race_task = asyncio.create_task(host2.list_workflows())
+    await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+    await host2.close()
+    gate_out.set()
+    with pytest.raises(HostStateError):
+        await asyncio.wait_for(close_race_task, TEST_TIMEOUT)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import bisect
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -165,25 +165,30 @@ class _WorkflowRegistry:
     def has_key(self, key: tuple[str, str]) -> bool:
         return key in self._entries
 
-    def iter_infos(
+    def get_info(self, key: tuple[str, str]) -> WorkflowInfo | None:
+        entry = self._entries.get(key)
+        return None if entry is None else entry[2]
+
+    def next_info(
         self,
         *,
         workflow_id: str | None = None,
         after_key: tuple[str, str] | None = None,
-    ) -> Iterator[tuple[tuple[str, str], WorkflowInfo]]:
-        if after_key is not None:
-            start = bisect.bisect_right(self._sorted_keys, after_key)
-        elif workflow_id is not None:
-            start = bisect.bisect_left(self._sorted_keys, (workflow_id, ""))
-        else:
-            start = 0
-        for idx in range(start, len(self._sorted_keys)):
-            key = self._sorted_keys[idx]
-            if workflow_id is not None and key[0] != workflow_id:
-                if key[0] > workflow_id:
-                    break
-                continue
-            yield key, self._entries[key][2]
+    ) -> tuple[tuple[str, str], WorkflowInfo] | None:
+        idx = (
+            0
+            if after_key is None
+            else bisect.bisect_right(self._sorted_keys, after_key)
+        )
+        if workflow_id is not None:
+            wf_start = bisect.bisect_left(self._sorted_keys, (workflow_id, ""))
+            idx = max(idx, wf_start)
+        if idx >= len(self._sorted_keys):
+            return None
+        key = self._sorted_keys[idx]
+        if workflow_id is not None and key[0] != workflow_id:
+            return None
+        return key, self._entries[key][2]
 
     def versions_for(self, workflow_id: str) -> list[str]:
         start = bisect.bisect_left(self._sorted_keys, (workflow_id, ""))

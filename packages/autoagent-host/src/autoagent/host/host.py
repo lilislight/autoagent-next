@@ -7,7 +7,7 @@ import bisect
 import inspect
 import logging
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from enum import Enum
@@ -72,20 +72,18 @@ _logger = logging.getLogger(__name__)
 
 type FieldValueState = Literal["not_saved", "unset", "null", "value"]
 type SaveOperation = Literal["boundary", "respond"]
+type SaveStage = Literal["encode", "storage"]
 
 
-def _safe_error_message(exc: BaseException, *, max_len: int = 240) -> str:
-    """Extract a single-line, bounded, payload-safe diagnostic summary."""
-    try:
-        text = str(exc)
-    except Exception:  # noqa: BLE001 - user __str__ must never break save reporting.
-        return f"<{type(exc).__qualname__}>"
-    text = " ".join(text.split())
-    if not text:
-        return type(exc).__qualname__
-    if len(text) > max_len:
-        return f"{text[: max_len - 3]}..."
-    return text
+def _format_save_error_summary(
+    operation: SaveOperation,
+    stage: SaveStage,
+    error_type: str,
+) -> str:
+    """Build a controlled diagnostic summary without echoing raw exception payloads."""
+    if stage == "encode":
+        return f"Failed to encode {operation} update ({error_type})."
+    return f"Failed to persist {operation} update to storage ({error_type})."
 
 
 def _project_saved_field(raw: Any, codec: Codec) -> tuple[Any, FieldValueState]:
@@ -199,6 +197,14 @@ def _summary_to_invocation_info(summary: InvocationSummary) -> InvocationInfo:
 
 
 @dataclass(slots=True)
+class _DriveSession:
+    """Associates one active Core drive with its single boundary save signal."""
+
+    done: asyncio.Future[None]
+    captured: bool = False
+
+
+@dataclass(slots=True)
 class _InvocationEntry:
     invocation: Invocation
     workflow_id: str
@@ -209,13 +215,14 @@ class _InvocationEntry:
     drive_task: asyncio.Task[InvocationResult] | None = None
     last_drive_error: BaseException | None = None
     last_drive_traceback: TracebackType | None = None
-    last_boundary_result: InvocationResult | None = None
-    last_boundary_save: asyncio.Task[None] | None = None
-    last_drive_save: asyncio.Task[None] | None = None
-    drive_saves: dict[asyncio.Task[InvocationResult], asyncio.Task[None]] = field(
+    active_session: _DriveSession | None = None
+    last_drive_save: asyncio.Future[None] | None = None
+    drive_saves: dict[asyncio.Task[InvocationResult], asyncio.Future[None]] = field(
         default_factory=dict
     )
     save_tail: asyncio.Task[None] | None = None
+    save_seq: int = 0
+    error_seq: int = 0
     last_save_error: InvocationSaveError | None = None
 
     def to_info(self) -> InvocationInfo:
@@ -537,7 +544,7 @@ class Host:
                 status = entry.invocation.result.state.status
                 if status in ("running", "pausing"):
                     cancel_task = asyncio.Task(
-                        entry.invocation.cancel(),
+                        self._close_cancel_entry(loop, entry),
                         loop=loop,
                         name=f"autoagent-host:close-cancel:{entry.invocation.id}",
                         eager_start=True,
@@ -553,7 +560,7 @@ class Host:
                 if status == "cancelling":
                     pending.append(
                         loop.create_task(
-                            _wait_until_terminal(entry.invocation),
+                            self._close_wait_cancelling(loop, entry),
                             name=f"autoagent-host:close-wait:{entry.invocation.id}",
                         )
                     )
@@ -562,11 +569,6 @@ class Host:
                 await asyncio.gather(*pending, return_exceptions=True)
 
             if self._storage is not None:
-                for entry in entries:
-                    self._settle_done_drive(entry)
-                    res = entry.invocation.result
-                    if res.state.status in _TERMINAL_STATUSES:
-                        self._capture_boundary(loop, entry, res)
                 save_pending = [
                     entry.save_tail
                     for entry in entries
@@ -577,12 +579,45 @@ class Host:
         finally:
             self._release_resources()
 
+    async def _close_cancel_entry(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+    ) -> None:
+        joined_session = entry.active_session
+        try:
+            result = await entry.invocation.cancel()
+        except InvocationControlError:
+            return
+        except BaseException:
+            res = entry.invocation.result
+            if res.state.status in _TERMINAL_STATUSES:
+                if joined_session is not None:
+                    self._settle_session_boundary(loop, entry, joined_session, res)
+                else:
+                    self._capture_new_boundary(loop, entry, res)
+            raise
+        if joined_session is not None:
+            self._settle_session_boundary(loop, entry, joined_session, result)
+        else:
+            self._capture_new_boundary(loop, entry, result)
+
+    async def _close_wait_cancelling(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+    ) -> None:
+        joined_session = entry.active_session
+        await _wait_until_terminal(entry.invocation)
+        res = entry.invocation.result
+        if joined_session is not None and res.state.status in _TERMINAL_STATUSES:
+            self._settle_session_boundary(loop, entry, joined_session, res)
+
     def _release_resources(self) -> None:
         for entry in self._invocations.values():
             entry.drive_task = None
             entry.last_drive_error = entry.last_drive_traceback = None
-            entry.last_boundary_result = None
-            entry.last_boundary_save = None
+            entry.active_session = None
             entry.last_drive_save = None
             entry.drive_saves.clear()
             entry.save_tail = None
@@ -671,13 +706,7 @@ class Host:
             cursor_key = (values[0], values[1])
             resume_sc = values[4]
 
-        local_iter = (
-            iter(())
-            if runnable is False
-            else self._registry.iter_infos(workflow_id=wf_filter, after_key=cursor_key)
-        )
-        l_head = next(local_iter, None)
-
+        last_key: tuple[str, str] | None = cursor_key
         storage = self._storage if runnable is not True else None
         exclude_local = runnable is False
         s_buf: list[tuple[tuple[str, str], WorkflowSummary]] = []
@@ -692,7 +721,7 @@ class Host:
             while True:
                 while s_idx < len(s_buf):
                     s_key, s_sum = s_buf[s_idx]
-                    if (cursor_key is not None and s_key <= cursor_key) or (
+                    if (last_key is not None and s_key <= last_key) or (
                         exclude_local and self._registry.has_key(s_key)
                     ):
                         s_idx += 1
@@ -707,6 +736,7 @@ class Host:
                     limit=limit,
                     cursor=req_cursor,
                 )
+                self._require_running("list_workflows")
                 s_page_req_cursor = req_cursor
                 s_buf = [
                     ((item.workflow_id, item.version), item) for item in page.items
@@ -721,22 +751,44 @@ class Host:
         has_more = False
         while True:
             s_head = await peek_storage()
+            l_head = (
+                None
+                if runnable is False
+                else self._registry.next_info(
+                    workflow_id=wf_filter,
+                    after_key=last_key,
+                )
+            )
             if l_head is not None and (s_head is None or l_head[0] < s_head[0]):
                 items.append(l_head[1])
-                l_head = next(local_iter, None)
+                last_key = l_head[0]
             elif l_head is not None and s_head is not None and l_head[0] == s_head[0]:
                 items.append(l_head[1])
-                l_head = next(local_iter, None)
+                last_key = l_head[0]
                 s_idx += 1
             elif s_head is not None:
-                items.append(_summary_to_workflow_info(s_head[1]))
+                local_override = self._registry.get_info(s_head[0])
+                items.append(
+                    local_override
+                    if local_override is not None
+                    else _summary_to_workflow_info(s_head[1])
+                )
+                last_key = s_head[0]
                 s_idx += 1
             else:
                 break
 
             if len(items) == limit:
                 saved_sc = s_page_req_cursor if s_idx < len(s_buf) else next_sc
-                if l_head is not None or (await peek_storage()) is not None:
+                next_local = (
+                    None
+                    if runnable is False
+                    else self._registry.next_info(
+                        workflow_id=wf_filter,
+                        after_key=last_key,
+                    )
+                )
+                if next_local is not None or (await peek_storage()) is not None:
                     has_more = True
                 break
 
@@ -772,6 +824,7 @@ class Host:
                 return local_meta
             if self._storage is not None:
                 record = await self._storage.get_workflow(wf_id, version)
+                self._require_running("get_workflow_metadata")
                 if record is not None:
                     return _clone_data(record.metadata)
             raise WorkflowNotFoundError(wf_id, version)
@@ -783,6 +836,7 @@ class Host:
                 page = await self._storage.list_workflows(
                     workflow_id=wf_id, limit=50, cursor=sc
                 )
+                self._require_running("get_workflow_metadata")
                 for summary in page.items:
                     candidates.add(summary.version)
                 if page.next_cursor is None or not page.items:
@@ -800,6 +854,7 @@ class Host:
             return local_meta
         assert self._storage is not None
         record = await self._storage.get_workflow(wf_id, only_version)
+        self._require_running("get_workflow_metadata")
         if record is None:
             raise WorkflowNotFoundError(wf_id, only_version)
         return _clone_data(record.metadata)
@@ -947,26 +1002,44 @@ class Host:
     ) -> InvocationResult:
         loop = asyncio.get_running_loop()
         current_drive = asyncio.current_task()
+        pre_terminal = entry.invocation.result.state.status in _TERMINAL_STATUSES
+        own_session: _DriveSession | None = None
+        if entry.active_session is None and not pre_terminal:
+            own_session = _DriveSession(done=loop.create_future())
+            entry.active_session = own_session
+
         try:
             result = await entry.invocation.run()
         except BaseException:
-            save_task = self._capture_exception_boundary(loop, entry)
-            self._attach_drive_save(entry, current_drive, save_task)
+            wait_fut: asyncio.Future[None] | None = None
+            if own_session is not None:
+                if entry.active_session is own_session:
+                    entry.active_session = None
+                res = entry.invocation.result
+                if not pre_terminal and res.state.status in _TERMINAL_STATUSES:
+                    wait_fut = self._settle_session_boundary(
+                        loop, entry, own_session, res
+                    )
+                elif not own_session.done.done():
+                    own_session.done.set_result(None)
+            self._attach_drive_save(entry, current_drive, wait_fut)
             raise
-        save_task = self._capture_boundary(loop, entry, result)
-        self._attach_drive_save(entry, current_drive, save_task)
+
+        assert own_session is not None
+        self._settle_session_boundary(loop, entry, own_session, result)
+        self._attach_drive_save(entry, current_drive, own_session.done)
         return result
 
     @staticmethod
     def _attach_drive_save(
         entry: _InvocationEntry,
         drive_task: asyncio.Task[Any] | None,
-        save_task: asyncio.Task[None] | None,
+        save_done: asyncio.Future[None] | None,
     ) -> None:
-        entry.last_drive_save = save_task
-        if drive_task is not None and save_task is not None and not save_task.done():
-            entry.drive_saves[drive_task] = save_task
-            save_task.add_done_callback(
+        entry.last_drive_save = save_done
+        if drive_task is not None and save_done is not None and not save_done.done():
+            entry.drive_saves[drive_task] = save_done
+            save_done.add_done_callback(
                 lambda _: entry.drive_saves.pop(drive_task, None)
             )
 
@@ -1015,7 +1088,13 @@ class Host:
     async def run(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.run() directly to Core."""
         loop, entry = self._resolve_entry("run", invocation_id)
-        return await self._execute_boundary_op(loop, entry, entry.invocation.run())
+        return await self._execute_boundary_op(
+            loop,
+            entry,
+            entry.invocation.run(),
+            starts_drive=True,
+            can_join=False,
+        )
 
     async def resume(
         self,
@@ -1025,7 +1104,11 @@ class Host:
         """Delegate atomic invocation.resume(responses) directly to Core."""
         loop, entry = self._resolve_entry("resume", invocation_id)
         return await self._execute_boundary_op(
-            loop, entry, entry.invocation.resume(responses)
+            loop,
+            entry,
+            entry.invocation.resume(responses),
+            starts_drive=True,
+            can_join=True,
         )
 
     async def respond(
@@ -1061,52 +1144,125 @@ class Host:
             update=update,
             encode_error=encode_error,
         )
-        if not save_task.done():
+        if save_task is not None and not save_task.done():
             await asyncio.shield(save_task)
 
     async def pause(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.pause() directly to Core."""
         loop, entry = self._resolve_entry("pause", invocation_id)
-        return await self._execute_boundary_op(loop, entry, entry.invocation.pause())
+        return await self._execute_boundary_op(
+            loop,
+            entry,
+            entry.invocation.pause(),
+            starts_drive=False,
+            can_join=True,
+        )
 
     async def cancel(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.cancel() directly to Core."""
         loop, entry = self._resolve_entry("cancel", invocation_id)
-        return await self._execute_boundary_op(loop, entry, entry.invocation.cancel())
+        return await self._execute_boundary_op(
+            loop,
+            entry,
+            entry.invocation.cancel(),
+            starts_drive=False,
+            can_join=True,
+        )
 
     async def _execute_boundary_op(
         self,
         loop: asyncio.AbstractEventLoop,
         entry: _InvocationEntry,
         coro: Awaitable[InvocationResult],
+        *,
+        starts_drive: bool,
+        can_join: bool,
     ) -> InvocationResult:
         entry.updated_at = _now_us()
+        pre_terminal = entry.invocation.result.state.status in _TERMINAL_STATUSES
+        joined_session = entry.active_session if can_join else None
+        own_session: _DriveSession | None = None
+        if starts_drive and entry.active_session is None and not pre_terminal:
+            own_session = _DriveSession(done=loop.create_future())
+            entry.active_session = own_session
+
         try:
             result = await coro
         except BaseException:
-            save_task = self._capture_exception_boundary(loop, entry)
-            if save_task is not None and not save_task.done():
-                await asyncio.shield(save_task)
+            if own_session is not None and entry.active_session is own_session:
+                entry.active_session = None
+            res = entry.invocation.result
+            if not pre_terminal and res.state.status in _TERMINAL_STATUSES:
+                target_session = own_session or joined_session
+                if target_session is not None:
+                    wait_fut = self._settle_session_boundary(
+                        loop, entry, target_session, res
+                    )
+                    if wait_fut is not None:
+                        await asyncio.shield(wait_fut)
+                else:
+                    save_task = self._capture_new_boundary(loop, entry, res)
+                    if save_task is not None and not save_task.done():
+                        await asyncio.shield(save_task)
+            else:
+                if own_session is not None and not own_session.done.done():
+                    own_session.done.set_result(None)
+                entry.updated_at = _now_us()
             raise
-        save_task = self._capture_boundary(loop, entry, result)
+
+        target_session = own_session or joined_session
+        if target_session is not None:
+            wait_fut = self._settle_session_boundary(
+                loop, entry, target_session, result
+            )
+            if wait_fut is not None:
+                await asyncio.shield(wait_fut)
+            return result
+
+        save_task = self._capture_new_boundary(loop, entry, result)
         if save_task is not None and not save_task.done():
             await asyncio.shield(save_task)
         return result
 
-    def _capture_boundary(
+    def _settle_session_boundary(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        entry: _InvocationEntry,
+        session: _DriveSession,
+        result: InvocationResult,
+    ) -> asyncio.Future[None] | None:
+        if entry.active_session is session:
+            entry.active_session = None
+        if not session.captured:
+            session.captured = True
+            save_task = self._capture_new_boundary(loop, entry, result)
+            self._bind_future_to_task(session.done, save_task)
+        return None if session.done.done() else session.done
+
+    @staticmethod
+    def _bind_future_to_task(
+        done: asyncio.Future[None],
+        task: asyncio.Task[None] | None,
+    ) -> None:
+        if task is None or task.done():
+            if not done.done():
+                done.set_result(None)
+            return
+        task.add_done_callback(
+            lambda _: done.set_result(None) if not done.done() else None
+        )
+
+    def _capture_new_boundary(
         self,
         loop: asyncio.AbstractEventLoop,
         entry: _InvocationEntry,
         result: InvocationResult,
     ) -> asyncio.Task[None] | None:
-        if self._storage is None:
-            entry.updated_at = _now_us()
-            return None
-        if result is entry.last_boundary_result:
-            return entry.last_boundary_save
-
         ts = _now_us()
         entry.updated_at = ts
+        if self._storage is None:
+            return None
+
         update: InvocationUpdate | None = None
         encode_error: Exception | None = None
         try:
@@ -1119,27 +1275,13 @@ class Host:
         except Exception as exc:  # noqa: BLE001 - business boundary must not be masked.
             encode_error = exc
 
-        save_task = self._enqueue_ordered_save(
+        return self._enqueue_ordered_save(
             loop,
             entry,
             operation="boundary",
             update=update,
             encode_error=encode_error,
         )
-        entry.last_boundary_result = result
-        entry.last_boundary_save = save_task
-        return save_task
-
-    def _capture_exception_boundary(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        entry: _InvocationEntry,
-    ) -> asyncio.Task[None] | None:
-        res = entry.invocation.result
-        if self._storage is not None and res.state.status in _TERMINAL_STATUSES:
-            return self._capture_boundary(loop, entry, res)
-        entry.updated_at = _now_us()
-        return None
 
     def _enqueue_ordered_save(
         self,
@@ -1149,28 +1291,41 @@ class Host:
         operation: SaveOperation,
         update: InvocationUpdate | None,
         encode_error: Exception | None,
-    ) -> asyncio.Task[None]:
+    ) -> asyncio.Task[None] | None:
+        seq = entry.save_seq + 1
+        entry.save_seq = seq
         prev_tail = entry.save_tail
 
         async def _run_ordered_save() -> None:
             if prev_tail is not None and not prev_tail.done():
                 await prev_tail
             if encode_error is not None:
-                self._record_save_error(entry, operation, encode_error)
+                self._record_save_error(
+                    entry, operation, "encode", encode_error, seq=seq
+                )
                 return
             assert update is not None and self._storage is not None
             try:
                 await self._storage.update_invocation(entry.invocation.id, update)
             except Exception as exc:  # noqa: BLE001 - save failure reported, not raised.
-                self._record_save_error(entry, operation, exc)
+                self._record_save_error(entry, operation, "storage", exc, seq=seq)
             else:
-                if operation == "boundary":
+                if operation == "boundary" and entry.error_seq < seq:
                     entry.last_save_error = None
 
-        task = loop.create_task(
-            _run_ordered_save(),
-            name=f"autoagent-host:save:{entry.invocation.id}",
-        )
+        coro = _run_ordered_save()
+        try:
+            task = loop.create_task(
+                coro,
+                name=f"autoagent-host:save:{entry.invocation.id}",
+            )
+        except Exception as exc:  # noqa: BLE001 - scheduling failure must not mask result.
+            coro.close()
+            stage: SaveStage = "encode" if encode_error is not None else "storage"
+            reported = encode_error if encode_error is not None else exc
+            self._record_save_error(entry, operation, stage, reported, seq=seq)
+            return None
+
         entry.save_tail = task
         task.add_done_callback(
             lambda done: (
@@ -1183,27 +1338,33 @@ class Host:
     def _record_save_error(
         entry: _InvocationEntry,
         operation: SaveOperation,
+        stage: SaveStage,
         exc: BaseException,
+        *,
+        seq: int,
     ) -> None:
         error_type = type(exc).__qualname__
-        message = _safe_error_message(exc)
-        entry.last_save_error = InvocationSaveError(
-            operation=operation,
-            timestamp=_now_us(),
-            error_type=error_type,
-            message=message,
-        )
+        message = _format_save_error_summary(operation, stage, error_type)
+        if seq >= entry.error_seq:
+            entry.error_seq = seq
+            entry.last_save_error = InvocationSaveError(
+                operation=operation,
+                timestamp=_now_us(),
+                error_type=error_type,
+                message=message,
+            )
         _logger.warning(
-            "Failed to persist invocation %s during %s (%s): %s",
+            "Invocation %s persistence failure [operation=%s stage=%s error_type=%s]",
             entry.invocation.id,
             operation,
+            stage,
             error_type,
-            message,
             extra={
                 "invocation_id": entry.invocation.id,
                 "workflow_id": entry.workflow_id,
                 "workflow_version": entry.workflow_version,
                 "save_operation": operation,
+                "save_stage": stage,
                 "error_type": error_type,
             },
         )
@@ -1251,6 +1412,7 @@ class Host:
             if not include_data or self._storage is None:
                 return entry.to_detail(data=None)
             record = await self._storage.get_invocation(entry.invocation.id)
+            self._require_running("get_invocation")
             data_view = (
                 None if record is None else self._project_invocation_data(record)
             )
@@ -1264,6 +1426,7 @@ class Host:
             raise InvocationNotFoundError(invocation_id)
         inv_id = _key_str(invocation_id)
         record = await self._storage.get_invocation(inv_id)
+        self._require_running("get_invocation")
         if record is None:
             raise InvocationNotFoundError(inv_id)
         summary = record.to_summary()
@@ -1283,12 +1446,12 @@ class Host:
             data=data_view,
         )
 
-    def _iter_resident_infos(
+    def _next_resident_info(
         self,
         *,
         workflow_id: str | None,
         before_key: tuple[int, str] | None,
-    ) -> Iterator[tuple[tuple[int, str], InvocationInfo]]:
+    ) -> tuple[tuple[int, str], InvocationInfo] | None:
         end_idx = (
             len(self._invocation_order)
             if before_key is None
@@ -1300,7 +1463,8 @@ class Host:
             if workflow_id is not None and entry.workflow_id != workflow_id:
                 continue
             self._settle_done_drive(entry)
-            yield key, entry.to_info()
+            return key, entry.to_info()
+        return None
 
     async def list_invocations(
         self,
@@ -1349,16 +1513,7 @@ class Host:
             cursor_key = (values[0], values[1])
             resume_sc = values[5]
 
-        res_iter = (
-            iter(())
-            if resident is False
-            else self._iter_resident_infos(
-                workflow_id=wf_filter,
-                before_key=cursor_key,
-            )
-        )
-        r_head = next(res_iter, None)
-
+        last_key: tuple[int, str] | None = cursor_key
         storage = self._storage if resident is not True else None
         exclude_resident = resident is False
         s_buf: list[tuple[tuple[int, str], InvocationSummary]] = []
@@ -1373,7 +1528,7 @@ class Host:
             while True:
                 while s_idx < len(s_buf):
                     s_key, s_sum = s_buf[s_idx]
-                    if (cursor_key is not None and s_key >= cursor_key) or (
+                    if (last_key is not None and s_key >= last_key) or (
                         exclude_resident and s_sum.invocation_id in self._invocations
                     ):
                         s_idx += 1
@@ -1389,6 +1544,7 @@ class Host:
                     limit=limit,
                     cursor=req_cursor,
                 )
+                self._require_running("list_invocations")
                 s_page_req_cursor = req_cursor
                 s_buf = [
                     ((item.created_at, item.invocation_id), item) for item in page.items
@@ -1399,27 +1555,29 @@ class Host:
                     s_exhausted = True
 
         async def pull_next_matching() -> InvocationInfo | None:
-            nonlocal r_head, s_idx
+            nonlocal last_key, s_idx
             while True:
-                if status is None and storage is None:
-                    if r_head is None:
-                        return None
-                    info = r_head[1]
-                    r_head = next(res_iter, None)
-                    return info
-
                 s_head = await peek_storage()
+                r_head = (
+                    None
+                    if resident is False
+                    else self._next_resident_info(
+                        workflow_id=wf_filter,
+                        before_key=last_key,
+                    )
+                )
                 if r_head is not None and (s_head is None or r_head[0] > s_head[0]):
                     candidate = r_head[1]
-                    r_head = next(res_iter, None)
+                    last_key = r_head[0]
                 elif (
                     r_head is not None and s_head is not None and r_head[0] == s_head[0]
                 ):
                     candidate = r_head[1]
-                    r_head = next(res_iter, None)
+                    last_key = r_head[0]
                     s_idx += 1
                 elif s_head is not None:
                     s_idx += 1
+                    last_key = s_head[0]
                     if s_head[1].invocation_id in self._invocations:
                         continue
                     candidate = _summary_to_invocation_info(s_head[1])
@@ -1439,11 +1597,17 @@ class Host:
             items.append(matched)
             if len(items) == limit:
                 saved_sc = s_page_req_cursor if s_idx < len(s_buf) else next_sc
-                if (
-                    status is None
-                    and r_head is not None
-                    or (await pull_next_matching()) is not None
-                ):
+                next_res = (
+                    None
+                    if resident is False
+                    else self._next_resident_info(
+                        workflow_id=wf_filter,
+                        before_key=last_key,
+                    )
+                )
+                if (status is None and next_res is not None) or (
+                    await pull_next_matching()
+                ) is not None:
                     has_more = True
                 break
 

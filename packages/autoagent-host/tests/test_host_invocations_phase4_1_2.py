@@ -1099,7 +1099,10 @@ async def test_step_b_save_error_isolation_logging_partial_preservation_and_clea
         assert isinstance(err1, InvocationSaveError)
         assert err1.operation == "boundary"
         assert err1.error_type == "StorageError"
-        assert err1.message == "backend write timeout"
+        assert (
+            err1.message
+            == "Failed to persist boundary update to storage (StorageError)."
+        )
         assert not hasattr(err1, "traceback")
         assert any(
             getattr(rec, "invocation_id", None) == "err-inv"
@@ -1138,7 +1141,10 @@ async def test_step_b_save_error_isolation_logging_partial_preservation_and_clea
         assert d_codec.last_save_error is not None
         assert d_codec.last_save_error.operation == "respond"
         assert d_codec.last_save_error.error_type == "CodecError"
-        assert d_codec.last_save_error.message == "custom codec boom"
+        assert (
+            d_codec.last_save_error.message
+            == "Failed to encode respond update (CodecError)."
+        )
 
         # 4. Subsequent full boundary ("completed") save succeeds -> clears last_save_error!
         res_done = await host.run(inv_id)
@@ -1407,3 +1413,422 @@ async def test_step_c_overlapping_resident_and_storage_pagination_is_linear() ->
         assert codec.encode_calls == []
         assert codec.decode_calls == []
         assert codec.json_view_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.1.2 Review Regressions (R1, R2, R3, R4)
+# ---------------------------------------------------------------------------
+
+
+async def test_r1_stale_boundary_waiter_never_overwrites_newer_boundary() -> None:
+    """R1 regression (PHASE4.1.2-REVIEW.md): drive session owns boundary save signal."""
+
+    async def _run_case(*, use_background: bool) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _step1(x: int) -> int:
+            started.set()
+            await release.wait()
+            return x + 1
+
+        wf = Workflow(
+            "r1-wf",
+            (
+                Node("a", Operator("s1", _step1)),
+                Node("b", Operator("s2", lambda x: x * 2)),
+            ),
+            (Edge("e", "a", "b"),),
+        )
+        ctrl = _ControllableStorage()
+        async with Host([wf], storage=ctrl) as host:
+            key = await host.create_invocation("r1-wf", input=1)
+            assert not hasattr(host._invocations[key], "last_boundary_result")
+
+            async def _cancel_on_pause() -> None:
+                while True:
+                    await asyncio.sleep(0)
+                    if (await host.get_result(key)).state.status == "paused":
+                        await host.cancel(key)
+                        return
+
+            observer = asyncio.create_task(_cancel_on_pause())
+            fg_drive: asyncio.Task[Any] | None = None
+            if use_background:
+                await host.submit(key)
+            else:
+                fg_drive = asyncio.create_task(host.run(key))
+            await asyncio.wait_for(started.wait(), TEST_TIMEOUT)
+
+            pausing = asyncio.create_task(host.pause(key))
+            await asyncio.sleep(0)
+            release.set()
+
+            tasks: list[asyncio.Task[Any]] = [pausing, observer]
+            if fg_drive is not None:
+                tasks.append(fg_drive)
+            await asyncio.wait_for(asyncio.gather(*tasks), TEST_TIMEOUT)
+
+            # Before Host closes: strictly ["paused", "cancelled"], stored is "cancelled".
+            assert [u.status for _, u in ctrl.updates] == ["paused", "cancelled"]
+            assert (await host.get_result(key)).state.status == "cancelled"
+            rec_before_close = await ctrl.inner.get_invocation(key)
+            assert rec_before_close is not None
+            assert rec_before_close.status == "cancelled"
+
+        # Exiting Host must NOT re-write already-settled terminal invocations.
+        assert [u.status for _, u in ctrl.updates] == ["paused", "cancelled"]
+
+    await _run_case(use_background=True)
+    await _run_case(use_background=False)
+
+    # Variant: observer resumes into a new drive ("paused" -> "completed") before late pause waiter wakes.
+    s2_started = asyncio.Event()
+    s2_release = asyncio.Event()
+
+    async def _slow_first(x: int) -> int:
+        s2_started.set()
+        await s2_release.wait()
+        return x + 5
+
+    wf2 = Workflow(
+        "r1-next-drive",
+        (
+            Node("a", Operator("s1", _slow_first)),
+            Node("b", Operator("s2", lambda x: x * 3)),
+        ),
+        (Edge("e", "a", "b"),),
+    )
+    ctrl2 = _ControllableStorage()
+    async with Host([wf2], storage=ctrl2) as host2:
+        k2 = await host2.create_invocation("r1-next-drive", input=2)
+
+        async def _run_on_pause() -> None:
+            while True:
+                await asyncio.sleep(0)
+                if (await host2.get_result(k2)).state.status == "paused":
+                    await host2.run(k2)
+                    return
+
+        obs2 = asyncio.create_task(_run_on_pause())
+        await host2.submit(k2)
+        await asyncio.wait_for(s2_started.wait(), TEST_TIMEOUT)
+        p2 = asyncio.create_task(host2.pause(k2))
+        await asyncio.sleep(0)
+        s2_release.set()
+        await asyncio.wait_for(asyncio.gather(p2, obs2), TEST_TIMEOUT)
+
+        assert [u.status for _, u in ctrl2.updates] == ["paused", "completed"]
+        rec2 = await ctrl2.inner.get_invocation(k2)
+        assert rec2 is not None and rec2.status == "completed"
+    assert [u.status for _, u in ctrl2.updates] == ["paused", "completed"]
+
+
+async def test_r2_concurrent_create_and_close_during_list_and_get_invocations() -> None:
+    """R2 regression (PHASE4.1.2-REVIEW.md): key-based resident lookup and post-await lifecycle guard."""
+    gate_in = asyncio.Event()
+    gate_out = asyncio.Event()
+    block_list = True
+    block_get = False
+
+    class _GatedInvStorage(MemoryStorage):
+        async def list_invocations(
+            self,
+            *,
+            workflow_id: str | None = None,
+            status: InvocationStatus | None = None,
+            limit: int = 50,
+            cursor: str | None = None,
+        ) -> Page[InvocationSummary]:
+            if block_list and not gate_out.is_set():
+                gate_in.set()
+                await gate_out.wait()
+            return await super().list_invocations(
+                workflow_id=workflow_id, status=status, limit=limit, cursor=cursor
+            )
+
+        async def get_invocation(self, invocation_id: str) -> InvocationRecord | None:
+            if block_get and not gate_out.is_set():
+                gate_in.set()
+                await gate_out.wait()
+            return await super().get_invocation(invocation_id)
+
+    # 1. Creating a new invocation while first storage.list_invocations is suspended.
+    mem1 = _GatedInvStorage()
+    async with Host([_calc_workflow()], storage=mem1) as host1:
+        id1 = await host1.create_invocation("calc", invocation_id="inv-1", input=1)
+        await host1.run(id1)
+        id2 = await host1.create_invocation("calc", invocation_id="inv-2", input=2)
+        await host1.run(id2)
+
+        list_task = asyncio.create_task(host1.list_invocations())
+        await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+        id3 = await host1.create_invocation("calc", invocation_id="inv-3", input=3)
+        await host1.run(id3)
+        gate_out.set()
+
+        page = await asyncio.wait_for(list_task, TEST_TIMEOUT)
+        assert [(i.invocation_id, i.resident) for i in page.items] == [
+            ("inv-3", True),
+            ("inv-2", True),
+            ("inv-1", True),
+        ]
+
+        # 2. Creating a newer invocation while page 2 is suspended causes no duplicate or index shift.
+        block_list = False
+        p1 = await host1.list_invocations(limit=2)
+        assert [i.invocation_id for i in p1.items] == ["inv-3", "inv-2"]
+        assert p1.next_cursor is not None
+        gate_in.clear()
+        gate_out.clear()
+        block_list = True
+        p2_task = asyncio.create_task(
+            host1.list_invocations(limit=2, cursor=p1.next_cursor)
+        )
+        await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+        id4 = await host1.create_invocation("calc", invocation_id="inv-4", input=4)
+        await host1.run(id4)
+        gate_out.set()
+        p2 = await asyncio.wait_for(p2_task, TEST_TIMEOUT)
+        assert [(i.invocation_id, i.resident) for i in p2.items] == [("inv-1", True)]
+        assert p2.next_cursor is None
+
+    # 3. Closing Host while list_invocations / get_invocation is suspended raises HostStateError.
+    gate_in.clear()
+    gate_out.clear()
+    block_list = True
+    mem2 = _GatedInvStorage()
+    host2 = Host([_calc_workflow()], storage=mem2)
+    await host2.start()
+    await host2.create_invocation("calc", invocation_id="inv-a", input=1)
+    list_close_task = asyncio.create_task(host2.list_invocations())
+    await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+    await host2.close()
+    gate_out.set()
+    with pytest.raises(HostStateError):
+        await asyncio.wait_for(list_close_task, TEST_TIMEOUT)
+
+    gate_in.clear()
+    gate_out.clear()
+    block_list = False
+    block_get = True
+    host3 = Host([_calc_workflow()], storage=mem2)
+    await host3.start()
+    get_close_task = asyncio.create_task(
+        host3.get_invocation("inv-a", include_data=True)
+    )
+    await asyncio.wait_for(gate_in.wait(), TEST_TIMEOUT)
+    await host3.close()
+    gate_out.set()
+    with pytest.raises(HostStateError):
+        await asyncio.wait_for(get_close_task, TEST_TIMEOUT)
+
+
+async def test_r3_save_errors_never_leak_payloads_into_logs_or_details(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R3 regression (PHASE4.1.2-REVIEW.md): controlled summaries never echo raw exception strings."""
+    secret_storage = "user_input=SECRET_123_SQL_PARAM"
+    secret_codec = "payload_dump=SECRET_456_RAW_TOKEN"
+
+    ctrl = _ControllableStorage()
+    codec = _CountingCodec()
+    fail_storage = False
+
+    def _leak_storage(_inv_id: str, _upd: InvocationUpdate) -> None:
+        if fail_storage:
+            raise ValueError(secret_storage)
+
+    ctrl.before_update_invocation = _leak_storage
+    caplog.set_level(logging.WARNING, logger="autoagent.host.host")
+
+    async with Host([_dual_suspend_workflow()], storage=ctrl, codec=codec) as host:
+        key = await host.create_invocation("dual-ask", invocation_id="r3-inv", input=2)
+
+        # 1. Storage failure carrying user payload text.
+        fail_storage = True
+        res = await host.run(key)
+        fail_storage = False
+        s1, s2 = tuple(res.state.suspensions)
+
+        err_s = (await host.get_invocation(key)).last_save_error
+        assert err_s is not None
+        assert err_s.operation == "boundary"
+        assert err_s.error_type == "ValueError"
+        assert secret_storage not in err_s.message
+        assert "SECRET_" not in repr(err_s)
+
+        # Partial respond success preserves prior boundary error.
+        await host.respond(key, {s1: 5})
+        assert (await host.get_invocation(key)).last_save_error == err_s
+
+        # 2. Codec failure carrying user payload text during respond (with 1 remaining suspension,
+        #    Wait: create a 2nd invocation so 1 suspension remains to trigger encode!).
+        key2 = await host.create_invocation(
+            "dual-ask", invocation_id="r3-codec", input=3
+        )
+        res2 = await host.run(key2)
+        c1, _c2 = tuple(res2.state.suspensions)
+        codec.encode_error = CodecError(secret_codec)
+        await host.respond(key2, {c1: 9})
+        codec.encode_error = None
+
+        err_c = (await host.get_invocation(key2)).last_save_error
+        assert err_c is not None
+        assert err_c.operation == "respond"
+        assert err_c.error_type == "CodecError"
+        assert secret_codec not in err_c.message
+        assert "SECRET_" not in repr(err_c)
+
+        # Full boundary success clears last_save_error.
+        await host.respond(key, {s2: 6})
+        done = await host.run(key)
+        assert done.state.status == "completed"
+        assert (await host.get_invocation(key)).last_save_error is None
+
+    for rec in caplog.records:
+        assert secret_storage not in rec.getMessage()
+        assert secret_codec not in rec.getMessage()
+        assert rec.exc_info is None
+        assert rec.exc_text is None
+        for attr_val in rec.__dict__.values():
+            assert secret_storage not in str(attr_val)
+            assert secret_codec not in str(attr_val)
+
+
+async def test_r4_save_task_factory_failure_preserves_results_and_exceptions_without_warnings() -> (
+    None
+):
+    """R4 regression (PHASE4.1.2-REVIEW.md): _run_ordered_save task factory failure is isolated."""
+    import gc
+    import warnings
+
+    block_entered = asyncio.Event()
+    block_release = asyncio.Event()
+
+    async def _slow(x: int) -> int:
+        block_entered.set()
+        await block_release.wait()
+        return x
+
+    slow_wf = Workflow("slow", (Node("n", Operator("s", _slow)),), ())
+    ctrl = _ControllableStorage()
+    prev_save_in = asyncio.Event()
+    prev_save_out = asyncio.Event()
+    gate_prev = False
+
+    async def _maybe_gate(inv_id: str, _upd: InvocationUpdate) -> None:
+        if gate_prev and inv_id == "r4-order":
+            prev_save_in.set()
+            await prev_save_out.wait()
+
+    ctrl.before_update_invocation = _maybe_gate
+
+    loop = asyncio.get_running_loop()
+    orig_factory = loop.get_task_factory()
+    reject_save_tasks = False
+
+    def _selective_factory(
+        lp: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any
+    ) -> asyncio.Task[Any]:
+        if reject_save_tasks and getattr(coro, "__qualname__", "").endswith(
+            "_run_ordered_save"
+        ):
+            raise RuntimeError("factory_secret=SHOULD_NOT_ECHO")
+        return asyncio.Task(coro, loop=lp, **kwargs)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loop.set_task_factory(_selective_factory)
+        try:
+            async with Host(
+                [_calc_workflow(), _dual_suspend_workflow(), slow_wf],
+                storage=ctrl,
+            ) as host:
+                # 1. Foreground run success + respond success while save task creation fails.
+                k_fg = await host.create_invocation(
+                    "calc", invocation_id="r4-fg", input=5
+                )
+                reject_save_tasks = True
+                res_fg = await host.run(k_fg)
+                assert res_fg.state.status == "completed"
+                assert dict(res_fg.outputs) == {"finish": 11}
+                err_fg = (await host.get_invocation(k_fg)).last_save_error
+                assert err_fg is not None
+                assert err_fg.error_type == "RuntimeError"
+                assert "SHOULD_NOT_ECHO" not in err_fg.message
+
+                reject_save_tasks = False
+                k_resp = await host.create_invocation(
+                    "dual-ask", invocation_id="r4-resp", input=2
+                )
+                susp_res = await host.run(k_resp)
+                s1, _s2 = tuple(susp_res.state.suspensions)
+                reject_save_tasks = True
+                await host.respond(k_resp, {s1: 4})
+                assert (await host.get_invocation(k_resp)).suspension_count == 1
+                assert (await host.get_invocation(k_resp)).last_save_error is not None
+
+                # 2. Foreground run cancellation preserves original CancelledError!
+                reject_save_tasks = False
+                k_fgc = await host.create_invocation(
+                    "slow", invocation_id="r4-fgc", input=1
+                )
+                fg_t = asyncio.create_task(host.run(k_fgc))
+                await asyncio.wait_for(block_entered.wait(), TEST_TIMEOUT)
+                reject_save_tasks = True
+                fg_t.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(fg_t, TEST_TIMEOUT)
+                assert (await host.get_invocation(k_fgc)).last_save_error is not None
+
+                # 3. Background submit + wait normal completion and Core error propagation!
+                reject_save_tasks = False
+                k_bg = await host.create_invocation(
+                    "calc", invocation_id="r4-bg", input=6
+                )
+                reject_save_tasks = True
+                await host.submit(k_bg)
+                res_bg = await host.wait(k_bg)
+                assert res_bg.state.status == "completed"
+                assert dict(res_bg.outputs) == {"finish": 13}
+                assert (await host.get_invocation(k_bg)).last_save_error is not None
+
+                # Background illegal re-submit propagates InvocationControlError, not RuntimeError!
+                await host.submit(k_bg)
+                with pytest.raises(InvocationControlError):
+                    await host.wait(k_bg)
+
+                # 4. In-flight prev_tail completing later must NOT clear newer task-creation failure!
+                reject_save_tasks = False
+                gate_prev = True
+                k_ord = await host.create_invocation(
+                    "dual-ask", invocation_id="r4-order", input=3
+                )
+                await host.submit(k_ord)
+                await asyncio.wait_for(prev_save_in.wait(), TEST_TIMEOUT)
+                sa, sb = tuple((await host.get_result(k_ord)).state.suspensions)
+
+                # While Save #1 ("suspended") is still in flight, Save #2 ("respond") fails task creation.
+                reject_save_tasks = True
+                await host.respond(k_ord, {sa: 1})
+                reject_save_tasks = False
+
+                # Now let Save #1 ("suspended" boundary) finish succeeding: must NOT clear Save #2 error!
+                gate_prev = False
+                prev_save_out.set()
+                await host.wait(k_ord)
+                err_after_prev = (await host.get_invocation(k_ord)).last_save_error
+                assert err_after_prev is not None
+                assert err_after_prev.operation == "respond"
+                assert err_after_prev.error_type == "RuntimeError"
+
+                # Subsequent full boundary Save #3 ("completed") succeeds and clears last_save_error!
+                await host.resume(k_ord, {sb: 2})
+                assert (await host.get_invocation(k_ord)).last_save_error is None
+        finally:
+            loop.set_task_factory(orig_factory)
+
+        gc.collect()
+        await asyncio.sleep(0)
+        assert [str(w.message) for w in caught] == []
