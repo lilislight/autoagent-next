@@ -2105,7 +2105,7 @@ async def test_initial_batch_local_failure_does_not_start_or_publish() -> None:
         await host_err.start()
     assert not host_err.started
     assert not host_err.running
-    assert host_err._registry.keys_snapshot() == set()
+    assert host_err._registry.next_info() is None
 
     # Duplicate within the initial batch itself
     host_self_dup = Host([wf_b, _linear("B", version="1")])
@@ -2113,7 +2113,7 @@ async def test_initial_batch_local_failure_does_not_start_or_publish() -> None:
         await host_self_dup.start()
     assert not host_self_dup.started
     assert not host_self_dup.running
-    assert host_self_dup._registry.keys_snapshot() == set()
+    assert host_self_dup._registry.next_info() is None
 
 
 # ---------------------------------------------------------------------------

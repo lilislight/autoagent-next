@@ -1832,3 +1832,193 @@ async def test_r4_save_task_factory_failure_preserves_results_and_exceptions_wit
         gc.collect()
         await asyncio.sleep(0)
         assert [str(w.message) for w in caught] == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 4.1.2 Round 2 Review Regression (R5)
+# ---------------------------------------------------------------------------
+
+
+async def test_r5_wait_isolates_boundary_result_and_save_signal_across_rounds() -> None:
+    """R5 normal path (PHASE4.1.2-REVIEW-R2.md): round-1 wait must not read round-2 result."""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    def _commit_ctx(ctx: OutputBindingContext) -> ContextPatch:
+        return ContextPatch(set={"committed": ctx.output})
+
+    async def _wait_gate(value: int) -> int:
+        entered.set()
+        await release.wait()
+        return value + 10
+
+    gated_wf = Workflow(
+        id="r5-gated",
+        version="1",
+        nodes=(
+            Node("commit", Operator("id", lambda x: x), output_binding=_commit_ctx),
+            Node("wait", Operator("gate", _wait_gate)),
+            Node("finish", Operator("inc", lambda x: x + 1)),
+        ),
+        edges=(Edge("e1", "commit", "wait"), Edge("e2", "wait", "finish")),
+    )
+
+    pause_save_in, pause_save_out = asyncio.Event(), asyncio.Event()
+    comp_save_in, comp_save_out = asyncio.Event(), asyncio.Event()
+    ctrl = _ControllableStorage()
+
+    async def _gate_updates(_inv_id: str, upd: InvocationUpdate) -> None:
+        if upd.status == "paused":
+            pause_save_in.set()
+            await pause_save_out.wait()
+        elif upd.status == "completed":
+            comp_save_in.set()
+            await comp_save_out.wait()
+
+    ctrl.before_update_invocation = _gate_updates
+
+    async with Host([gated_wf, _dual_suspend_workflow()], storage=ctrl) as host:
+        key = await host.create_invocation("r5-gated", input=5)
+        await host.submit(key)
+        await asyncio.wait_for(entered.wait(), TEST_TIMEOUT)
+
+        early_wait = asyncio.create_task(host.wait(key))
+        await asyncio.sleep(0)
+        pausing = asyncio.create_task(host.pause(key))
+        await asyncio.sleep(0)
+        release.set()
+
+        # Round-1 drive finished at "paused"; its Storage write is still blocked.
+        await asyncio.wait_for(pause_save_in.wait(), TEST_TIMEOUT)
+        summary_paused = await host.get_invocation(key)
+        assert summary_paused.status == "paused"
+        assert summary_paused.has_active_drive is False
+
+        # Start late_wait_round1 BEFORE round-2 submit: enters task is None pending-save branch.
+        late_wait_round1 = asyncio.create_task(host.wait(key))
+        await asyncio.sleep(0)
+        assert not early_wait.done() and not late_wait_round1.done()
+
+        # Legally start round-2 submit and let Core reach "completed" while round-1 save blocks.
+        await host.submit(key)
+        while (await host.get_result(key)).state.status != "completed":
+            await asyncio.sleep(0.002)
+
+        # Start round2_wait right after round-2 drive completed (waiting on round-2 save).
+        round2_wait = asyncio.create_task(host.wait(key))
+        await asyncio.sleep(0)
+
+        # Release ONLY round-1 save; wait for round-2 save to enter Storage block.
+        pause_save_out.set()
+        await asyncio.wait_for(comp_save_in.wait(), TEST_TIMEOUT)
+
+        r_pause, r_early, r_late1 = await asyncio.wait_for(
+            asyncio.gather(pausing, early_wait, late_wait_round1), TEST_TIMEOUT
+        )
+        assert r_pause.state.status == "paused"
+        assert r_early.state.status == "paused"
+        assert r_late1.state.status == "paused"
+        assert dict(r_late1.outputs) == {}
+        assert r_late1.context["committed"] == 5
+
+        # Storage right now is "paused", and round2_wait MUST still be waiting on round-2 save!
+        stored_mid = await ctrl.inner.get_invocation(key)
+        assert stored_mid is not None and stored_mid.status == "paused"
+        assert not round2_wait.done()
+
+        # Release round-2 save: round2_wait now completes with "completed".
+        comp_save_out.set()
+        r_round2 = await asyncio.wait_for(round2_wait, TEST_TIMEOUT)
+        assert r_round2.state.status == "completed"
+        assert dict(r_round2.outputs) == {"finish": 16}
+        stored_final = await ctrl.inner.get_invocation(key)
+        assert stored_final is not None and stored_final.status == "completed"
+
+        # No temporary outcome references remain cached on the resident entry.
+        await asyncio.sleep(0)
+        assert host._invocations[key].pending_outcome is None
+        assert host._invocations[key].drive_outcomes == {}
+
+        # Also verify "suspended" boundary snapshot isolation across rounds (respond + submit).
+        susp_save_in, susp_save_out = asyncio.Event(), asyncio.Event()
+        comp2_save_in, comp2_save_out = asyncio.Event(), asyncio.Event()
+
+        async def _gate_susp(inv_id: str, upd: InvocationUpdate) -> None:
+            if inv_id != "r5-susp":
+                return
+            if upd.status == "suspended":
+                susp_save_in.set()
+                await susp_save_out.wait()
+            elif upd.status == "completed":
+                comp2_save_in.set()
+                await comp2_save_out.wait()
+
+        ctrl.before_update_invocation = _gate_susp
+        k_susp = await host.create_invocation(
+            "dual-ask", invocation_id="r5-susp", input=2
+        )
+        await host.submit(k_susp)
+        await asyncio.wait_for(susp_save_in.wait(), TEST_TIMEOUT)
+
+        wait_susp_r1 = asyncio.create_task(host.wait(k_susp))
+        await asyncio.sleep(0)
+        sa, sb = tuple((await host.get_result(k_susp)).state.suspensions)
+        resp_task = asyncio.create_task(host.respond(k_susp, {sa: 3, sb: 4}))
+        await asyncio.sleep(0)
+        await host.submit(k_susp)
+        while (await host.get_result(k_susp)).state.status != "completed":
+            await asyncio.sleep(0.002)
+
+        susp_save_out.set()
+        await asyncio.wait_for(resp_task, TEST_TIMEOUT)
+        await asyncio.wait_for(comp2_save_in.wait(), TEST_TIMEOUT)
+
+        res_susp_r1 = await asyncio.wait_for(wait_susp_r1, TEST_TIMEOUT)
+        assert res_susp_r1.state.status == "suspended"
+        assert len(res_susp_r1.state.suspensions) == 2
+
+        comp2_save_out.set()
+        res_susp_r2 = await host.wait(k_susp)
+        assert res_susp_r2.state.status == "completed"
+        assert dict(res_susp_r2.outputs) == {"a": 5, "b": 8}
+
+
+async def test_r5_wait_for_succeeded_round_not_poisoned_by_next_round_error() -> None:
+    """R5 error path (PHASE4.1.2-REVIEW-R2.md): round-1 wait must not raise round-2 error."""
+    comp_save_in, comp_save_out = asyncio.Event(), asyncio.Event()
+    ctrl = _ControllableStorage()
+
+    async def _gate_completed(_inv_id: str, upd: InvocationUpdate) -> None:
+        if upd.status == "completed":
+            comp_save_in.set()
+            await comp_save_out.wait()
+
+    ctrl.before_update_invocation = _gate_completed
+
+    async with Host([_calc_workflow()], storage=ctrl) as host:
+        key = await host.create_invocation("calc", input=7)
+        await host.submit(key)
+        await asyncio.wait_for(comp_save_in.wait(), TEST_TIMEOUT)
+
+        # Round-1 wait starts while round-1 "completed" save is blocked.
+        round1_wait = asyncio.create_task(host.wait(key))
+        await asyncio.sleep(0)
+        assert not round1_wait.done()
+
+        # Round-2 submit is rejected by Core with InvocationControlError.
+        await host.submit(key)
+        await asyncio.sleep(0.005)
+
+        # Release round-1 save: round1_wait MUST receive round-1's completed result!
+        comp_save_out.set()
+        r1 = await asyncio.wait_for(round1_wait, TEST_TIMEOUT)
+        assert r1.state.status == "completed"
+        assert dict(r1.outputs) == {"finish": 15}
+
+        # Only round-2 waiter receives the rejected drive's InvocationControlError.
+        with pytest.raises(InvocationControlError):
+            await host.wait(key)
+
+        await asyncio.sleep(0)
+        assert host._invocations[key].pending_outcome is None
+        assert host._invocations[key].drive_outcomes == {}

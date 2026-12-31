@@ -694,7 +694,7 @@ async def test_pending_registration_isolation_concurrency_and_close_race() -> No
     reg_release.set()
     with pytest.raises(HostStateError):
         await asyncio.wait_for(closing_reg, TEST_TIMEOUT)
-    assert host2._registry.keys_snapshot() == set()
+    assert host2._registry.next_info() is None
 
     # Close starting while start() is awaiting save_workflow must also forbid publication.
     start_ctrl = _ControllableStorage()
@@ -716,7 +716,7 @@ async def test_pending_registration_isolation_concurrency_and_close_race() -> No
     with pytest.raises(HostStateError):
         await asyncio.wait_for(start_task, TEST_TIMEOUT)
     assert not host3.started
-    assert host3._registry.keys_snapshot() == set()
+    assert host3._registry.next_info() is None
 
 
 async def test_dynamic_and_initial_batch_storage_failures_and_idempotent_retry(
@@ -761,7 +761,7 @@ async def test_dynamic_and_initial_batch_storage_failures_and_idempotent_retry(
         await retry_host.start()
     assert not retry_host.started
     assert not retry_host.running
-    assert retry_host._registry.keys_snapshot() == set()
+    assert retry_host._registry.next_info() is None
 
     # w1 was persisted in Storage; w2 failed before write.
     w1_saved = await batch_ctrl.inner.get_workflow("w1", "1")
@@ -1126,16 +1126,11 @@ async def test_list_workflows_forward_insertion_stability_and_lazy_paging() -> N
         ]
 
 
-async def test_r1_overlapping_local_and_storage_pagination_is_linear(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_r1_overlapping_local_and_storage_pagination_is_linear() -> None:
     """R1 regression (PHASE4.1.1-REVIEW.md): overlapping merge must not re-scan Storage."""
     from autoagent.host.registry import _WorkflowRegistry
 
-    def _forbid_keys_snapshot(_self: _WorkflowRegistry) -> set[tuple[str, str]]:
-        raise AssertionError("list_workflows must not copy all local keys")
-
-    monkeypatch.setattr(_WorkflowRegistry, "keys_snapshot", _forbid_keys_snapshot)
+    assert not hasattr(_WorkflowRegistry, "keys_snapshot")
 
     # 1. Exact R1 reproduction: w000..w099 registered on Host with Storage enabled (100% overlap).
     ctrl = _ControllableStorage()

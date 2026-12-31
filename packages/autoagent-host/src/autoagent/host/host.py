@@ -205,6 +205,17 @@ class _DriveSession:
 
 
 @dataclass(slots=True)
+class _DriveOutcome:
+    """Pairs one background drive's boundary result or error with its save signal."""
+
+    save_done: asyncio.Future[None] | None = None
+    result: InvocationResult | None = None
+    error: BaseException | None = None
+    traceback: TracebackType | None = None
+    boundary_captured: bool = False
+
+
+@dataclass(slots=True)
 class _InvocationEntry:
     invocation: Invocation
     workflow_id: str
@@ -216,8 +227,8 @@ class _InvocationEntry:
     last_drive_error: BaseException | None = None
     last_drive_traceback: TracebackType | None = None
     active_session: _DriveSession | None = None
-    last_drive_save: asyncio.Future[None] | None = None
-    drive_saves: dict[asyncio.Task[InvocationResult], asyncio.Future[None]] = field(
+    pending_outcome: _DriveOutcome | None = None
+    drive_outcomes: dict[asyncio.Task[InvocationResult], _DriveOutcome] = field(
         default_factory=dict
     )
     save_tail: asyncio.Task[None] | None = None
@@ -618,8 +629,8 @@ class Host:
             entry.drive_task = None
             entry.last_drive_error = entry.last_drive_traceback = None
             entry.active_session = None
-            entry.last_drive_save = None
-            entry.drive_saves.clear()
+            entry.pending_outcome = None
+            entry.drive_outcomes.clear()
             entry.save_tail = None
             entry.last_save_error = None
         self._invocations.clear()
@@ -974,11 +985,12 @@ class Host:
         if entry.drive_task is not None:
             return
 
-        coro = (
-            entry.invocation.run()
-            if self._storage is None
-            else self._drive_with_persistence(entry)
-        )
+        if self._storage is None:
+            outcome: _DriveOutcome | None = None
+            coro = entry.invocation.run()
+        else:
+            outcome = _DriveOutcome()
+            coro = self._drive_with_persistence(entry, outcome)
         try:
             task = loop.create_task(
                 coro,
@@ -989,8 +1001,10 @@ class Host:
             raise
 
         entry.last_drive_error = entry.last_drive_traceback = None
-        entry.last_drive_save = None
+        entry.pending_outcome = None
         entry.drive_task = task
+        if outcome is not None:
+            entry.drive_outcomes[task] = outcome
         entry.updated_at = _now_us()
         if task.done():
             self._on_drive_done(entry, task)
@@ -998,10 +1012,11 @@ class Host:
             task.add_done_callback(partial(self._on_drive_done, entry))
 
     async def _drive_with_persistence(
-        self, entry: _InvocationEntry
+        self,
+        entry: _InvocationEntry,
+        outcome: _DriveOutcome,
     ) -> InvocationResult:
         loop = asyncio.get_running_loop()
-        current_drive = asyncio.current_task()
         pre_terminal = entry.invocation.result.state.status in _TERMINAL_STATUSES
         own_session: _DriveSession | None = None
         if entry.active_session is None and not pre_terminal:
@@ -1010,37 +1025,46 @@ class Host:
 
         try:
             result = await entry.invocation.run()
-        except BaseException:
-            wait_fut: asyncio.Future[None] | None = None
+        except BaseException as exc:
+            outcome.error = exc
+            outcome.traceback = exc.__traceback__
             if own_session is not None:
                 if entry.active_session is own_session:
                     entry.active_session = None
                 res = entry.invocation.result
                 if not pre_terminal and res.state.status in _TERMINAL_STATUSES:
-                    wait_fut = self._settle_session_boundary(
+                    outcome.boundary_captured = True
+                    outcome.save_done = self._settle_session_boundary(
                         loop, entry, own_session, res
                     )
                 elif not own_session.done.done():
                     own_session.done.set_result(None)
-            self._attach_drive_save(entry, current_drive, wait_fut)
+            self._publish_pending_outcome(entry, outcome)
             raise
 
         assert own_session is not None
-        self._settle_session_boundary(loop, entry, own_session, result)
-        self._attach_drive_save(entry, current_drive, own_session.done)
+        outcome.result = result
+        outcome.boundary_captured = True
+        outcome.save_done = self._settle_session_boundary(
+            loop, entry, own_session, result
+        )
+        self._publish_pending_outcome(entry, outcome)
         return result
 
     @staticmethod
-    def _attach_drive_save(
+    def _publish_pending_outcome(
         entry: _InvocationEntry,
-        drive_task: asyncio.Task[Any] | None,
-        save_done: asyncio.Future[None] | None,
+        outcome: _DriveOutcome,
     ) -> None:
-        entry.last_drive_save = save_done
-        if drive_task is not None and save_done is not None and not save_done.done():
-            entry.drive_saves[drive_task] = save_done
+        save_done = outcome.save_done
+        if save_done is not None and not save_done.done():
+            entry.pending_outcome = outcome
             save_done.add_done_callback(
-                lambda _: entry.drive_saves.pop(drive_task, None)
+                lambda _: (
+                    setattr(entry, "pending_outcome", None)
+                    if entry.pending_outcome is outcome
+                    else None
+                )
             )
 
     async def wait(self, invocation_id: str) -> InvocationResult:
@@ -1048,13 +1072,22 @@ class Host:
         _, entry = self._resolve_entry("wait", invocation_id, settle=True)
         task = entry.drive_task
         if task is None:
-            pending_save = entry.last_drive_save
-            if pending_save is not None and not pending_save.done():
-                await asyncio.shield(pending_save)
+            outcome = entry.pending_outcome
+            if (
+                outcome is not None
+                and outcome.save_done is not None
+                and not outcome.save_done.done()
+            ):
+                await asyncio.shield(outcome.save_done)
+                if outcome.error is not None:
+                    raise outcome.error.with_traceback(outcome.traceback)
+                assert outcome.result is not None
+                return outcome.result
             if entry.last_drive_error is not None:
                 raise entry.last_drive_error.with_traceback(entry.last_drive_traceback)
             return entry.invocation.result
 
+        outcome = entry.drive_outcomes.get(task)
         try:
             result = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -1062,27 +1095,44 @@ class Host:
             if current is not None and current.cancelling() > 0:
                 raise
             self._settle_done_drive(entry)
-            drive_save = entry.drive_saves.get(task)
-            if drive_save is not None and not drive_save.done():
-                await asyncio.shield(drive_save)
-            if isinstance(entry.last_drive_error, asyncio.CancelledError):
-                raise entry.last_drive_error.with_traceback(
-                    entry.last_drive_traceback
-                ) from None
+            err = (
+                outcome.error
+                if outcome is not None and outcome.error is not None
+                else entry.last_drive_error
+            )
+            tb = (
+                outcome.traceback
+                if outcome is not None and outcome.error is not None
+                else entry.last_drive_traceback
+            )
+            save_done = None if outcome is None else outcome.save_done
+            if save_done is not None and not save_done.done():
+                await asyncio.shield(save_done)
+            if isinstance(err, asyncio.CancelledError):
+                raise err.with_traceback(tb) from None
             raise
         except BaseException as exc:
             self._settle_done_drive(entry)
-            drive_save = entry.drive_saves.get(task)
-            if drive_save is not None and not drive_save.done():
-                await asyncio.shield(drive_save)
-            if entry.last_drive_error is exc:
-                raise exc.with_traceback(entry.last_drive_traceback)
+            tb = (
+                outcome.traceback
+                if outcome is not None and outcome.error is exc
+                else (
+                    entry.last_drive_traceback
+                    if entry.last_drive_error is exc
+                    else None
+                )
+            )
+            save_done = None if outcome is None else outcome.save_done
+            if save_done is not None and not save_done.done():
+                await asyncio.shield(save_done)
+            if tb is not None:
+                raise exc.with_traceback(tb)
             raise
 
         self._settle_done_drive(entry)
-        drive_save = entry.drive_saves.get(task)
-        if drive_save is not None and not drive_save.done():
-            await asyncio.shield(drive_save)
+        save_done = None if outcome is None else outcome.save_done
+        if save_done is not None and not save_done.done():
+            await asyncio.shield(save_done)
         return result
 
     async def run(self, invocation_id: str) -> InvocationResult:
@@ -1657,13 +1707,24 @@ class Host:
                 exc: BaseException | None = err
         else:
             exc = task.exception()
+        outcome = entry.drive_outcomes.get(task)
+        if outcome is not None:
+            if exc is not None and outcome.error is None:
+                outcome.error = exc
+                outcome.traceback = exc.__traceback__
+            if outcome.save_done is not None and not outcome.save_done.done():
+                outcome.save_done.add_done_callback(
+                    lambda _: entry.drive_outcomes.pop(task, None)
+                )
+            else:
+                task.get_loop().call_soon(entry.drive_outcomes.pop, task, None)
         if entry.drive_task is not task:
             return
         entry.drive_task = None
         if exc is not None:
             entry.last_drive_error = exc
             entry.last_drive_traceback = exc.__traceback__
-        if self._storage is None or entry.last_drive_save is None:
+        if outcome is None or not outcome.boundary_captured:
             entry.updated_at = _now_us()
 
     def _is_closing_or_closed(self) -> bool:

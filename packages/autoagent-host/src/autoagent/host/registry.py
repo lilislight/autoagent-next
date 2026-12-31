@@ -159,9 +159,6 @@ class _WorkflowRegistry:
             self._entries[key] = (ir, metadata, info)
             bisect.insort(self._sorted_keys, key)
 
-    def keys_snapshot(self) -> set[tuple[str, str]]:
-        return set(self._entries)
-
     def has_key(self, key: tuple[str, str]) -> bool:
         return key in self._entries
 
