@@ -1110,19 +1110,32 @@ async def test_step_b_save_error_isolation_logging_partial_preservation_and_clea
             for rec in caplog.records
         )
 
-        # 2. Partial respond SUCCEEDS, but MUST NOT clear prior full boundary failure!
+        # 2. Partial respond while boundary is unpersisted skips Storage write so
+        #    history stays consistent ("created") and preserves prior boundary error!
         fail_storage = False
         await host.respond(inv_id, {s1: 10})
-        detail2 = await host.get_invocation(inv_id)
+        detail2 = await host.get_invocation(inv_id, include_data=True)
         assert detail2.suspension_count == 1
         assert detail2.last_save_error == err1
+        assert detail2.data is not None and detail2.data.status == "created"
+        assert detail2.data.suspensions == ()
 
-        # 3. Storage error during respond is recorded without losing the accepted response.
-        fail_storage = True
+        # Accept the second response on inv_id so step 4 can drive inv_id to completion.
         await host.respond(inv_id, {s2: 20})
+        assert (await host.get_invocation(inv_id)).last_save_error == err1
+
+        # 3. Storage error during respond (on a persisted boundary) is recorded
+        #    without losing the accepted response.
+        inv_resp_err = await host.create_invocation(
+            "dual-ask", invocation_id="resp-err", input=4
+        )
+        res_resp_err = await host.run(inv_resp_err)
+        r1, _r2 = tuple(res_resp_err.state.suspensions)
+        fail_storage = True
+        await host.respond(inv_resp_err, {r1: 20})
         fail_storage = False
-        detail3 = await host.get_invocation(inv_id)
-        assert detail3.suspension_count == 0
+        detail3 = await host.get_invocation(inv_resp_err)
+        assert detail3.suspension_count == 1
         assert detail3.last_save_error is not None
         assert detail3.last_save_error.operation == "respond"
         assert detail3.last_save_error.error_type == "StorageError"

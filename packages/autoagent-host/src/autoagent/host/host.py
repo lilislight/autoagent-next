@@ -1581,6 +1581,11 @@ class Host:
         entry.progress_version = next_pv
         if self._storage is None:
             return
+        required_boundary_version = entry.boundary_version
+        if (
+            entry.save_tail is None or entry.save_tail.done()
+        ) and entry.persisted_boundary_version != required_boundary_version:
+            return
 
         update: InvocationUpdate | None = None
         encode_error: Exception | None = None
@@ -1600,6 +1605,7 @@ class Host:
             update=update,
             encode_error=encode_error,
             target_progress_version=next_pv,
+            required_boundary_version=required_boundary_version,
         )
         if save_task is not None and not save_task.done():
             await asyncio.shield(save_task)
@@ -1648,9 +1654,15 @@ class Host:
         except BaseException:
             if own_session is not None and entry.active_session is own_session:
                 entry.active_session = None
+            target_session = own_session or joined_session
+            if self._invocations.get(entry.invocation.id) is not entry or (
+                target_session is not None and target_session.captured
+            ):
+                if own_session is not None and not own_session.done.done():
+                    own_session.done.set_result(None)
+                raise
             res = entry.invocation.result
             if not pre_terminal and res.state.status in _TERMINAL_STATUSES:
-                target_session = own_session or joined_session
                 if target_session is not None:
                     wait_fut = self._settle_session_boundary(
                         loop, entry, target_session, res
@@ -1668,6 +1680,10 @@ class Host:
             raise
 
         target_session = own_session or joined_session
+        if self._invocations.get(entry.invocation.id) is not entry:
+            if target_session is not None and not target_session.done.done():
+                target_session.done.set_result(None)
+            return result
         if target_session is not None:
             wait_fut = self._settle_session_boundary(
                 loop, entry, target_session, result
@@ -1754,6 +1770,7 @@ class Host:
         update: InvocationUpdate | None,
         encode_error: Exception | None,
         target_progress_version: int,
+        required_boundary_version: int | None = None,
     ) -> asyncio.Task[None] | None:
         seq = entry.save_seq + 1
         entry.save_seq = seq
@@ -1762,6 +1779,11 @@ class Host:
         async def _run_ordered_save() -> None:
             if prev_tail is not None and not prev_tail.done():
                 await prev_tail
+            if (
+                required_boundary_version is not None
+                and entry.persisted_boundary_version != required_boundary_version
+            ):
+                return
             if encode_error is not None:
                 self._record_save_error(
                     entry, operation, "encode", encode_error, seq=seq
@@ -1877,26 +1899,33 @@ class Host:
             self._settle_done_drive(entry)
             if not include_data or self._storage is None:
                 return entry.to_detail(data=None)
-            record = await self._storage.get_invocation(entry.invocation.id)
-            self._require_running("get_invocation")
-            data_view = (
-                None if record is None else self._project_invocation_data(record)
-            )
-            return entry.to_detail(data=data_view)
+            inv_id = entry.invocation.id
+        else:
+            if (
+                self._storage is None
+                or not isinstance(invocation_id, str)
+                or not invocation_id.strip()
+            ):
+                raise InvocationNotFoundError(invocation_id)
+            inv_id = _key_str(invocation_id)
 
-        if (
-            self._storage is None
-            or not isinstance(invocation_id, str)
-            or not invocation_id.strip()
-        ):
-            raise InvocationNotFoundError(invocation_id)
-        inv_id = _key_str(invocation_id)
+        assert self._storage is not None
         record = await self._storage.get_invocation(inv_id)
         self._require_running("get_invocation")
+        data_view = (
+            self._project_invocation_data(record)
+            if include_data and record is not None
+            else None
+        )
+
+        current_entry = self._invocations.get(inv_id)
+        if current_entry is not None:
+            self._settle_done_drive(current_entry)
+            return current_entry.to_detail(data=data_view)
+
         if record is None:
             raise InvocationNotFoundError(inv_id)
         summary = record.to_summary()
-        data_view = self._project_invocation_data(record) if include_data else None
         return InvocationDetail(
             invocation_id=summary.invocation_id,
             workflow_id=summary.workflow_id,

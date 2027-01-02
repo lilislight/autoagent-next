@@ -140,6 +140,7 @@ class _ControllableStorage:
         self.get_invocation_calls = 0
 
         self.fail_update_invocation = False
+        self.fail_next_update_count = 0
         self.fail_save_checkpoint = False
         self.fail_get_checkpoint = False
         self.fail_get_invocation = False
@@ -183,7 +184,9 @@ class _ControllableStorage:
             self.update_entered.set()
         if self.update_release is not None:
             await self.update_release.wait()
-        if self.fail_update_invocation:
+        if self.fail_update_invocation or self.fail_next_update_count > 0:
+            if self.fail_next_update_count > 0:
+                self.fail_next_update_count -= 1
             raise StorageError("Injected update_invocation failure.")
         await self.inner.update_invocation(invocation_id, update)
 
@@ -1658,3 +1661,469 @@ async def test_codec_trust_boundary_and_independent_pause_cancel_progress() -> N
         await writer_host.unload(inv_id)
         with pytest.raises(CheckpointConflictError, match="terminal"):
             await writer_host.load(cp_paused)
+
+
+# ---------------------------------------------------------------------------
+# 6. Review Round 1 Regressions (R1, R2, R3)
+# ---------------------------------------------------------------------------
+
+
+async def test_r1_partial_respond_preserves_history_consistency_across_failed_boundaries() -> (
+    None
+):
+    wf_dual = _make_two_branch_suspend_workflow("dual-susp", "1.0")
+
+    # Multi-turn workflow whose prior consistent history can be "suspended" (with committed
+    # output at exit "p1") before a second boundary ("suspended" with two new suspensions
+    # and committed output at exit "p2") fails to persist, followed by a third stable boundary.
+    def turn1_op(x: int) -> int | Suspension:
+        return RuntimeAPI.current().suspend(request={"turn": 1, "x": x}, output=x)
+
+    def turn1_cont(x: int, r: int) -> int:
+        return x + r
+
+    def turn2_a(x: int) -> int | Suspension:
+        return RuntimeAPI.current().suspend(
+            request={"turn": 2, "branch": "a"}, output=x
+        )
+
+    def turn2_a_cont(x: int, r: int) -> int:
+        return x + r
+
+    def turn2_b(x: int) -> int | Suspension:
+        return RuntimeAPI.current().suspend(
+            continuation="cb",
+            request={"turn": 2, "branch": "b"},
+            output=x,
+        )
+
+    def turn2_b_cont(x: int, r: int) -> int | Suspension:
+        return RuntimeAPI.current().suspend(
+            continuation="turn3",
+            request={"turn": 3, "branch": "b"},
+            output=x + r,
+        )
+
+    def turn3_b_cont(x: int, r: int) -> int:
+        return x + r
+
+    wf_multi = Workflow(
+        id="multi-turn-r1",
+        version="1.0",
+        nodes=(
+            Node("p1", Operator("t1", turn1_op, continuations={"c1": turn1_cont})),
+            Node("p1_out", Operator("id1", lambda x: x)),
+            Node("mid", Operator("mid_op", lambda x: x * 10)),
+            Node("p2_out", Operator("id2", lambda x: x)),
+            Node("b_a", Operator("t2a", turn2_a, continuations={"ca": turn2_a_cont})),
+            Node(
+                "b_b",
+                Operator(
+                    "t2b",
+                    turn2_b,
+                    continuations={"cb": turn2_b_cont, "turn3": turn3_b_cont},
+                ),
+            ),
+        ),
+        edges=(
+            Edge("e_p1_exit", "p1", "p1_out"),
+            Edge("e_p1_mid", "p1", "mid"),
+            Edge("e_mid_p2", "mid", "p2_out"),
+            Edge("e_mid_a", "mid", "b_a"),
+            Edge("e_mid_b", "mid", "b_b"),
+        ),
+    )
+
+    storage = _ControllableStorage()
+    async with Host([wf_dual, wf_multi], storage=storage) as host:
+        # --- A. Previous consistent history is "created" (pv=0) ---
+        inv_created = await host.create_invocation(
+            "dual-susp", invocation_id="r1-created", input=2
+        )
+        storage.fail_update_invocation = True
+        res_c = await host.run(inv_created)
+        storage.fail_update_invocation = False
+        assert res_c.state.status == "suspended"
+        c_s1, _c_s2 = sorted(res_c.state.suspensions)
+
+        err_c = (await host.get_invocation(inv_created)).last_save_error
+        assert err_c is not None and err_c.operation == "boundary"
+        updates_before = storage.update_invocation_calls
+
+        # Partial respond MUST NOT patch stale "created" row with suspension or pv=2!
+        await host.respond(inv_created, {c_s1: 10})
+        assert storage.update_invocation_calls == updates_before
+        assert (await host.get_invocation(inv_created)).suspension_count == 1
+        assert (await host.get_invocation(inv_created)).last_save_error == err_c
+        with pytest.raises(StorageConflictError):
+            await host.save_checkpoint(inv_created)
+        with pytest.raises(StorageConflictError):
+            await host.unload(inv_created, save_checkpoint=True)
+
+        # Ordinary unload still succeeds; history remains consistent "created" (pv=0, 0 suspensions).
+        assert await host.unload(inv_created) is None
+        hist_c = await host.get_invocation(inv_created, include_data=True)
+        rec_c = await storage.get_invocation(inv_created)
+        assert rec_c is not None
+        assert hist_c.resident is False
+        assert hist_c.status == "created"
+        assert hist_c.suspension_count == 0
+        assert hist_c.last_save_error is None
+        assert hist_c.data is not None
+        assert hist_c.data.status == "created"
+        assert hist_c.data.suspensions == ()
+        assert hist_c.data.outputs == {}
+        assert rec_c.status == "created"
+        assert rec_c.suspensions == ()
+        assert rec_c.outputs == {}
+        assert rec_c.progress_version == 0
+
+        # --- B. Previous consistent history is "suspended" (pv=1) ---
+        inv_susp = await host.create_invocation(
+            "multi-turn-r1", invocation_id="r1-susp", input=5
+        )
+        r_t1 = await host.run(inv_susp)
+        assert r_t1.state.status == "suspended"
+        [sid_t1] = r_t1.state.suspensions
+        rec_t1 = await storage.get_invocation(inv_susp)
+        assert rec_t1 is not None
+        assert rec_t1.status == "suspended"
+        assert rec_t1.progress_version == 1
+        assert [s.id for s in rec_t1.suspensions] == [sid_t1]
+        assert rec_t1.outputs == {}
+
+        # Turn 2 commits p1_out=7 and p2_out=70 and suspends on b_a & b_b, but save FAILS!
+        storage.fail_update_invocation = True
+        r_t2 = await host.resume(inv_susp, {sid_t1: 2})
+        storage.fail_update_invocation = False
+        assert r_t2.state.status == "suspended"
+        assert dict(r_t2.outputs) == {"p1_out": 7, "p2_out": 70}
+        t2_by_branch = {
+            info.request["branch"]: sid for sid, info in r_t2.state.suspensions.items()
+        }
+        sid_a, sid_b = t2_by_branch["a"], t2_by_branch["b"]
+
+        err_t2 = (await host.get_invocation(inv_susp)).last_save_error
+        assert err_t2 is not None and err_t2.operation == "boundary"
+        updates_before_t2_resp = storage.update_invocation_calls
+
+        # Partial respond on turn 2 MUST NOT mix turn-2 suspension into turn-1 record!
+        await host.respond(inv_susp, {sid_a: 3})
+        assert storage.update_invocation_calls == updates_before_t2_resp
+        rec_after_t2_resp = await storage.get_invocation(inv_susp)
+        assert rec_after_t2_resp is not None
+        assert rec_after_t2_resp.status == "suspended"
+        assert rec_after_t2_resp.progress_version == 1
+        assert [s.id for s in rec_after_t2_resp.suspensions] == [sid_t1]
+        assert rec_after_t2_resp.outputs == {}
+        assert (await host.get_invocation(inv_susp)).last_save_error == err_t2
+        with pytest.raises(StorageConflictError):
+            await host.save_checkpoint(inv_susp)
+        with pytest.raises(StorageConflictError):
+            await host.unload(inv_susp, save_checkpoint=True)
+
+        # Next full boundary (turn 3 suspended) SUCCEEDS -> restores consistency & clears error!
+        r_t3 = await host.resume(inv_susp, {sid_b: 4})
+        assert r_t3.state.status == "suspended"
+        [sid_t3] = r_t3.state.suspensions
+        rec_t3 = await storage.get_invocation(inv_susp)
+        assert rec_t3 is not None
+        assert rec_t3.status == "suspended"
+        assert rec_t3.progress_version == 4
+        assert [s.id for s in rec_t3.suspensions] == [sid_t3]
+        assert rec_t3.outputs == {"p1_out": 7, "p2_out": 70, "b_a": 73}
+        assert (await host.get_invocation(inv_susp)).last_save_error is None
+        cp_t3 = await host.unload(inv_susp, save_checkpoint=True)
+        assert cp_t3 is not None
+        await host.load(cp_t3)
+        r_t3_done = await host.resume(inv_susp, {sid_t3: 6})
+        assert r_t3_done.state.status == "completed"
+        assert dict(r_t3_done.outputs) == {
+            "p1_out": 7,
+            "p2_out": 70,
+            "b_a": 73,
+            "b_b": 80,
+        }
+
+        # --- C. Respond arrives WHILE full boundary write is still IN FLIGHT ---
+        # C1: In-flight boundary SUCCEEDS -> queued respond executes right after and persists!
+        inv_ok = await host.create_invocation(
+            "dual-susp", invocation_id="r1-inflight-ok", input=3
+        )
+        entered_ok = asyncio.Event()
+        release_ok = asyncio.Event()
+        storage.update_entered = entered_ok
+        storage.update_release = release_ok
+
+        await host.submit(inv_ok)
+        await asyncio.wait_for(entered_ok.wait(), TEST_TIMEOUT)
+        ok_s1, ok_s2 = sorted((await host.get_result(inv_ok)).state.suspensions)
+        resp_ok_task = asyncio.create_task(host.respond(inv_ok, {ok_s1: 5}))
+        await asyncio.sleep(0)
+        assert not resp_ok_task.done()
+
+        storage.update_entered = storage.update_release = None
+        release_ok.set()
+        await asyncio.wait_for(resp_ok_task, TEST_TIMEOUT)
+        rec_ok = await storage.get_invocation(inv_ok)
+        assert rec_ok is not None
+        assert rec_ok.status == "suspended"
+        assert [s.id for s in rec_ok.suspensions] == [ok_s2]
+        assert rec_ok.progress_version == 2
+        assert (await host.get_invocation(inv_ok)).last_save_error is None
+        cp_ok = await host.save_checkpoint(inv_ok)
+        cp_ok_rec = await storage.get_checkpoint(cp_ok)
+        assert cp_ok_rec is not None and cp_ok_rec.progress_version == 2
+
+        # C2: In-flight boundary FAILS (only 1st update fails) -> queued respond MUST skip!
+        inv_fail = await host.create_invocation(
+            "dual-susp", invocation_id="r1-inflight-fail", input=3
+        )
+        entered_fail = asyncio.Event()
+        release_fail = asyncio.Event()
+        storage.update_entered = entered_fail
+        storage.update_release = release_fail
+        storage.fail_next_update_count = (
+            1  # Only boundary #1 fails; respond would succeed if run!
+        )
+
+        await host.submit(inv_fail)
+        await asyncio.wait_for(entered_fail.wait(), TEST_TIMEOUT)
+        f_s1, f_s2 = sorted((await host.get_result(inv_fail)).state.suspensions)
+        resp_fail_task = asyncio.create_task(host.respond(inv_fail, {f_s1: 5}))
+        await asyncio.sleep(0)
+        assert not resp_fail_task.done()
+
+        updates_at_gate = storage.update_invocation_calls
+        storage.update_entered = storage.update_release = None
+        release_fail.set()
+        await asyncio.wait_for(resp_fail_task, TEST_TIMEOUT)
+        # Respond saw boundary #1 failed and skipped calling storage.update_invocation!
+        assert storage.update_invocation_calls == updates_at_gate
+        rec_fail = await storage.get_invocation(inv_fail)
+        assert rec_fail is not None
+        assert rec_fail.status == "created"
+        assert rec_fail.suspensions == ()
+        assert rec_fail.progress_version == 0
+        det_fail = await host.get_invocation(inv_fail)
+        assert det_fail.suspension_count == 1
+        assert det_fail.last_save_error is not None
+        assert det_fail.last_save_error.operation == "boundary"
+        with pytest.raises(StorageConflictError):
+            await host.save_checkpoint(inv_fail)
+        # Subsequent full boundary restores consistency!
+        done_fail = await host.resume(inv_fail, {f_s2: 4})
+        assert done_fail.state.status == "completed"
+        rec_fail_done = await storage.get_invocation(inv_fail)
+        assert rec_fail_done is not None
+        assert rec_fail_done.status == "completed"
+        assert rec_fail_done.progress_version == 3
+        assert (await host.get_invocation(inv_fail)).last_save_error is None
+
+
+async def test_r2_get_invocation_across_unload_reload_and_symmetric_load() -> None:
+    wf = _make_two_branch_suspend_workflow("dual-susp", "1.0")
+    storage = _ControllableStorage()
+    spy_codec = _CountingCodec()
+
+    async with Host([wf], storage=storage, codec=spy_codec) as host:
+        inv_id = await host.create_invocation(
+            "dual-susp", invocation_id="r2-inv", input=2
+        )
+        await host.run(inv_id)
+        cp_id = await host.save_checkpoint(inv_id)
+
+        # 1. Resident get_invocation(include_data=True) -> unload while awaiting -> release!
+        entered1, release1 = asyncio.Event(), asyncio.Event()
+        storage.get_inv_entered, storage.get_inv_release = entered1, release1
+        query1 = asyncio.create_task(host.get_invocation(inv_id, include_data=True))
+        await asyncio.wait_for(entered1.wait(), TEST_TIMEOUT)
+        assert await host.unload(inv_id) is None
+        storage.get_inv_entered = storage.get_inv_release = None
+        release1.set()
+
+        det1 = await asyncio.wait_for(query1, TEST_TIMEOUT)
+        assert det1.resident is False
+        assert det1.status == "suspended"
+        assert det1.suspension_count == 2
+        assert det1.last_save_error is None
+        assert det1.data is not None and det1.data.status == "suspended"
+
+        # 2. Symmetric: non-resident get_invocation(include_data=False) -> load while awaiting!
+        entered2, release2 = asyncio.Event(), asyncio.Event()
+        storage.get_inv_entered, storage.get_inv_release = entered2, release2
+        jv_before = spy_codec.json_view_calls
+        query2 = asyncio.create_task(host.get_invocation(inv_id, include_data=False))
+        await asyncio.wait_for(entered2.wait(), TEST_TIMEOUT)
+        storage.get_inv_entered = storage.get_inv_release = None
+        await host.load(cp_id)
+        release2.set()
+
+        det2 = await asyncio.wait_for(query2, TEST_TIMEOUT)
+        assert det2.resident is True
+        assert det2.status == "suspended"
+        assert det2.data is None
+        assert spy_codec.json_view_calls == jv_before
+
+        # 3. Resident get_invocation(include_data=True) -> unload + reload same ID while awaiting!
+        entered3, release3 = asyncio.Event(), asyncio.Event()
+        storage.get_inv_entered, storage.get_inv_release = entered3, release3
+        query3 = asyncio.create_task(host.get_invocation(inv_id, include_data=True))
+        await asyncio.wait_for(entered3.wait(), TEST_TIMEOUT)
+        assert await host.unload(inv_id) is None
+        storage.get_inv_entered = storage.get_inv_release = None
+        await host.load(cp_id)
+        release3.set()
+
+        det3 = await asyncio.wait_for(query3, TEST_TIMEOUT)
+        assert det3.resident is True
+        assert det3.status == "suspended"
+        assert det3.suspension_count == 2
+        assert det3.data is not None and det3.data.status == "suspended"
+
+        # 4. Symmetric: non-resident get_invocation(include_data=True) -> load while awaiting!
+        assert await host.unload(inv_id) is None
+        entered4, release4 = asyncio.Event(), asyncio.Event()
+        storage.get_inv_entered, storage.get_inv_release = entered4, release4
+        query4 = asyncio.create_task(host.get_invocation(inv_id, include_data=True))
+        await asyncio.wait_for(entered4.wait(), TEST_TIMEOUT)
+        storage.get_inv_entered = storage.get_inv_release = None
+        await host.load(cp_id)
+        release4.set()
+
+        det4 = await asyncio.wait_for(query4, TEST_TIMEOUT)
+        assert det4.resident is True
+        assert det4.status == "suspended"
+        assert det4.data is not None and det4.data.status == "suspended"
+
+        # 5. Real Storage read error is NEVER masked (even if unloaded during the read)!
+        entered5, release5 = asyncio.Event(), asyncio.Event()
+        storage.get_inv_entered, storage.get_inv_release = entered5, release5
+        storage.fail_get_invocation = True
+        query5 = asyncio.create_task(host.get_invocation(inv_id, include_data=True))
+        await asyncio.wait_for(entered5.wait(), TEST_TIMEOUT)
+        assert await host.unload(inv_id) is None
+        storage.get_inv_entered = storage.get_inv_release = None
+        release5.set()
+
+        with pytest.raises(StorageError, match="Injected get_invocation"):
+            await asyncio.wait_for(query5, TEST_TIMEOUT)
+        storage.fail_get_invocation = False
+
+
+async def test_r3_unload_interleaved_with_cancelled_and_completed_pause_waiters() -> (
+    None
+):
+    async def _wait_for_paused(target_host: Host, target_id: str) -> None:
+        while (await target_host.get_result(target_id)).state.status != "paused":
+            await asyncio.sleep(0)
+
+    def _make_gated_wf(
+        wf_id: str, start_ev: asyncio.Event, go_ev: asyncio.Event
+    ) -> Workflow:
+        async def _gated(x: int) -> int:
+            start_ev.set()
+            await go_ev.wait()
+            return x + 1
+
+        return Workflow(
+            id=wf_id,
+            version="1.0",
+            nodes=(
+                Node("a", Operator("op1", _gated)),
+                Node("b", Operator("op2", lambda x: x * 2)),
+            ),
+            edges=(Edge("e", "a", "b"),),
+        )
+
+    # --- A. Exact R3 scenario (No Storage, 3 repeated rounds) ---
+    for idx in range(3):
+        start, go = asyncio.Event(), asyncio.Event()
+        wf = _make_gated_wf(f"r3-gated-{idx}", start, go)
+        async with Host([wf]) as host:
+            key = await host.create_invocation(f"r3-gated-{idx}", input=1)
+            await host.submit(key)
+            await asyncio.wait_for(start.wait(), TEST_TIMEOUT)
+            pausing = asyncio.create_task(host.pause(key))
+            await asyncio.sleep(0)
+            go.set()
+            await asyncio.wait_for(_wait_for_paused(host, key), TEST_TIMEOUT)
+            assert pausing.cancel()
+            await asyncio.wait_for(host.unload(key), TEST_TIMEOUT)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pausing, TEST_TIMEOUT)
+
+    # --- B. With Storage: unload(save_checkpoint=True) + immediate load under SAME ID ---
+    #        Test BOTH cancelled waiter AND uncancelled late-waking waiter:
+    #        neither may duplicate-save or alter the newly loaded instance's progress!
+    for cancel_waiter in (True, False):
+        start_s, go_s = asyncio.Event(), asyncio.Event()
+        wf_s = _make_gated_wf("r3-storage", start_s, go_s)
+        storage = _ControllableStorage()
+        async with Host([wf_s], storage=storage) as host:
+            key = await host.create_invocation(
+                "r3-storage", invocation_id="r3-reload-id", input=5
+            )
+            await host.submit(key)
+            await asyncio.wait_for(start_s.wait(), TEST_TIMEOUT)
+            pausing = asyncio.create_task(host.pause(key))
+            await asyncio.sleep(0)
+            go_s.set()
+            await asyncio.wait_for(_wait_for_paused(host, key), TEST_TIMEOUT)
+            if cancel_waiter:
+                assert pausing.cancel()
+
+            cp_id = await asyncio.wait_for(
+                host.unload(key, save_checkpoint=True), TEST_TIMEOUT
+            )
+            assert cp_id is not None
+            assert await asyncio.wait_for(host.load(cp_id), TEST_TIMEOUT) == key
+
+            updates_after_load = storage.update_invocation_calls
+            if cancel_waiter:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(pausing, TEST_TIMEOUT)
+            else:
+                late_res = await asyncio.wait_for(pausing, TEST_TIMEOUT)
+                assert late_res.state.status == "paused"
+
+            # Zero duplicate Storage updates, and reloaded instance retains pv=1 & completes cleanly!
+            assert storage.update_invocation_calls == updates_after_load
+            rec_mid = await storage.get_invocation(key)
+            assert rec_mid is not None and rec_mid.progress_version == 1
+            assert (await host.get_invocation(key)).resident is True
+            done_res = await asyncio.wait_for(host.run(key), TEST_TIMEOUT)
+            assert done_res.state.status == "completed"
+            assert dict(done_res.outputs) == {"b": 12}
+            rec_end = await storage.get_invocation(key)
+            assert rec_end is not None and rec_end.progress_version == 2
+
+    # --- C. Active foreground run cancellation STILL persists new terminal "cancelled" state ---
+    c_start, c_hold = asyncio.Event(), asyncio.Event()
+
+    async def _cancellable_op(x: int) -> int:
+        c_start.set()
+        await c_hold.wait()
+        return x
+
+    wf_cancel = Workflow(
+        id="r3-cancel-persist",
+        version="1.0",
+        nodes=(Node("a", Operator("op", _cancellable_op)),),
+        edges=(),
+    )
+    cancel_storage = _ControllableStorage()
+    async with Host([wf_cancel], storage=cancel_storage) as host:
+        cid = await host.create_invocation(
+            "r3-cancel-persist", invocation_id="r3-fg-cancel", input=1
+        )
+        fg_task = asyncio.create_task(host.run(cid))
+        await asyncio.wait_for(c_start.wait(), TEST_TIMEOUT)
+        assert fg_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(fg_task, TEST_TIMEOUT)
+
+        rec_cancelled = await cancel_storage.get_invocation(cid)
+        assert rec_cancelled is not None
+        assert rec_cancelled.status == "cancelled"
+        assert rec_cancelled.progress_version == 1
