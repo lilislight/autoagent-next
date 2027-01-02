@@ -28,6 +28,12 @@ def _now_us() -> int:
     return time_ns() // 1_000
 
 
+def _validate_progress_version(value: int) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("progress_version must be a non-negative int.")
+    return value
+
+
 class _FieldSentinel(Enum):
     """Unique sentinel values distinguishing record states and update intent."""
 
@@ -274,6 +280,7 @@ class InvocationRecord:
     context: Any = NOT_SAVED
     suspensions: tuple[SuspensionInfo, ...] = ()
     errors: tuple[ErrorInfo, ...] = ()
+    progress_version: int = 0
 
     @classmethod
     def from_result(
@@ -288,8 +295,10 @@ class InvocationRecord:
         input: Any = UNSET,
         storage_options: StorageOptions | None = None,
         codec: Codec | None = None,
+        progress_version: int = 0,
     ) -> InvocationRecord:
         """Encode a Core InvocationResult into an InvocationRecord honoring StorageOptions."""
+        _validate_progress_version(progress_version)
         options = StorageOptions() if storage_options is None else storage_options
         active_codec = DefaultCodec() if codec is None else codec
 
@@ -324,6 +333,7 @@ class InvocationRecord:
             context=stored_context,
             suspensions=encode_suspensions(result.state.suspensions, active_codec),
             errors=encode_errors(result.errors, active_codec),
+            progress_version=progress_version,
         )
 
     def to_summary(self) -> InvocationSummary:
@@ -355,6 +365,7 @@ class InvocationUpdate:
     context: Any = UNSPECIFIED
     suspensions: tuple[SuspensionInfo, ...] | UnspecifiedType = UNSPECIFIED
     errors: tuple[ErrorInfo, ...] | UnspecifiedType = UNSPECIFIED
+    progress_version: int | UnspecifiedType = UNSPECIFIED
 
     @classmethod
     def from_result(
@@ -364,8 +375,11 @@ class InvocationUpdate:
         updated_at: int | None = None,
         storage_options: StorageOptions | None = None,
         codec: Codec | None = None,
+        progress_version: int | UnspecifiedType = UNSPECIFIED,
     ) -> InvocationUpdate:
         """Build a boundary update from a Core InvocationResult without re-sending input."""
+        if progress_version is not UNSPECIFIED:
+            _validate_progress_version(progress_version)
         options = StorageOptions() if storage_options is None else storage_options
         active_codec = DefaultCodec() if codec is None else codec
 
@@ -386,6 +400,7 @@ class InvocationUpdate:
             context=stored_context,
             suspensions=encode_suspensions(result.state.suspensions, active_codec),
             errors=encode_errors(result.errors, active_codec),
+            progress_version=progress_version,
         )
 
 
@@ -404,6 +419,7 @@ class CheckpointSummary:
     workflow_version: str
     status: InvocationStatus
     created_at: int
+    progress_version: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,6 +433,7 @@ class CheckpointRecord:
     status: InvocationStatus
     checkpoint: Any
     created_at: int = field(default_factory=_now_us)
+    progress_version: int = 0
 
     @classmethod
     def from_checkpoint(
@@ -426,8 +443,10 @@ class CheckpointRecord:
         *,
         codec: Codec | None = None,
         created_at: int | None = None,
+        progress_version: int = 0,
     ) -> CheckpointRecord:
         """Strictly encode a native Core checkpoint dict into a CheckpointRecord."""
+        _validate_progress_version(progress_version)
         active_codec = DefaultCodec() if codec is None else codec
         encoded = active_codec.encode(dict(checkpoint), strict=True)
         return cls(
@@ -438,6 +457,7 @@ class CheckpointRecord:
             status=checkpoint["status"],
             checkpoint=encoded,
             created_at=_now_us() if created_at is None else created_at,
+            progress_version=progress_version,
         )
 
     def to_summary(self) -> CheckpointSummary:
@@ -449,6 +469,7 @@ class CheckpointRecord:
             workflow_version=self.workflow_version,
             status=self.status,
             created_at=self.created_at,
+            progress_version=self.progress_version,
         )
 
 

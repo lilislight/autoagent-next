@@ -269,6 +269,36 @@ class StorageContractSuite:
         assert (await storage.get_invocation("state-none")).input is None  # type: ignore[union-attr]
         assert (await storage.get_invocation("state-value")).input == {"v": 1}  # type: ignore[union-attr]
 
+        # progress_version defaults to 0, survives unspecified partial updates, updates cleanly,
+        # and rejects negative or non-int values.
+        assert (await storage.get_invocation("inv-1")).progress_version == 0  # type: ignore[union-attr]
+        await storage.update_invocation(
+            "inv-1",
+            InvocationUpdate(updated_at=3000, progress_version=7),
+        )
+        assert (await storage.get_invocation("inv-1")).progress_version == 7  # type: ignore[union-attr]
+        await storage.update_invocation("inv-1", InvocationUpdate(updated_at=4000))
+        assert (await storage.get_invocation("inv-1")).progress_version == 7  # type: ignore[union-attr]
+
+        for bad_pv in (-1, True, "1"):
+            with pytest.raises(ValueError, match="progress_version"):
+                await storage.create_invocation(
+                    InvocationRecord(
+                        invocation_id="bad-pv",
+                        workflow_id="wf",
+                        workflow_version="1",
+                        status="created",
+                        created_at=10,
+                        updated_at=10,
+                        progress_version=bad_pv,  # type: ignore[arg-type]
+                    )
+                )
+            with pytest.raises(ValueError, match="progress_version"):
+                await storage.update_invocation(
+                    "inv-1",
+                    InvocationUpdate(progress_version=bad_pv),  # type: ignore[arg-type]
+                )
+
     async def test_invocation_pagination_tie_break_insert_and_update_stability(
         self, storage: Storage
     ) -> None:
@@ -414,6 +444,41 @@ class StorageContractSuite:
         )
         assert [s.checkpoint_id for s in page2.items] == ["cp-1"]
         assert page2.next_cursor is None
+
+        # progress_version is preserved on CheckpointRecord and projected in CheckpointSummary.
+        await storage.save_checkpoint(
+            CheckpointRecord(
+                checkpoint_id="cp-pv-4",
+                invocation_id="inv-x",
+                workflow_id="wf",
+                workflow_version="1",
+                status="paused",
+                checkpoint={"version": 1},
+                created_at=600,
+                progress_version=4,
+            )
+        )
+        loaded_pv = await storage.get_checkpoint("cp-pv-4")
+        assert loaded_pv is not None and loaded_pv.progress_version == 4
+        summaries_pv = await storage.list_checkpoints("inv-x", limit=10)
+        assert summaries_pv.items[0].checkpoint_id == "cp-pv-4"
+        assert summaries_pv.items[0].progress_version == 4
+        assert summaries_pv.items[-1].progress_version == 0
+
+        for bad_pv in (-1, False, "2"):
+            with pytest.raises(ValueError, match="progress_version"):
+                await storage.save_checkpoint(
+                    CheckpointRecord(
+                        checkpoint_id="cp-bad-pv",
+                        invocation_id="inv-x",
+                        workflow_id="wf",
+                        workflow_version="1",
+                        status="paused",
+                        checkpoint={"version": 1},
+                        created_at=700,
+                        progress_version=bad_pv,  # type: ignore[arg-type]
+                    )
+                )
 
     # ------------------------------------------------------------------
     # 4. Events: independent channels, holes, range windows, cross-inv atomicity

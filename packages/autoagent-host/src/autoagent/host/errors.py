@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from autoagent.core import CheckpointError
+
 
 class HostError(Exception):
     """Base error for AutoAgent Host."""
@@ -64,12 +66,28 @@ class InvocationNotFoundError(HostError, LookupError):
         super().__init__(f"Invocation {invocation_id!r} is not hosted by this Host.")
 
 
+class CheckpointNotFoundError(HostError, LookupError):
+    """Raised when a requested checkpoint ID does not exist in Storage."""
+
+    def __init__(self, checkpoint_id: str) -> None:
+        self.checkpoint_id = checkpoint_id
+        super().__init__(f"Checkpoint {checkpoint_id!r} was not found.")
+
+
+class CheckpointConflictError(HostError, CheckpointError):
+    """Raised when a checkpoint conflicts with persisted invocation identity, status, or progress."""
+
+
 class CodecError(HostError, ValueError):
     """Raised when encoding, decoding, or projecting data violates Codec contracts."""
 
 
 class StorageError(HostError):
     """Base error for Host Storage backend operations."""
+
+
+class StorageNotConfiguredError(StorageError, RuntimeError):
+    """Raised when an operation requires Storage on a Host configured without Storage."""
 
 
 class StorageConflictError(StorageError, ValueError):

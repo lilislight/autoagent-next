@@ -33,15 +33,22 @@ from autoagent.core import (
 from .codec import Codec, DefaultCodec
 from .errors import (
     AmbiguousWorkflowVersionError,
+    CheckpointConflictError,
+    CheckpointNotFoundError,
+    CodecError,
     HostStateError,
     InvalidCursorError,
     InvocationAlreadyExistsError,
     InvocationNotFoundError,
+    StorageConflictError,
+    StorageNotConfiguredError,
     WorkflowNotFoundError,
 )
 from .records import (
     NOT_SAVED,
     UNSET,
+    CheckpointRecord,
+    CheckpointSummary,
     InvocationRecord,
     InvocationSummary,
     InvocationUpdate,
@@ -235,6 +242,11 @@ class _InvocationEntry:
     save_seq: int = 0
     error_seq: int = 0
     last_save_error: InvocationSaveError | None = None
+    progress_version: int = 0
+    boundary_version: int = 0
+    persisted_progress_version: int | None = None
+    persisted_boundary_version: int | None = None
+    managing: bool = False
 
     def to_info(self) -> InvocationInfo:
         res = self.invocation.result
@@ -894,15 +906,7 @@ class Host:
                 raise InvocationAlreadyExistsError(norm_id)
 
         ir, resolved_version = self._registry.resolve_ir(workflow_id, version)
-
-        if self._default_bindings:
-            merged_bindings: Mapping[str, Any] | None = (
-                self._default_bindings
-                if bindings is None
-                else {**self._default_bindings, **_copy_bindings(bindings)}
-            )
-        else:
-            merged_bindings = bindings
+        merged_bindings = self._merge_bindings(bindings)
 
         resolved_id = invocation_id
         if resolved_id is None:
@@ -945,6 +949,7 @@ class Host:
                     input=UNSET if input is _UNSET else input,
                     storage_options=resolved_storage_opts,
                     codec=self._codec,
+                    progress_version=0,
                 )
                 await self._storage.create_invocation(record)
                 self._require_running("create_invocation")
@@ -956,6 +961,10 @@ class Host:
                         created_at=now,
                         updated_at=now,
                         storage_options=resolved_storage_opts,
+                        progress_version=0,
+                        boundary_version=0,
+                        persisted_progress_version=0,
+                        persisted_boundary_version=0,
                     )
                 )
             finally:
@@ -974,14 +983,408 @@ class Host:
         )
         return inv_id
 
+    def _merge_bindings(
+        self, bindings: Mapping[str, Any] | None
+    ) -> Mapping[str, Any] | None:
+        if self._default_bindings:
+            return (
+                self._default_bindings
+                if bindings is None
+                else {**self._default_bindings, **_copy_bindings(bindings)}
+            )
+        if bindings is not None:
+            _copy_bindings(bindings)
+        return bindings
+
     def _publish_invocation(self, entry: _InvocationEntry) -> None:
         inv_id = entry.invocation.id
         self._invocations[inv_id] = entry
         bisect.insort(self._invocation_order, (entry.created_at, inv_id))
 
+    async def checkpoint(self, invocation_id: str) -> dict[str, Any]:
+        """Capture and return Core's native checkpoint dict without encoding or saving."""
+        _, entry = self._resolve_entry(
+            "checkpoint",
+            invocation_id,
+            settle=True,
+            check_managing=True,
+        )
+        if entry.drive_task is not None or entry.active_session is not None:
+            raise InvocationControlError(
+                "Cannot checkpoint while an invocation drive is active or queued."
+            )
+        return entry.invocation.checkpoint()
+
+    async def save_checkpoint(self, invocation_id: str) -> str:
+        """Strictly encode and persist a new CheckpointRecord, keeping residency."""
+        self._require_running("save_checkpoint")
+        storage = self._require_storage("save_checkpoint")
+        _, entry = self._resolve_entry(
+            "save_checkpoint",
+            invocation_id,
+            settle=True,
+            check_managing=True,
+        )
+        if entry.drive_task is not None or entry.active_session is not None:
+            raise InvocationControlError(
+                "Cannot save_checkpoint while an invocation drive is active or queued."
+            )
+        status = entry.invocation.result.state.status
+        if status not in ("created", "paused", "suspended"):
+            raise InvocationControlError(
+                f"Cannot save_checkpoint when invocation status is {status!r}."
+            )
+
+        entry.managing = True
+        try:
+            save_tail = entry.save_tail
+            if save_tail is not None and not save_tail.done():
+                await asyncio.shield(save_tail)
+                self._require_running("save_checkpoint")
+            self._require_consistent_progress(entry)
+            snapshot = entry.invocation.checkpoint()
+            checkpoint_id = uuid4().hex
+            record = CheckpointRecord.from_checkpoint(
+                checkpoint_id,
+                snapshot,
+                codec=self._codec,
+                progress_version=entry.progress_version,
+            )
+            await storage.save_checkpoint(record)
+            self._require_running("save_checkpoint")
+            return checkpoint_id
+        finally:
+            entry.managing = False
+
+    async def list_checkpoints(
+        self,
+        invocation_id: str,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Page[CheckpointSummary]:
+        """List lightweight CheckpointSummary pages from Storage without decoding bodies."""
+        self._require_running("list_checkpoints")
+        storage = self._require_storage("list_checkpoints")
+        if not isinstance(invocation_id, str):
+            raise TypeError("invocation_id must be a string.")
+        page = await storage.list_checkpoints(
+            _key_str(invocation_id),
+            limit=limit,
+            cursor=cursor,
+        )
+        self._require_running("list_checkpoints")
+        return page
+
+    async def get_checkpoint(self, checkpoint_id: str) -> dict[str, Any]:
+        """Read and decode one persisted checkpoint dict by ID (including older versions)."""
+        self._require_running("get_checkpoint")
+        storage = self._require_storage("get_checkpoint")
+        if type(checkpoint_id) is not str:
+            raise TypeError("checkpoint_id must be a string.")
+        if not checkpoint_id.strip():
+            raise CheckpointNotFoundError(checkpoint_id)
+        record = await storage.get_checkpoint(checkpoint_id)
+        self._require_running("get_checkpoint")
+        if record is None:
+            raise CheckpointNotFoundError(checkpoint_id)
+        decoded = self._codec.decode(record.checkpoint)
+        if not isinstance(decoded, dict):
+            raise CodecError("Decoded checkpoint payload must be a dict.")
+        return decoded
+
+    async def unload(
+        self,
+        invocation_id: str,
+        *,
+        save_checkpoint: bool = False,
+    ) -> str | None:
+        """Release a resident invocation from memory, optionally saving a checkpoint first."""
+        self._require_running("unload")
+        if type(save_checkpoint) is not bool:
+            raise TypeError("save_checkpoint must be a bool.")
+        storage = self._require_storage("unload") if save_checkpoint else self._storage
+        _, entry = self._resolve_entry(
+            "unload",
+            invocation_id,
+            settle=True,
+            check_managing=True,
+        )
+        if entry.drive_task is not None or entry.active_session is not None:
+            raise InvocationControlError(
+                "Cannot unload while an invocation drive is active or queued."
+            )
+        status = entry.invocation.result.state.status
+        if save_checkpoint:
+            if status in _TERMINAL_STATUSES:
+                raise InvocationControlError(
+                    f"Cannot save checkpoint and unload terminal invocation ({status!r})."
+                )
+            if status not in ("created", "paused", "suspended"):
+                raise InvocationControlError(
+                    f"Cannot unload when invocation status is {status!r}."
+                )
+        elif (
+            status not in ("created", "paused", "suspended")
+            and status not in _TERMINAL_STATUSES
+        ):
+            raise InvocationControlError(
+                f"Cannot unload when invocation status is {status!r}."
+            )
+
+        entry.managing = True
+        checkpoint_id: str | None = None
+        try:
+            save_tail = entry.save_tail
+            if save_tail is not None and not save_tail.done():
+                await asyncio.shield(save_tail)
+                self._require_running("unload")
+
+            if save_checkpoint:
+                assert storage is not None
+                self._require_consistent_progress(entry)
+                snapshot = entry.invocation.checkpoint()
+                checkpoint_id = uuid4().hex
+                record = CheckpointRecord.from_checkpoint(
+                    checkpoint_id,
+                    snapshot,
+                    codec=self._codec,
+                    progress_version=entry.progress_version,
+                )
+                await storage.save_checkpoint(record)
+                self._require_running("unload")
+
+            await self._finalize_unload(entry)
+            return checkpoint_id
+        finally:
+            entry.managing = False
+
+    async def _finalize_unload(self, entry: _InvocationEntry) -> None:
+        inv_id = entry.invocation.id
+        status = entry.invocation.result.state.status
+        if status not in _TERMINAL_STATUSES:
+            entry.invocation.unload()
+
+        self._pending_invocations.add(inv_id)
+        try:
+            self._invocations.pop(inv_id, None)
+            order_key = (entry.created_at, inv_id)
+            idx = bisect.bisect_left(self._invocation_order, order_key)
+            if (
+                idx < len(self._invocation_order)
+                and self._invocation_order[idx] == order_key
+            ):
+                self._invocation_order.pop(idx)
+
+            entry.drive_task = None
+            entry.last_drive_error = entry.last_drive_traceback = None
+            entry.active_session = None
+            entry.pending_outcome = None
+            entry.drive_outcomes.clear()
+            entry.save_tail = None
+            entry.last_save_error = None
+
+            entry_watches = [watch for watch in self._watches if watch._entry is entry]
+            external_cancel: asyncio.CancelledError | None = None
+            for watch in entry_watches:
+                try:
+                    await watch.aclose()
+                except asyncio.CancelledError as exc:
+                    if external_cancel is None:
+                        external_cancel = exc
+            if external_cancel is not None:
+                raise external_cancel
+        finally:
+            self._pending_invocations.discard(inv_id)
+
+    async def load(
+        self,
+        checkpoint: str | dict[str, Any],
+        *,
+        bindings: Mapping[str, Any] | None = None,
+    ) -> str:
+        """Restore a non-resident invocation from native dict (no Storage) or checkpoint_id."""
+        self._require_running("load")
+        merged_bindings = self._merge_bindings(bindings)
+
+        if self._storage is None:
+            if not isinstance(checkpoint, dict):
+                raise TypeError(
+                    "load() without Storage requires a native checkpoint dict."
+                )
+            raw_inv_id = checkpoint.get("invocation_id")
+            raw_wf_id = checkpoint.get("workflow_id")
+            raw_wf_ver = checkpoint.get("workflow_version")
+            if type(raw_inv_id) is not str or not raw_inv_id.strip():
+                raise CheckpointConflictError(
+                    "Checkpoint is missing a valid invocation_id."
+                )
+            if (
+                type(raw_wf_id) is not str
+                or not raw_wf_id.strip()
+                or type(raw_wf_ver) is not str
+                or not raw_wf_ver.strip()
+            ):
+                raise CheckpointConflictError(
+                    "Checkpoint is missing a valid workflow_id or workflow_version."
+                )
+            if (
+                raw_inv_id in self._invocations
+                or raw_inv_id in self._pending_invocations
+            ):
+                raise InvocationAlreadyExistsError(raw_inv_id)
+
+            ir, resolved_version = self._registry.resolve_ir(raw_wf_id, raw_wf_ver)
+            invocation = Invocation.from_checkpoint(
+                ir,
+                checkpoint,
+                bindings=merged_bindings,
+            )
+            inv_id = invocation.id
+            if inv_id in self._invocations or inv_id in self._pending_invocations:
+                raise InvocationAlreadyExistsError(inv_id)
+            now = _now_us()
+            self._publish_invocation(
+                _InvocationEntry(
+                    invocation=invocation,
+                    workflow_id=ir.workflow_id,
+                    workflow_version=resolved_version,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            return inv_id
+
+        if type(checkpoint) is not str:
+            raise TypeError("load() with Storage requires a checkpoint_id string.")
+        if not checkpoint.strip():
+            raise CheckpointNotFoundError(checkpoint)
+
+        storage = self._storage
+        cp_record = await storage.get_checkpoint(checkpoint)
+        self._require_running("load")
+        if cp_record is None:
+            raise CheckpointNotFoundError(checkpoint)
+
+        inv_id = cp_record.invocation_id
+        if type(inv_id) is not str or not inv_id.strip():
+            raise CheckpointConflictError(
+                f"Checkpoint {checkpoint!r} has an invalid invocation_id."
+            )
+        if inv_id in self._invocations or inv_id in self._pending_invocations:
+            raise InvocationAlreadyExistsError(inv_id)
+
+        self._pending_invocations.add(inv_id)
+        try:
+            inv_record = await storage.get_invocation(inv_id)
+            self._require_running("load")
+            if inv_record is None:
+                raise InvocationNotFoundError(inv_id)
+            if inv_record.status in _TERMINAL_STATUSES:
+                raise CheckpointConflictError(
+                    f"Cannot load checkpoint {checkpoint!r}: invocation {inv_id!r} "
+                    f"is already in terminal status {inv_record.status!r}."
+                )
+            if inv_record.status not in ("created", "paused", "suspended"):
+                raise CheckpointConflictError(
+                    f"Cannot load checkpoint {checkpoint!r}: invocation {inv_id!r} "
+                    f"record status {inv_record.status!r} is not a restorable boundary."
+                )
+            if (
+                cp_record.invocation_id != inv_record.invocation_id
+                or cp_record.workflow_id != inv_record.workflow_id
+                or cp_record.workflow_version != inv_record.workflow_version
+                or cp_record.status != inv_record.status
+            ):
+                raise CheckpointConflictError(
+                    f"Checkpoint {checkpoint!r} header does not match invocation "
+                    f"{inv_id!r} history."
+                )
+            if (
+                type(cp_record.progress_version) is not int
+                or cp_record.progress_version < 0
+                or type(inv_record.progress_version) is not int
+                or inv_record.progress_version < 0
+                or cp_record.progress_version != inv_record.progress_version
+            ):
+                raise CheckpointConflictError(
+                    f"Checkpoint {checkpoint!r} progress_version "
+                    f"({cp_record.progress_version}) does not match invocation "
+                    f"{inv_id!r} progress_version ({inv_record.progress_version})."
+                )
+
+            decoded = self._codec.decode(cp_record.checkpoint)
+            if not isinstance(decoded, dict):
+                raise CodecError("Decoded checkpoint payload must be a dict.")
+            if (
+                decoded.get("invocation_id") != inv_record.invocation_id
+                or decoded.get("workflow_id") != inv_record.workflow_id
+                or decoded.get("workflow_version") != inv_record.workflow_version
+                or decoded.get("status") != inv_record.status
+            ):
+                raise CheckpointConflictError(
+                    f"Checkpoint {checkpoint!r} body does not match invocation "
+                    f"{inv_id!r} history."
+                )
+
+            ir, resolved_version = self._registry.resolve_ir(
+                inv_record.workflow_id,
+                inv_record.workflow_version,
+            )
+            invocation = Invocation.from_checkpoint(
+                ir,
+                decoded,
+                bindings=merged_bindings,
+            )
+            self._require_running("load")
+            if inv_id in self._invocations:
+                raise InvocationAlreadyExistsError(inv_id)
+
+            pv = inv_record.progress_version
+            self._publish_invocation(
+                _InvocationEntry(
+                    invocation=invocation,
+                    workflow_id=ir.workflow_id,
+                    workflow_version=resolved_version,
+                    created_at=inv_record.created_at,
+                    updated_at=inv_record.updated_at,
+                    storage_options=inv_record.storage_options,
+                    progress_version=pv,
+                    boundary_version=pv,
+                    persisted_progress_version=pv,
+                    persisted_boundary_version=pv,
+                )
+            )
+            return invocation.id
+        finally:
+            self._pending_invocations.discard(inv_id)
+
+    @staticmethod
+    def _require_consistent_progress(entry: _InvocationEntry) -> None:
+        if (
+            entry.persisted_boundary_version != entry.boundary_version
+            or entry.persisted_progress_version != entry.progress_version
+        ):
+            raise StorageConflictError(
+                f"Cannot save checkpoint for invocation {entry.invocation.id!r}: "
+                "current resident progress has not been persisted to Storage."
+            )
+
+    def _require_storage(self, operation: str) -> Storage:
+        if self._storage is None:
+            raise StorageNotConfiguredError(
+                f"Cannot {operation}: Storage is not configured on this Host."
+            )
+        return self._storage
+
     async def submit(self, invocation_id: str) -> None:
         """Schedule invocation.run() in the background, reusing an unfinished Task."""
-        loop, entry = self._resolve_entry("submit", invocation_id, settle=True)
+        loop, entry = self._resolve_entry(
+            "submit",
+            invocation_id,
+            settle=True,
+            check_managing=True,
+        )
         if entry.drive_task is not None:
             return
 
@@ -1137,7 +1540,7 @@ class Host:
 
     async def run(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.run() directly to Core."""
-        loop, entry = self._resolve_entry("run", invocation_id)
+        loop, entry = self._resolve_entry("run", invocation_id, check_managing=True)
         return await self._execute_boundary_op(
             loop,
             entry,
@@ -1152,7 +1555,7 @@ class Host:
         responses: Mapping[SuspensionID, Any],
     ) -> InvocationResult:
         """Delegate atomic invocation.resume(responses) directly to Core."""
-        loop, entry = self._resolve_entry("resume", invocation_id)
+        loop, entry = self._resolve_entry("resume", invocation_id, check_managing=True)
         return await self._execute_boundary_op(
             loop,
             entry,
@@ -1167,14 +1570,16 @@ class Host:
         responses: Mapping[SuspensionID, Any],
     ) -> None:
         """Delegate synchronous invocation.respond(responses) directly to Core."""
-        loop, entry = self._resolve_entry("respond", invocation_id)
+        loop, entry = self._resolve_entry("respond", invocation_id, check_managing=True)
         entry.invocation.respond(responses)
         ts = _now_us()
         entry.updated_at = ts
-        if self._storage is None:
-            return
         res = entry.invocation.result
         if res.state.status not in ("paused", "suspended"):
+            return
+        next_pv = entry.progress_version + 1
+        entry.progress_version = next_pv
+        if self._storage is None:
             return
 
         update: InvocationUpdate | None = None
@@ -1183,6 +1588,7 @@ class Host:
             update = InvocationUpdate(
                 updated_at=ts,
                 suspensions=encode_suspensions(res.state.suspensions, self._codec),
+                progress_version=next_pv,
             )
         except Exception as exc:  # noqa: BLE001 - accepted response must not be masked.
             encode_error = exc
@@ -1193,13 +1599,14 @@ class Host:
             operation="respond",
             update=update,
             encode_error=encode_error,
+            target_progress_version=next_pv,
         )
         if save_task is not None and not save_task.done():
             await asyncio.shield(save_task)
 
     async def pause(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.pause() directly to Core."""
-        loop, entry = self._resolve_entry("pause", invocation_id)
+        loop, entry = self._resolve_entry("pause", invocation_id, check_managing=True)
         return await self._execute_boundary_op(
             loop,
             entry,
@@ -1210,7 +1617,7 @@ class Host:
 
     async def cancel(self, invocation_id: str) -> InvocationResult:
         """Delegate invocation.cancel() directly to Core."""
-        loop, entry = self._resolve_entry("cancel", invocation_id)
+        loop, entry = self._resolve_entry("cancel", invocation_id, check_managing=True)
         return await self._execute_boundary_op(
             loop,
             entry,
@@ -1310,6 +1717,9 @@ class Host:
     ) -> asyncio.Task[None] | None:
         ts = _now_us()
         entry.updated_at = ts
+        next_pv = entry.progress_version + 1
+        entry.progress_version = next_pv
+        entry.boundary_version = next_pv
         if self._storage is None:
             return None
 
@@ -1321,6 +1731,7 @@ class Host:
                 updated_at=ts,
                 storage_options=entry.storage_options,
                 codec=self._codec,
+                progress_version=next_pv,
             )
         except Exception as exc:  # noqa: BLE001 - business boundary must not be masked.
             encode_error = exc
@@ -1331,6 +1742,7 @@ class Host:
             operation="boundary",
             update=update,
             encode_error=encode_error,
+            target_progress_version=next_pv,
         )
 
     def _enqueue_ordered_save(
@@ -1341,6 +1753,7 @@ class Host:
         operation: SaveOperation,
         update: InvocationUpdate | None,
         encode_error: Exception | None,
+        target_progress_version: int,
     ) -> asyncio.Task[None] | None:
         seq = entry.save_seq + 1
         entry.save_seq = seq
@@ -1360,8 +1773,11 @@ class Host:
             except Exception as exc:  # noqa: BLE001 - save failure reported, not raised.
                 self._record_save_error(entry, operation, "storage", exc, seq=seq)
             else:
-                if operation == "boundary" and entry.error_seq < seq:
-                    entry.last_save_error = None
+                entry.persisted_progress_version = target_progress_version
+                if operation == "boundary":
+                    entry.persisted_boundary_version = target_progress_version
+                    if entry.error_seq < seq:
+                        entry.last_save_error = None
 
         coro = _run_ordered_save()
         try:
@@ -1752,6 +2168,7 @@ class Host:
         invocation_id: str,
         *,
         settle: bool = False,
+        check_managing: bool = False,
     ) -> tuple[asyncio.AbstractEventLoop, _InvocationEntry]:
         loop = self._require_running(operation)
         entry = self._invocations.get(invocation_id)
@@ -1759,4 +2176,8 @@ class Host:
             raise InvocationNotFoundError(invocation_id)
         if settle:
             self._settle_done_drive(entry)
+        if check_managing and entry.managing:
+            raise InvocationControlError(
+                f"Cannot {operation} while checkpoint or unload is in progress."
+            )
         return loop, entry

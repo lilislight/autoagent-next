@@ -181,6 +181,7 @@ def _clone_invocation(record: InvocationRecord) -> InvocationRecord:
         context=_clone_data(record.context),
         suspensions=tuple(_clone_data(item) for item in record.suspensions),
         errors=tuple(record.errors),
+        progress_version=record.progress_version,
     )
 
 
@@ -193,6 +194,7 @@ def _clone_checkpoint(record: CheckpointRecord) -> CheckpointRecord:
         status=record.status,
         checkpoint=_clone_data(record.checkpoint),
         created_at=record.created_at,
+        progress_version=record.progress_version,
     )
 
 
@@ -355,6 +357,7 @@ class MemoryStorage:
         _require_non_empty_str(record.workflow_version, "workflow_version")
         _require_int(record.created_at, "created_at")
         _require_int(record.updated_at, "updated_at")
+        _require_int(record.progress_version, "progress_version", min_value=0)
         if inv_id in self._invocations:
             raise StorageConflictError(f"Invocation {inv_id!r} already exists.")
 
@@ -399,6 +402,12 @@ class MemoryStorage:
             new_errors = existing.errors
         else:
             new_errors = tuple(update.errors)
+        if update.progress_version is UNSPECIFIED:
+            new_progress_version = existing.progress_version
+        else:
+            new_progress_version = _require_int(
+                update.progress_version, "progress_version", min_value=0
+            )
 
         self._invocations[inv_id] = InvocationRecord(
             invocation_id=existing.invocation_id,
@@ -414,6 +423,7 @@ class MemoryStorage:
             context=new_context,
             suspensions=new_suspensions,
             errors=new_errors,
+            progress_version=new_progress_version,
         )
 
     async def get_invocation(self, invocation_id: str) -> InvocationRecord | None:
@@ -478,6 +488,7 @@ class MemoryStorage:
         _require_non_empty_str(record.workflow_id, "workflow_id")
         _require_non_empty_str(record.workflow_version, "workflow_version")
         _require_int(record.created_at, "created_at")
+        _require_int(record.progress_version, "progress_version", min_value=0)
         if cp_id in self._checkpoints:
             raise StorageConflictError(f"Checkpoint {cp_id!r} already exists.")
 

@@ -1875,3 +1875,69 @@ def test_private_alias_is_not_silently_replaced_by_equal_default() -> None:
         _json_roundtrip(codec.encode(_PrivateAttrModel(x=1), strict=True))
     )
     assert restored._secret == 0
+
+
+def test_record_progress_version_defaults_factories_and_validation() -> None:
+    wf = Workflow("pv-wf", (Node("exit", Operator("echo", lambda x: x)),), ())
+    inv = Invocation(wf, invocation_id="pv-inv", input={"k": 1})
+
+    rec_default = InvocationRecord.from_result(
+        inv.result,
+        workflow_id="pv-wf",
+        workflow_version="0.1.0",
+        created_at=100,
+    )
+    assert rec_default.progress_version == 0
+
+    rec_v3 = InvocationRecord.from_result(
+        inv.result,
+        workflow_id="pv-wf",
+        workflow_version="0.1.0",
+        created_at=100,
+        progress_version=3,
+    )
+    assert rec_v3.progress_version == 3
+
+    upd_default = InvocationUpdate.from_result(inv.result, updated_at=200)
+    assert upd_default.progress_version is UNSPECIFIED
+
+    upd_v4 = InvocationUpdate.from_result(
+        inv.result,
+        updated_at=200,
+        progress_version=4,
+    )
+    assert upd_v4.progress_version == 4
+
+    cp_default = CheckpointRecord.from_checkpoint("cp-0", inv.checkpoint())
+    assert cp_default.progress_version == 0
+    assert cp_default.to_summary().progress_version == 0
+
+    cp_v5 = CheckpointRecord.from_checkpoint(
+        "cp-5",
+        inv.checkpoint(),
+        progress_version=5,
+    )
+    assert cp_v5.progress_version == 5
+    assert cp_v5.to_summary().progress_version == 5
+
+    for bad_pv in (-1, True, "0", 1.5):
+        with pytest.raises(ValueError, match="progress_version"):
+            InvocationRecord.from_result(
+                inv.result,
+                workflow_id="pv-wf",
+                workflow_version="0.1.0",
+                created_at=100,
+                progress_version=bad_pv,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="progress_version"):
+            InvocationUpdate.from_result(
+                inv.result,
+                updated_at=200,
+                progress_version=bad_pv,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="progress_version"):
+            CheckpointRecord.from_checkpoint(
+                "cp-bad",
+                inv.checkpoint(),
+                progress_version=bad_pv,  # type: ignore[arg-type]
+            )

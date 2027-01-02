@@ -3,6 +3,8 @@
 from .codec import Codec, DefaultCodec, DegradedValue
 from .errors import (
     AmbiguousWorkflowVersionError,
+    CheckpointConflictError,
+    CheckpointNotFoundError,
     CodecError,
     HostError,
     HostStateError,
@@ -11,6 +13,7 @@ from .errors import (
     InvocationNotFoundError,
     StorageConflictError,
     StorageError,
+    StorageNotConfiguredError,
     StorageNotFoundError,
     WorkflowAlreadyRegisteredError,
     WorkflowNotFoundError,
@@ -61,6 +64,8 @@ __all__ = [
     "UNSET",
     "UNSPECIFIED",
     "AmbiguousWorkflowVersionError",
+    "CheckpointConflictError",
+    "CheckpointNotFoundError",
     "CheckpointRecord",
     "CheckpointSummary",
     "Codec",
@@ -88,6 +93,7 @@ __all__ = [
     "Storage",
     "StorageConflictError",
     "StorageError",
+    "StorageNotConfiguredError",
     "StorageNotFoundError",
     "StorageOptions",
     "UserEventRecord",
