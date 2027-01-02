@@ -22,7 +22,7 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 | 1 | Workflow Registry（进程内） | `WorkflowRegistry`、编译共享 `WorkflowIR`、单份静态 Metadata 与 Entry Schema | **已正式验收**（2026-12-18，原 Phase 1.1） |
 | 2 | 进程内 Host 运行时闭环 | `Host` 启停与优雅关闭、工作流注册集成、Invocation 驻留与前后台驱动、控制透传、`bindings` 注入、摘要/结果/Watch 观察 | **已正式验收（2026-12-29）** |
 | 3 | 统一数据模型、Codec 与 MemoryStorage | 3.1 数据契约与编码、3.2 独立存储、3.3 真实数据与契约验证 | **已正式验收** |
-| 4 | Host 存储集成与 DatabaseStorage | 4.1 内存生命周期集成、4.2 数据库后端、4.3 跨进程恢复与一致性验证 | 4.1.1、4.1.2 已验收，4.1.3 设计讨论中 |
+| 4 | Host 存储集成与 DatabaseStorage | 4.1 内存生命周期集成、4.2 数据库后端、4.3 跨进程恢复与一致性验证 | 4.1.1、4.1.2 已验收，4.1.3 设计已确认，待实施 |
 | 5 | Event 管线与一致性观测 | Core 双通道同步 Handler 接入、进程内实时订阅、同步边界编码隔离、异步 Buffer 与批量 Writer、Backpressure、flush、历史+实时衔接及性能验证 | 待设计与实现 |
 | 6 | 跨包集成与最终验收 | 结合真实 `autoagent-agent` 模拟 CLI / Local Server / Evaluation 消费场景、并发/故障回归、Benchmark 与发版验收 | 待实施 |
 
@@ -67,13 +67,13 @@ Host 独立开发分支 `host`，初始基线 main `227171c41b5fe71ef22320b78a3e
 
 ## 7. Phase 4 — Host 存储集成与 DatabaseStorage
 
-HD-016 确认交付次序。HD-018 至 HD-020 确认 [Phase 4.1.1 需求](requirements/PHASE4.1.1.md)。HD-021、HD-022 确认 [Phase 4.1.2 需求](requirements/PHASE4.1.2.md)。4.1.3 起为规划，具体契约另行确认。
+HD-016 确认交付次序。HD-018 至 HD-020 确认 [Phase 4.1.1 需求](requirements/PHASE4.1.1.md)。HD-021、HD-022 确认 [Phase 4.1.2 需求](requirements/PHASE4.1.2.md)。HD-023 至 HD-025 确认 [Phase 4.1.3](requirements/PHASE4.1.3.md) 需求。4.1.4 起为规划，具体契约另行确认。
 
 | 子阶段 | 范围 | 验收重点 |
 | --- | --- | --- |
 | 4.1.1 Host 入口与 Workflow | 收回公开 Registry，可选 Storage 与独立 Codec，注册写入及统一查询 | 默认无存储，显式 MemoryStorage。验证冲突、失败隔离、合并分页及版本解析。[已验收](reviews/PHASE4.1.1-4.1.2-ACCEPTANCE.md) |
 | 4.1.2 Invocation | 创建与稳定边界写入、当前与历史摘要和详情 | 验证驻留优先、保存选项、原生结果与展示数据的边界。[已验收](reviews/PHASE4.1.1-4.1.2-ACCEPTANCE.md) |
-| 4.1.3 Checkpoint 与驻留管理 | 明确原生快照、保存、卸载、加载及无存储行为 | 验证稳定边界、失败保护与重新绑定后继续执行 |
+| 4.1.3 Checkpoint 与驻留管理 | 原生快照、严格保存、手动卸载与加载、进度校验 | 验证过期拒绝、失败保护与重新绑定后继续执行。待实施 |
 | 4.1.4 集成验证 | 存储失败通知与并发协调 | 验证失败可见性、业务结果隔离及并发一致性 |
 | 4.2 DatabaseStorage | SQLAlchemy ORM、SQLite 与 PostgreSQL，五类记录、索引、连接生命周期、单次事务和批量写入 | 复用 Phase 3 契约测试，验证独立写入、冲突与分页一致性，不维护完整内存历史副本 |
 | 4.3 恢复与验证 | 跨进程重新注册与结构冲突检查、数据库一致性及性能验证 | 重启后查询已保存的五类历史，从数据库快照注入新 bindings 并继续执行，核对业务结果与 Context |

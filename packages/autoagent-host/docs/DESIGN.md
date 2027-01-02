@@ -44,7 +44,7 @@ Host 是应用操作的统一入口。Registry、Storage、Codec 和事件管线
 - 启用 Storage 后必存 Workflow Metadata、Invocation 基本信息和 Errors。在创建 Invocation 时通过 `storage_options` 指定 `StorageOptions`，不提供 Host 级覆盖。Input、Outputs、Result Context 和两类 Event 分别可选，仅 Context 默认关闭，其余四项默认开启。
 - `runtime_event_level` 独立控制 Core 事件详细程度。保存开关只影响对应历史内容。UserEvent 还须满足 DEC-043 的 `event.persist`。禁存临时事件不影响其正常交付、编号或其他记录。
 - 历史记录在 created、paused、suspended、completed、failed、cancelled 稳定边界更新，包含公开挂起信息。实时状态以 Core 为准。挂起和暂停不自动创建快照。每份已保存的 Checkpoint 有独立 ID，允许多份共存。关闭历史 Context 不裁剪快照。
-- 后续集成时，注册或创建的必要写入失败应报告操作失败。执行结果和事件保存失败独立报告，不改变业务执行结论。手动保存失败报错。卸载与保存是否联动留到 Phase 4.1.3 确认。
+- 后续集成时，注册或创建的必要写入失败应报告操作失败。执行结果和事件保存失败独立报告，不改变业务执行结论。手动保存失败报错。卸载默认只释放，显式选择保存时须先保存成功，见 §8.8。
 
 ### 3.2 Codec 与独立存储契约（HD-015）
 
@@ -66,7 +66,7 @@ Host 是应用操作的统一入口。Registry、Storage、Codec 和事件管线
 - Core DEC-041 已正式验收并经 main `f66151725903045a57da89a6b7263d09970babcb` 同步至 host，见 [Invocation Result Context 最终验收](../../autoagent-core/docs/reviews/INVOCATION-RESULT-CONTEXT-ACCEPTANCE.md)。InvocationResult 默认提供原生只读 `context: Mapping[str, Any]`，与 outputs、errors、state 同为可消费的公开产物，无值时为空 Mapping。resident result/watch 读取当前 Live Context，已提交 Patch 可触发 Watch；非终态稳定边界的控制返回值隔离 Context 顶层 Mapping，业务子值仍共享；completed/failed/cancelled 均保留已提交 Context。Unload/Load 与 Checkpoint 格式及 Event 契约不变，不通过终态 Checkpoint 或 Event 重建 Result Context。
 - Core DEC-042（Invocation Runtime Bindings）已正式验收（Core 正式源码验收提交 `0cdc526`）并同步至 host，见 [Invocation Runtime Bindings](../../autoagent-core/docs/requirements/RUNTIME-BINDINGS.md)。`Invocation.__init__`、`load`、`from_checkpoint` 均接受可选 `bindings: Mapping[str, Any] | None = None`（校验顶层 `str` 键并浅隔离顶层容器，值原样借用）；Operator 内通过 `RuntimeAPI.current().bindings` 读取只读视图；独立嵌套 Invocation 与外层 `RuntimeAPI` 及 `bindings` 严格隔离；Core 绝不自动将 `bindings` 纳入 `Context`、`InvocationResult`、`watch()`、`RuntimeEvent`、`UserEvent` 或 `checkpoint()`，并在 `unload()` 与终态立即释放引用（不负责调用外部绑定对象的清理方法）。Host Phase 2 需明确 `bindings` 在创建与驱动中的透传边界，Phase 3/4 恢复时由调用方显式重绑定。
 - Phase 2 / Phase 3 的 Result 与数据模型设计须纳入 `context` 的原生消费、实时与稳定边界区分、终态引用生命周期以及持久化/查询策略。持有 Invocation/Result 或其 Context 视图会延长业务值寿命；Host 自行决定持有、投影、必要隔离/编码、保存及释放策略，不预设全部 Context 必须持久化、不新增 Session 或自动跨 Invocation 传递。
-- 待设计（不视为批准）：事件接收失败的可见性与持久化状态、从旧 Checkpoint 恢复时的历史冲突、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
+- 待设计（不视为批准）：事件接收失败的可见性与持久化状态、跨记录内容共享是否有必要。Storage 不以实现通用 Artifact Store 或恢复日志为前提。
 
 ## 5. 上层边界
 
@@ -93,7 +93,7 @@ Phase 1.1 功能设计于 2026-12-16 收口，独立部分先行实施安排见 
 - 当前范围不引入独立 Revision、Definition Hash 身份或源码指纹。V2 的自动 Revision 只能表达描述变化，不能证明 Python Callable、闭包或外部资源实现一致；不将其作为恢复兼容性保证。开发者负责在不兼容变更时使用新 Version。
 - 当前 Registry 中相同 ID + Version 重复注册直接报错，不隐式覆盖，也不提供 replace 或 unregister。Storage 中已有历史版本不等同于当前 Registry 重复注册，Host 重启后可以重新注册对应定义。
 - 历史 Metadata 不因重新注册而被覆盖；同版本明确存在定义结构冲突时应报错并要求使用新 Version。按静态定义结构比较，忽略写入时间等存储属性，不引入代码等价证明，也不以无法提取 Schema 为非法定义。
-- Invocation 历史与 Checkpoint 应关联对应 Workflow ID + Version；恢复依赖匹配的可执行 IR，不从 Metadata 重建代码。恢复准入与旧 Checkpoint 历史关联在后续生命周期集成时 继续细化。
+- Invocation 历史与 Checkpoint 应关联对应 Workflow ID + Version；恢复依赖匹配的可执行 IR，不从 Metadata 重建代码。恢复准入及过期判断见 §8.8。
 
 ### 7.2 注册及生命周期
 
@@ -157,7 +157,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 
 2026-12-18 Phase 1.1 独立实现通过复验并获负责人正式验收，见 [Phase 1.1 正式验收](reviews/PHASE1.1-ACCEPTANCE.md)。本期实际提供进程内 WorkflowRegistry、共享编译 IR、单份静态 Metadata 及其 Summary、Graph、Definition、Entry Input 查询；历史 Metadata 接入按当前路线图 Phase 3 / 4 推进。
 
-## 8. Host 运行时托管（Phase 2 基线及 Phase 4.1.1–4.1.2 修订）
+## 8. Host 运行时托管（Phase 2 基线及 Phase 4.1.1–4.1.3 修订）
 
 本节记录 2026-12-28 负责人确认的 Phase 2 进程内 Host 运行时托管契约（依据 HD-010 / HD-011，实施细则见 [PHASE2](requirements/PHASE2.md)）。本阶段聚焦基于 Core 的纯内存多任务托管，不包含事件推流/落盘、Codec、Storage 与 Checkpoint/Unload/Load。 Workflow 公开边界按 HD-018 至 HD-020 修订，实施状态见 ROADMAP。
 
@@ -202,7 +202,7 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 - **摘要**：保留 InvocationInfo 字段。status 表示 Core 状态，has_active_drive 表示存在未完成的后台提交，两者独立。列表仅返回轻量摘要。
 - **结果**：get_result 与空闲时正常返回的 wait 读取 Core 当前结果，非终态为 Live View。等待驱动返回的是该次边界结果，保留 DEC-041 原生引用语义。
 - **观察**：watch 沿用 Core 的最新状态观察与终态交付语义。单个订阅取消不影响执行或其他订阅。Host 关闭时结束存量订阅并唤醒阻塞取值，无需改变 Invocation 状态或等待消费者退出。
-- **终态驻留策略**：进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至 `host.close()` 统一清空。
+- **终态驻留策略**：进入终态的任务在 Core 自动释放其 `RuntimeState` 与 `bindings` 后，仍保留在 Host 内存驻留表中供摘要与结果查询，直至显式 unload 或 Host 关闭。
 
 ### 8.7 Invocation 持久化与查询（HD-021、HD-022）
 
@@ -212,8 +212,17 @@ Core Group Metadata 已于 2026-12-16 正式验收（DEC-040，[验收报告](..
 - Host 同步编码稳定边界，按 ID 有序调用 Storage，方法成功返回即视为保存成功。物理写入策略由后端负责。同一边界的驱动和控制等待方共享一次保存。稳定态 respond 仅更新挂起信息与时间。业务已生效后的存储失败独立记录，驻留详情显示最近错误。
 - list_invocations 返回轻量 Page，按 ID 去重，驻留优先，再筛选和分页。get_invocation 默认只读基本详情。include_data=True 时 data 仅展示已保存的历史字段及其状态、时间，无记录则为空。实时业务数据继续通过驻留 get_result 和 watch 获取。
 
-### 8.8 本阶段明确延后的能力
+### 8.8 Checkpoint 与驻留管理（HD-023 至 HD-025）
+
+详见 [Phase 4.1.3](requirements/PHASE4.1.3.md)。Host 提供异步 checkpoint、save_checkpoint、list_checkpoints、get_checkpoint、unload 和 load。
+
+- checkpoint 始终返回原生快照。保存需要 Storage 并严格编码。列表只查摘要，get_checkpoint 显式解码，过期记录仍可读。
+- unload 默认仅释放，显式 save_checkpoint=True 时对同一进度先保存后释放。非终态仅允许稳定边界，终态允许直接释放结果。移除驻留实例，不保留空壳，不自动卸载。
+- 无 Storage 时 load 接受原生快照，时效由调用方负责。有 Storage 时仅接受 checkpoint_id，校验历史身份与进度。两种模式均拒绝覆盖驻留实例。使用匹配的注册 IR、重新注入的 bindings 与 Core from_checkpoint 恢复原 ID，不自动驱动。
+- Host 维护 progress_version，从 0 开始，在每个新稳定执行边界或稳定态成功回复批次递增一次，与历史更新一并保存。多份快照可以对应同一进度。只允许恢复与已保存进度一致的快照，不保证检测尚未写入的进度。
+
+### 8.9 本阶段明确延后的能力
 
 - RuntimeEvent / UserEvent 回调接入与进程内实时订阅延后至 Phase 5 与异步落盘管线统一设计实施；
-- Phase 3 交付数据模型、Codec、Storage 和 MemoryStorage。稳定边界 checkpoint / unload / load 的 Host 集成在 Phase 4.1 实施。
+- 历史回退、Fork、Replay 和自动释放不在 4.1.3 范围内。
 - SQLAlchemy `DatabaseStorage` 与跨进程重启恢复延后至 Phase 4。
