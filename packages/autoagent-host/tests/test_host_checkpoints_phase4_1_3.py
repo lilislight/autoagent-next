@@ -2127,3 +2127,105 @@ async def test_r3_unload_interleaved_with_cancelled_and_completed_pause_waiters(
         assert rec_cancelled is not None
         assert rec_cancelled.status == "cancelled"
         assert rec_cancelled.progress_version == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. Review Round 2 Regression (R4)
+# ---------------------------------------------------------------------------
+
+
+async def test_r4_shared_failing_boundary_waiters_share_save_signal_and_cancel_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import autoagent.core.runtime.runtime as core_runtime
+
+    real_settle = core_runtime._settle_slot
+
+    async def _run_shared_fault_case(*, cancel_pause_waiter: bool) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        upd_entered, upd_release = asyncio.Event(), asyncio.Event()
+        fault = RuntimeError(f"r4-fault-{cancel_pause_waiter}")
+
+        async def _op(x: int) -> int:
+            started.set()
+            await release.wait()
+            return x + 1
+
+        def _faulty_settle(*args: Any, **kwargs: Any) -> Any:
+            raise fault
+
+        wf = Workflow(
+            id="r4-shared-fault",
+            version="1.0",
+            nodes=(Node("a", Operator("op", _op)),),
+            edges=(),
+        )
+        storage = _ControllableStorage()
+        storage.update_entered = upd_entered
+        storage.update_release = upd_release
+
+        async with Host([wf], storage=storage) as host:
+            inv_id = await host.create_invocation(
+                "r4-shared-fault", invocation_id="r4-inv", input=1
+            )
+            run_task = asyncio.create_task(host.run(inv_id))
+            pause_task: asyncio.Task[Any] | None = None
+            try:
+                await asyncio.wait_for(started.wait(), TEST_TIMEOUT)
+                pause_task = asyncio.create_task(host.pause(inv_id))
+                await asyncio.sleep(0)
+
+                monkeypatch.setattr(core_runtime, "_settle_slot", _faulty_settle)
+                release.set()
+                await asyncio.wait_for(upd_entered.wait(), TEST_TIMEOUT)
+                monkeypatch.setattr(core_runtime, "_settle_slot", real_settle)
+
+                # While Storage update_invocation is blocked, NEITHER run nor pause may finish!
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert not run_task.done()
+                assert not pause_task.done()
+                mid_rec = await storage.get_invocation(inv_id)
+                assert mid_rec is not None and mid_rec.status == "created"
+
+                if cancel_pause_waiter:
+                    # Cancelling one waiter propagates CancelledError promptly WITHOUT
+                    # cancelling the shared boundary save or the other waiter!
+                    assert pause_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(pause_task, TEST_TIMEOUT)
+                    for _ in range(3):
+                        await asyncio.sleep(0)
+                    assert not run_task.done()
+
+                    upd_release.set()
+                    with pytest.raises(RuntimeError) as run_exc:
+                        await asyncio.wait_for(run_task, TEST_TIMEOUT)
+                    assert run_exc.value is fault
+                else:
+                    upd_release.set()
+                    with pytest.raises(RuntimeError) as run_exc:
+                        await asyncio.wait_for(run_task, TEST_TIMEOUT)
+                    with pytest.raises(RuntimeError) as pause_exc:
+                        await asyncio.wait_for(pause_task, TEST_TIMEOUT)
+                    assert run_exc.value is fault
+                    assert pause_exc.value is fault
+
+                # Single update_invocation call, final status="failed", progress_version=1!
+                assert storage.update_invocation_calls == 1
+                final_rec = await storage.get_invocation(inv_id)
+                assert final_rec is not None
+                assert final_rec.status == "failed"
+                assert final_rec.progress_version == 1
+            finally:
+                monkeypatch.setattr(core_runtime, "_settle_slot", real_settle)
+                release.set()
+                upd_release.set()
+                pending = [t for t in (run_task, pause_task) if t is not None]
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+    # Run 3 deterministic rounds for shared waiting + cancel isolation check.
+    for _ in range(3):
+        await _run_shared_fault_case(cancel_pause_waiter=False)
+    await _run_shared_fault_case(cancel_pause_waiter=True)

@@ -1651,15 +1651,23 @@ class Host:
 
         try:
             result = await coro
-        except BaseException:
+        except BaseException as exc:
             if own_session is not None and entry.active_session is own_session:
                 entry.active_session = None
             target_session = own_session or joined_session
-            if self._invocations.get(entry.invocation.id) is not entry or (
-                target_session is not None and target_session.captured
-            ):
+            if self._invocations.get(entry.invocation.id) is not entry:
                 if own_session is not None and not own_session.done.done():
                     own_session.done.set_result(None)
+                raise
+            if target_session is not None and target_session.captured:
+                current_task = asyncio.current_task()
+                caller_cancelled = (
+                    isinstance(exc, asyncio.CancelledError)
+                    and current_task is not None
+                    and current_task.cancelling() > 0
+                )
+                if not caller_cancelled and not target_session.done.done():
+                    await asyncio.shield(target_session.done)
                 raise
             res = entry.invocation.result
             if not pre_terminal and res.state.status in _TERMINAL_STATUSES:
